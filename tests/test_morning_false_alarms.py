@@ -1,4 +1,4 @@
-#!/usr/bin/env python3
+#!/opt/homebrew/opt/python@3.15/bin/python3.15
 """fleet morning: rows that were red for the wrong reason, and one that was missing.
 
 Each test names a row from the 13 Nov 2026 report: heat counted against a line the slot policy

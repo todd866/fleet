@@ -1,4 +1,4 @@
-#!/usr/bin/env python3
+#!/opt/homebrew/opt/python@3.15/bin/python3.15
 """home-mirror: what is skipped, when a pass is skipped, and the rsync it runs.
 
 Breaks this guards against: a cloud placeholder read (iCloud downloads it), an exclude that

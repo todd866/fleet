@@ -1,4 +1,4 @@
-#!/usr/bin/env python3
+#!/opt/homebrew/opt/python@3.15/bin/python3.15
 """Authenticated tailnet-only JSON API and OTA server for the Fleet iOS app."""
 from __future__ import annotations
 
@@ -467,7 +467,7 @@ class FleetDataStore:
                 )
             else:
                 res = subprocess.run(
-                    ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=6", "--", host, shlex.join(["python3", "-", *params])],
+                    ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=6", "--", host, shlex.join(["/opt/homebrew/opt/python@3.15/bin/python3.15", "-", *params])],
                     input=_REMOTE_JOB_SCRIPT,
                     capture_output=True,
                     text=True,

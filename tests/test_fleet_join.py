@@ -1,4 +1,4 @@
-#!/usr/bin/env python3
+#!/opt/homebrew/opt/python@3.15/bin/python3.15
 """fleet-join: steps run in order, a passing check is left alone, an owner step is never applied,
 and a job step runs once per registry job for this host.
 

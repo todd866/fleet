@@ -57,7 +57,7 @@ def _signatures():
     if not tool.is_file():
         return None
     try:
-        out = subprocess.run(["/usr/bin/python3", str(tool), "check"], capture_output=True, text=True,
+        out = subprocess.run(["/opt/homebrew/opt/python@3.15/bin/python3.15", str(tool), "check"], capture_output=True, text=True,
                              errors="replace", timeout=60)
     except (OSError, subprocess.SubprocessError):
         return None
@@ -91,6 +91,8 @@ def _gather():
         "idrive_ingest": _json(HOME / ".local/state/idrive-ingest/status.json"),
         # Rented servers outside the fleet, where this Mac reads them (bin/server-health).
         "server_health": _json(HOME / ".local/state/fleet/server-health/status.json"),
+        # LuLu firewall rules reviewed by agents instead of the owner (bin/lulu-audit).
+        "lulu_audit": _json(HOME / ".local/state/lulu-audit/status.json"),
         "signatures": _signatures(),
         "data_map": _json(HOME / ".local/state/fleet/data-map/status.json"),
         # A laptop's copy of its home on the hub (home-mirror), where this Mac pushes one.

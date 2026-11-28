@@ -1,4 +1,4 @@
-#!/usr/bin/env python3
+#!/opt/homebrew/opt/python@3.15/bin/python3.15
 """idrive-ingest: which sources mount, what is blanked, when a backup starts, how runs are read.
 
 Each test names a production break: a second copy uploaded (a mask lost), a source read while a

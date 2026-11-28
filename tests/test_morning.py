@@ -1,4 +1,4 @@
-#!/usr/bin/env python3
+#!/opt/homebrew/opt/python@3.15/bin/python3.15
 """fleet morning: thresholds, an absent Mac, a compact digest, deduped work, check discovery.
 
 Each test names a production break: a threshold on the wrong side of its
@@ -153,6 +153,27 @@ class Thresholds(unittest.TestCase):
         self.assertEqual(self.status(ingest(coverage={"gap": 0.001}), key), "pass")
         # A Mac with no ingest status file gets no row at all.
         self.assertNotIn(key, by_key(evaluate({"hosts": {"hub": host()}}, config(), NOW_S)))
+
+    def test_lulu_audit_rows(self):
+        # The firewall's rules are reviewed by agents: a model-confirmed suspicious rule fails, flagged rules
+        # the model could not judge warn, passive mode off warns (prompts reach the owner), a stale audit fails.
+        def snap(**extra):
+            base = {"checked_at": NOW_S - 600, "state": "ok", "passive_mode": True, "disabled": False,
+                    "programs": 10, "new_programs": [], "flagged": [], "model": {"status": "not needed"}}
+            base.update(extra)
+            return {"hosts": {"hub": host(lulu_audit=base)}}
+        key = "lulu:hub:rules"
+        item = {"program": "/tmp/x", "flags": ["temp, Downloads or shared folder"]}
+        self.assertEqual(self.status(snap(), key), "pass")
+        self.assertEqual(self.status(snap(passive_mode=False), key), "warn")
+        self.assertEqual(self.status(snap(flagged=[item], model={"status": "failed"}), key), "warn")
+        self.assertEqual(self.status(snap(flagged=[item], model={"status": "ok", "suspicious": []}), key), "pass")
+        # A model answer that skips an item is not a clearance: the item stays pending and the row warns.
+        self.assertEqual(self.status(snap(flagged=[item], pending=["/tmp/x"], model={"status": "incomplete"}), key), "warn")
+        self.assertEqual(self.status(snap(flagged=[item], pending=["/tmp/x"], model={"status": "ok"}), key), "warn")
+        self.assertEqual(self.status(snap(flagged=[item], model={"status": "ok", "suspicious": ["/tmp/x | suspicious | odd"]}), key), "fail")
+        self.assertEqual(self.status(snap(disabled=True), key), "fail")
+        self.assertEqual(self.status(snap(checked_at=NOW_S - 30 * HOUR), key), "fail")
 
     def test_server_health_backup_services_and_disk(self):
         # A rented server read over ssh: a backup whose last run failed, or that has not run for

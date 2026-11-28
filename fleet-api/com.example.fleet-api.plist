@@ -6,7 +6,7 @@
   <string>com.example.fleet-api</string>
   <key>ProgramArguments</key>
   <array>
-    <string>/opt/homebrew/bin/python3</string>
+    <string>/opt/homebrew/opt/python@3.15/bin/python3.15</string>
     <string>__HOME__/Projects/fleet/bin/fleet-api</string>
     <string>serve</string>
   </array>

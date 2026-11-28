@@ -1,4 +1,4 @@
-#!/usr/bin/env python3
+#!/opt/homebrew/opt/python@3.15/bin/python3.15
 """home-mirror: copy this Mac's home folder to the home hub, so the hub's backup can take it off-site.
 
 A laptop's own backup client is the thing being avoided (IDrive's macOS app). Instead the laptop
@@ -65,7 +65,7 @@ WILD = re.compile(r"([*?\[\]\\])")
 PROBE = pathlib.Path(__file__).resolve().parents[1] / "fleet/morning/probe.py"
 READ_DATASETS = ("import json, runpy, sys; probe = runpy.run_path(sys.argv[1]); "
                  "print(json.dumps(probe['_placement_datasets'](sys.argv[2]) if probe['tomllib'] else None))")
-PYTHONS = ("/opt/homebrew/bin/python3", "/usr/local/bin/python3")
+PYTHONS = ("/opt/homebrew/opt/python@3.15/bin/python3.15", "/opt/homebrew/bin/python3", "/usr/local/bin/python3")
 
 
 def load_config(path=CONFIG):

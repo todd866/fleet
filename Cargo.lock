@@ -93,6 +93,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "disk-slot"
+version = "0.1.0"
+dependencies = [
+ "fancy-regex",
+ "libc",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "diskmap"
 version = "0.1.0"
 dependencies = [

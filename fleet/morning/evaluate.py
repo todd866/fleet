@@ -263,6 +263,8 @@ def _backups(name, host, config, now):
         rows.append(_idrive_ingest(name, host["idrive_ingest"], cfg, now))
     if isinstance(host.get("server_health"), dict):
         rows.extend(_server_health(host["server_health"], now))
+    if isinstance(host.get("lulu_audit"), dict):
+        rows.append(_lulu_audit(name, host["lulu_audit"], now))
     if isinstance(host.get("data_map"), dict):
         rows.append(_data_map(name, host["data_map"], now))
     if isinstance(host.get("signatures"), dict):
@@ -1464,6 +1466,36 @@ def _data_map(host, status, now):
     word = {"fail": "fail", "warn": "warn"}.get(status.get("status"), "pass")
     return _row(f"data:map:{host}", word, "backup", "data map", status.get("value") or "generated",
                 "copies", status.get("detail") or "")
+
+
+def _lulu_audit(name, status, now):
+    """LuLu's firewall rules as bin/lulu-audit last reviewed them (owner, 28 Nov 2026: agents review what the
+    firewall lets out, not the owner). Fails on a model-confirmed suspicious rule, LuLu disabled or a reading
+    that stopped; warns on rules flagged but not yet judged, or passive mode off (prompts reach the owner)."""
+    key, label = f"lulu:{name}:rules", f"{name} firewall"
+    checked = status.get("checked_at")
+    if status.get("state") == "not installed":
+        return _row(key, "pass", "security", label, "not installed", "LuLu", "LuLu is not installed on this Mac")
+    if not checked or now - int(checked) > 26 * 3600:
+        return _row(key, "fail", "security", label, "stale", "audit stopped", "lulu-audit has not run for over a day")
+    flagged = status.get("flagged") or []
+    model = status.get("model") or {}
+    suspicious = model.get("suspicious") or []
+    detail = f"{status.get('programs', 0)} programs; {len(status.get('new_programs') or [])} new since the last run"
+    if status.get("disabled"):
+        return _row(key, "fail", "security", label, "disabled", "LuLu off", "LuLu is disabled: nothing is recorded")
+    if suspicious:
+        return _row(key, "fail", "security", label, f"{len(suspicious)} suspicious", "review",
+                    detail + "; model flagged: " + "; ".join(str(s)[:140] for s in suspicious[:3]))
+    pending = status.get("pending") or []
+    if flagged and (model.get("status") != "ok" or pending):
+        names = pending or [f["program"] for f in flagged]
+        return _row(key, "warn", "security", label, f"{len(names)} unjudged", "not cleared",
+                    detail + f"; model review {model.get('status')}; still pending: " + ", ".join(names[:3]))
+    if not status.get("passive_mode"):
+        return _row(key, "warn", "security", label, "prompting", "passive off",
+                    detail + "; passive mode is off, so new programs prompt the owner")
+    return _row(key, "pass", "security", label, "ok", f"{len(flagged)} flagged, none suspicious", detail)
 
 
 def _server_health(status, now):

@@ -6,7 +6,7 @@
 	<string>com.example.home-mirror</string>
 	<key>ProgramArguments</key>
 	<array>
-		<string>/usr/bin/python3</string>
+		<string>/opt/homebrew/opt/python@3.15/bin/python3.15</string>
 		<string>REPLACE_HOME/.local/bin/home-mirror</string>
 		<string>run</string>
 	</array>

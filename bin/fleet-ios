@@ -1,4 +1,4 @@
-#!/usr/bin/env python3
+#!/opt/homebrew/opt/python@3.15/bin/python3.15
 """Build, test, archive, OTA-publish, pair, and device-install the Fleet iOS app."""
 from __future__ import annotations
 

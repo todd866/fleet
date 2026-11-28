@@ -1,4 +1,4 @@
-#!/usr/bin/env python3
+#!/opt/homebrew/opt/python@3.15/bin/python3.15
 """Tests for bin/gemini-usage quota parsing and timeout retry."""
 import importlib.machinery
 import importlib.util

@@ -1,4 +1,4 @@
-#!/usr/bin/env python3
+#!/opt/homebrew/opt/python@3.15/bin/python3.15
 """git-stale-locks: clear git lock files that no git process can still own.
 
 A restart or a killed agent leaves `.git/index.lock` behind, and every later git command in that

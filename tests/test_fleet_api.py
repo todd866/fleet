@@ -1,4 +1,4 @@
-#!/usr/bin/env python3
+#!/opt/homebrew/opt/python@3.15/bin/python3.15
 """Unit and HTTP integration tests for fleet-api."""
 from __future__ import annotations
 
