@@ -494,6 +494,11 @@ class PersonalPass(unittest.TestCase):
         whole = M.rsync_args(self.cfg, Path("/tmp/ex"), "stamp")
         self.assertEqual(whole[-2:], [f"{self.home}/", "hub:/Volumes/D/laptop-home/"])
         self.assertNotIn("--relative", whole)
+        # Evicted iCloud files: hidden from the sender and protected on the hub, ahead of the excludes,
+        # so --delete-excluded never removes the mirror's real copy once macOS evicts the local one.
+        keep = state / "dataless-keep.txt"
+        self.assertTrue(keep.exists())
+        self.assertLess(args.index(f"--filter=merge {keep}"), args.index("--exclude-from"))
 
     def test_the_list_comes_from_placement_and_a_new_personal_data_set_is_covered(self):
         got = M.personal_sets(self.cfg)

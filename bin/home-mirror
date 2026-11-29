@@ -84,6 +84,12 @@ def load_config(path=CONFIG):
     return cfg
 
 
+def dataless_filter(exclude_file):
+    """The rsync filter file beside exclude.txt: H (hide from the sender) and P (protect on the hub)
+    for each cloud placeholder, so an evicted file's existing mirror copy is never deleted."""
+    return pathlib.Path(exclude_file).with_name("dataless-keep.txt")
+
+
 def rsync_pattern(rel):
     """An anchored rsync pattern matching exactly this relative path (wildcards escaped)."""
     return "/" + WILD.sub(r"\\\1", rel)
@@ -346,8 +352,10 @@ def rsync_args(cfg, exclude_file, stamp, dry=False, verify=False, sources=None):
                   f'exec {REMOTE_RSYNC} "$@"')
         remote = (f"$HOME/.local/bin/disk-slot --label home-mirror --wait 7200 {sh(os.path.dirname(dest))} -- "
                   f"/bin/sh -c {sh(script)} home-mirror")
+    keep = dataless_filter(exclude_file)
     args = [RSYNC, "-aHX", "--delete", "--delete-excluded", "--partial", "--stats",
             "--backup", f"--backup-dir={dest}-versions/{stamp}",
+            *([f"--filter=merge {keep}"] if keep.exists() else []),   # first: protect evicted files' copies
             "--exclude-from", str(exclude_file), "--rsync-path", remote,
             "-e", "ssh -o BatchMode=yes -o ConnectTimeout=20 -o ServerAliveInterval=30"]
     if cfg.get("bwlimit_kib"):
@@ -501,6 +509,12 @@ def copy_pass(cfg, rec, save, now, dry, shared, sources=None, promised=0.0):
             shared.update(lines=list(cfg["exclude"]) + own + [rsync_pattern(rel) for rel in placeholders],
                           dataless=len(placeholders))
             exclude_file.write_text("\n".join(shared["lines"]) + "\n")
+            # A file the cloud has evicted is still excluded (never read: that would download it; the
+            # Drive backup reads exclude.txt too), but the hub keeps the copy it already has. Without
+            # this, --delete-excluded moves the mirror's real copy out to -versions the first time
+            # macOS evicts the file ("Optimise Mac Storage"), and the mirror holds only what is local.
+            dataless_filter(exclude_file).write_text(
+                "".join(f"H {p}\nP {p}\n" for p in (rsync_pattern(rel) for rel in placeholders)))
         except (RuntimeError, OSError, subprocess.SubprocessError) as exc:
             shared["failed"] = f"failed: {exc}"
     if "failed" in shared:

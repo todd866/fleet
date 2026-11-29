@@ -25,3 +25,13 @@ For an XCUITest journey, retain the run's xcresult and check the exact case. Fro
 Inspect light and dark phone captures with the actual content. For input screens check the send or save action with the keyboard open. For dense shelves check a narrow viewport, enlarged text, missing artwork and similar long titles. Keep the full title reachable by touch and VoiceOver. Record the simulator model and OS with the result. Use the existing phone control tool for device-specific behavior such as installing a keyboard or starting hardware playback.
 
 Report which revision was built, which journey passed, and where it ran. Record installation or distribution only when observed. Keep private captures and test bundles on the machine that ran the test.
+
+## Signing without the owner's Xcode login (29 Nov 2026)
+
+The owner does not use the Xcode app and must not be asked to sign in to it. Build with `xcodebuild-asc` (in
+`~/.local/bin`): it is `xcodebuild` plus the App Store Connect API key (`~/.appstoreconnect/keys/`, Admin,
+issuer in `~/.appstoreconnect/issuer-id`; API access enabled 29 Nov). Profiles last a year, so ordinary
+builds need no Apple contact at all; only a new App ID or capability does. Keep the Xcode app closed:
+both sign-outs logged on 29 Nov (`~/.local/state/xcode-account-watch/changes.log`) began within seconds of
+a command-line build starting while the app was open. Apple reserves bundle ids ending `.complication`;
+use `.widget`.
