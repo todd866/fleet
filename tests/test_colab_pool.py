@@ -23,7 +23,7 @@ import time
 import unittest
 from unittest import mock
 
-from fleet.colab import CmdResult, ColabCLI, ColabConfig, ColabError, UsageInfo, fetch_job, load_ledger, load_manifest, main as colab_main
+from fleet.colab import DRIVE_CONSENT_RC, CmdResult, ColabCLI, ColabConfig, ColabError, UsageInfo, fetch_job, load_ledger, load_manifest, main as colab_main
 from fleet import colab_pool
 from fleet.colab_auto import run_auto_job
 from fleet.colab_pool import (
@@ -69,6 +69,8 @@ class PoolFakeCLI(ColabCLI):
         self.balance = balance
         self.calls: list[tuple[str, ...]] = []
         self.alive: set[str] = set()
+        self.mount_rc = 0
+        self.hardware = {}
         self.drive: set[str] = set()  # archives in the Drive cache folder
         self.files: dict[str, bytes] = {}  # remote path -> bytes (uploads)
         self.trees: dict[str, dict[str, bytes]] = {}  # work root -> rel path -> bytes
@@ -100,7 +102,7 @@ class PoolFakeCLI(ColabCLI):
 
     def drivemount(self, session: str, mount_path: str = "/content/drive", timeout: int = 300) -> CmdResult:
         self.calls.append(("drivemount", session, mount_path))
-        return CmdResult(0, "mounted", "")
+        return CmdResult(self.mount_rc, "mounted" if not self.mount_rc else "", "")
 
     def upload(self, session: str, local_path: str, remote_path: str, timeout: int = 900) -> CmdResult:
         self.calls.append(("upload", session, remote_path))
@@ -120,7 +122,7 @@ class PoolFakeCLI(ColabCLI):
 
     def sessions(self, timeout: int = 15) -> CmdResult:
         self.calls.append(("sessions",))
-        return CmdResult(0, "".join(f"[{s}] endpoint | Hardware: None\n" for s in sorted(self.alive)), "")
+        return CmdResult(0, "".join(f"[{s}] endpoint | Hardware: {self.hardware.get(s, 'None')}\n" for s in sorted(self.alive)), "")
 
     def stop(self, session: str, timeout: int = 300) -> CmdResult:
         self.calls.append(("stop", session))
@@ -149,8 +151,13 @@ class PoolFakeCLI(ColabCLI):
             self.restored.append(_cfg_in(code)["key"])
             return CmdResult(0, "restored key seconds=12\n", "")
         if "[pool-cache]" in code:
-            self.calls.append(("exec", session, "cache_build"))
             cfg = _cfg_in(code)
+            if "archive" not in cfg:
+                self.calls.append(("exec", session, "bootstrap"))
+                self.bootstrap = cfg
+                self._extract(self.files["/content/pool/cache-build.tar.gz"], cfg["tree"])
+                return CmdResult(0, "bootstrapped", "")
+            self.calls.append(("exec", session, "cache_build"))
             self.built.append(cfg["archive"])
             self.drive.add(cfg["archive"])
             self._extract(self.files["/content/pool/cache-build.tar.gz"], cfg["tree"])
@@ -331,6 +338,42 @@ class PoolLifecycleTests(PoolCase):
         self.assertEqual(self.cli.trees[tree]["lean-toolchain"], b"leanprover/lean4:4.9.0\n")
         self.assertEqual(free_session(self.cfg)["id"], "pool-1")
         self.assertEqual(self.cli.stopped, [], "nothing is stopped on the way up")
+
+    def test_refused_drive_bootstraps_once_and_reuses_local_builds(self):
+        self.cli.mount_rc = DRIVE_CONSENT_RC
+        up = self._up(size=1)
+        self.assertEqual(up["free"], ["pool-1"])
+        self.assertIs(up["sessions"][0]["drive"], False)
+        self.assertIn("no Drive: builds kept in memory only", format_pool_status(up))
+
+        # Run the real bootstrap commands in a checkout whose path differs from
+        # /content/work. Stand-ins record which toolchain and Lake project they receive.
+        script = next(s["script"] for s in self.cli.bootstrap["steps"] if s["name"] == "elan-lean")
+        bindir = self.home / ".elan" / "bin"
+        bindir.mkdir(parents=True)
+        trace = self.base / "bootstrap.log"
+        for name in ("elan", "lake"):
+            tool = bindir / name
+            tool.write_text('#!/bin/sh\necho "$PWD $(basename "$0") $*" >> "$TRACE"\n')
+            tool.chmod(0o755)
+        subprocess.run(["bash", "-c", script], cwd=self.lean, env=dict(self.env, TRACE=str(trace)), check=True)
+        self.assertEqual(trace.read_text().splitlines(), [
+            f"{self.lean} elan toolchain install leanprover/lean4:4.9.0",
+            f"{self.lean} elan default leanprover/lean4:4.9.0",
+            f"{self.lean} lake exe cache get",
+        ])
+        self.cli.job_writes = {".lake/build/Main.olean": b"compiled"}
+        for _ in range(2):
+            result = self._job(self.lean, ["lake", "build"])
+            self.assertEqual(result.exit_code, 0)
+            self.assertEqual(result.session, "pool-1")
+        self.assertEqual(self.cli.build_hits, [self.cli.bootstrap["tree"]])
+        self._age("pool-1", 90, last_job=90)
+        pool_tick(self.cfg, self.cli, routing_rows=[], jobs=[], heavy_status="")
+        self.assertEqual(self.cli.stopped, ["pool-1"])
+        for name in ("cache_status", "cache_restore", "cache_build", "build_restore", "build_archive"):
+            self.assertNotIn("exec:" + name, self.cli.names())
+        self.assertEqual(self.cli.names().count("drivemount"), 1)
 
     def test_size_is_capped_and_leaves_a_slot_for_one_off_jobs(self) -> None:
         self.assertEqual(pool_cap(ColabConfig(max_active_sessions=2)), 1)
@@ -533,6 +576,7 @@ class PoolJobTests(PoolCase):
         self.assertNotEqual(res.session, "pool-1")
         res = self._job(self.lean, ["lake", "build"], job_id="mine")
         self.assertNotEqual(res.session, "pool-1")
+        self.assertEqual(load_manifest(self.state, "mine")["watcher_pid"], os.getpid())
         self.assertEqual(load_state(self.cfg)["sessions"]["pool-1"]["jobs"], 0)
 
     def test_cu_is_recorded_per_job_and_per_session(self) -> None:
@@ -736,6 +780,96 @@ raise SystemExit(17)
         self.assertEqual(load_manifest(self.state, "done")["exit_code"], 17)
         self.assertEqual(self.cli.names().count("download"), 1)
         self.assertEqual(len([r for r in load_ledger(self.state) if r["event"] == "pool_job"]), 1)
+
+    def test_tick_sweeps_only_owned_one_shots_and_preserves_live_gpu_work(self):
+        now = dt.datetime.now(dt.timezone.utc)
+        epoch = int(now.timestamp())
+        for name in ("running", "young", "finished", "fetched", "partial", "gpu", "gpu-done",
+                     "orphan", "attached", "legacy", "stopped", "reclaimed"):
+            manifest, _ = self._submit(name, "--no-pool")
+            if name in ("gpu", "gpu-done", "orphan", "attached", "legacy"):
+                manifest["auto"] = True
+                if name != "legacy":
+                    manifest["watcher_pid"] = os.getpid() if name == "attached" else 99999999
+            if name == "gpu":
+                self.cli.hardware[name] = "L4"  # Live hardware also guards a mismatched manifest.
+            if name == "gpu-done":
+                manifest["gpu"] = "L4"
+            if name in ("fetched", "partial"):
+                manifest.update(fetched_at=now.isoformat(), fetched_exit_code=0 if name == "fetched" else None)
+            if name == "stopped":
+                manifest["stopped_at"] = now.isoformat()
+            colab_pool.save_manifest(self.state, name, manifest)
+            self.cli.return_tar[name] = self._finished_archive(name, 0)
+
+        self.cli.alive.discard("reclaimed")
+        self.cli.alive.add("other-machine")
+        exits = {s: f"SUBMIT_EXIT 0 {epoch - 3600}" for s in ("finished", "fetched", "partial", "gpu-done")}
+        exits["young"] = f"SUBMIT_EXIT 0 {epoch - 3599}"
+        self.cli.calls.clear()
+        self._tick_with_exits(exits, now=now)
+        self._tick_with_exits(exits, now=now)
+        self.assertCountEqual(self.cli.stopped, ["orphan", "gpu-done", "finished", "partial"])
+        self.assertEqual((self.state / "finished/out/run.log").read_text(), "finished")
+        self.assertTrue((self.state / "orphan/return.tar.gz").is_file())
+        for sid in ("other-machine", "stopped", "reclaimed", "attached", "legacy"):
+            self.assertFalse(any(sid in call for call in self.cli.calls), sid)
+        ledger = load_ledger(self.state)
+        self.assertCountEqual([r["job"] for r in ledger if r["event"] == "orphan_stopped"], ["orphan", "gpu-done"])
+        self.assertCountEqual([r["job"] for r in ledger if r["event"] == "finished_unfetched_stopped"],
+                              ["finished", "partial"])
+        self.assertIsNone(load_manifest(self.state, "running").get("stopped_at"))
+
+    def test_one_shot_retries_stop_after_successful_fetch(self):
+        manifest, _ = self._submit("retry", "--no-pool")
+        self.cli.return_tar["retry"] = self._finished_archive("retry", 7)
+        exits = {"retry": f"SUBMIT_EXIT 7 {int(time.time()) - 3601}"}
+        with mock.patch.object(self.cli, "stop", return_value=CmdResult(124, "", "", timed_out=True)):
+            self._tick_with_exits(exits)
+        pending = load_manifest(self.state, manifest["job_id"])
+        self.assertEqual(pending["fetched_exit_code"], 7)
+        self.assertNotIn("stopped_at", pending)
+        self._tick_with_exits(exits)
+        self.assertEqual(self.cli.stopped, ["retry"])
+        self.cli.calls.clear()
+        self.assertEqual((fetch_job("retry", self.cfg, self.cli) / "run.log").read_text(), "retry")
+        self.assertEqual(self.cli.calls, [])
+
+    def test_one_shot_sweep_shares_one_deadline_and_deferred_jobs_get_a_turn(self):
+        for name in ("stale-a", "stale-b", "stale-c"):
+            self._submit(name, "--no-pool")
+        elapsed = 0
+        visited = []
+        def slow_probe(session, code, *, timeout, hard_timeout):
+            nonlocal elapsed
+            self.assertIn("SUBMIT_EXIT", code)
+            self.assertGreater(timeout, 0)
+            self.assertLessEqual(timeout, colab_pool.PROBE_S)
+            self.assertEqual(timeout, hard_timeout)
+            elapsed += timeout
+            visited.append(session)
+            return CmdResult(124, "", "", timed_out=True)
+
+        with (mock.patch.object(colab_pool, "SWEEP_S", 7), mock.patch("time.monotonic", side_effect=lambda: elapsed),
+              mock.patch.object(self.cli, "exec_code", slow_probe)):
+            pool_tick(self.cfg, self.cli, routing_rows=[], jobs=[], heavy_status="")
+            self.assertEqual(elapsed, 7)
+            self.assertEqual(len(set(visited)), 2)
+            pool_tick(self.cfg, self.cli, routing_rows=[], jobs=[], heavy_status="")
+            self.assertEqual(elapsed, 14)
+            self.assertEqual(len(set(visited)), 3)
+        self.assertEqual(self.cli.stopped, [])
+
+    def test_no_drive_submit_on_prepared_repo_uses_only_allowed_inputs(self):
+        self.cli.mount_rc = 1
+        self._up(size=1)
+        manifest, _ = self._submit("scoped")
+        payload = self.cli.job_cfg
+        self.assertEqual(manifest["session"], "pool-1")
+        self.assertEqual(list(self.cli.trees[payload["work_root"]]), ["Main.lean"])
+        self.assertTrue(payload["local_packages"].endswith("/.lake/packages"))
+        self.assertTrue(payload["cached_build"].endswith("/.lake/build"))
+        self.assertNotIn("exec:cache_status", self.cli.names())
 
     def test_tick_retries_corrupt_download_then_releases_with_diagnostic(self):
         self._up(size=1)
@@ -1203,9 +1337,10 @@ class TransportRetryTests(unittest.TestCase):
         )
         with tempfile.TemporaryDirectory() as tmp:
             cfg = ColabConfig(state_dir=Path(tmp))
-            with self.assertRaises(ColabError) as ctx:
-                _provision(cfg, cli, {"id": "pool-1", "cache": {}}, [])
-        message = str(ctx.exception)
+            rec, notes = {"id": "pool-1", "cache": {}}, []
+            _provision(cfg, cli, rec, notes)
+        message = " ".join(notes)
+        self.assertFalse(rec["drive"])
         self.assertIn("Google Drive did not mount", message)
         self.assertIn("failed after 4 attempts", message)
         self.assertNotIn("?", message)

@@ -31,6 +31,7 @@ Auth & secrets:
 from __future__ import annotations
 
 import argparse
+from contextvars import ContextVar
 from dataclasses import asdict, dataclass, field
 import datetime as dt
 import fcntl
@@ -494,6 +495,11 @@ def drive_consent_requested(res: "CmdResult") -> bool:
     return any(marker in text for marker in _DRIVE_CONSENT_MARKERS)
 
 
+# A pool tick shares one wall-clock budget across its foreground CLI subprocesses.
+# Detached provisioning and interactive commands run outside this context.
+cli_deadline: ContextVar[float | None] = ContextVar("colab_cli_deadline", default=None)
+
+
 class ColabCLI:
     """Thin subprocess wrapper over ``colab --auth <mode>``."""
 
@@ -503,6 +509,11 @@ class ColabCLI:
         self.transport_sleeper = time.sleep
 
     def run(self, *args: str, timeout: int | float | None = None) -> CmdResult:
+        if (deadline := cli_deadline.get()) is not None:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return CmdResult(124, "", "pool tick deadline reached", timed_out=True)
+            timeout = remaining if timeout is None else min(remaining, timeout)
         cmd = [self.colab_bin, "--auth", self.auth, *args]
         try:
             # Automation never opens a browser or waits at a prompt (owner, 11 Dec 2026: login
@@ -1991,12 +2002,12 @@ def watch_job(
     """Stream status & logs until finished; emit periodic heartbeats, reattach on drops, resume on loss."""
     out = stream if stream is not None else sys.stdout
     manifest = load_manifest(cfg.state_dir, job_id)
-    if manifest.get("pool_released_at") and manifest.get("exit_code") is not None:
+    if manifest.get("sweep_event") or (manifest.get("pool_released_at") and manifest.get("exit_code") is not None):
         log = job_dir(cfg.state_dir, job_id) / "out" / "run.log"
         if log.is_file():
             with log.open(encoding="utf-8", errors="replace") as fh:
                 shutil.copyfileobj(fh, out)
-        return True, manifest["exit_code"]
+        return manifest.get("exit_code") is not None, manifest.get("exit_code")
     max_restarts = int(manifest.get("max_restarts", cfg.max_restarts)) if auto_resume else 0
     hb_interval = float(
         heartbeat_interval_s
@@ -2015,7 +2026,7 @@ def watch_job(
             fcntl.flock(lock, fcntl.LOCK_EX)
             current = load_manifest(cfg.state_dir, job_id)
             if (current.get("session") == manifest["session"] and current.get("pool_token") == manifest.get("pool_token")
-                    and not current.get("pool_released_at")):
+                    and not current.get("pool_released_at") and not current.get("sweep_event")):
                 current.update(status=status, updated_at=utc_now_iso(), **updates)
                 save_manifest(cfg.state_dir, job_id, current)
             return current
@@ -2169,12 +2180,14 @@ def watch_job(
         if not session_lost:
             return False, None
 
-        if manifest.get("pool_token"):
-            from fleet.colab_pool import confirm_submit_lost
+        with _job_lock(cfg, job_id) as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            current = load_manifest(cfg.state_dir, job_id)
+            if current.get("sweep_event"):
+                return current.get("exit_code") is not None, current.get("exit_code")
+            if manifest.get("pool_token"):
+                from fleet.colab_pool import confirm_submit_lost
 
-            with _job_lock(cfg, job_id) as lock:
-                fcntl.flock(lock, fcntl.LOCK_EX)
-                current = load_manifest(cfg.state_dir, job_id)
                 if current.get("pool_token") != manifest["pool_token"]:
                     return False, None
                 if current.get("pool_released_at"):
@@ -2740,6 +2753,11 @@ def _fetch_job_locked(
     *, tick_deadline: float | None = None, tick_usage: UsageInfo | None = None,
 ) -> Path:
     manifest = load_manifest(cfg.state_dir, job_id)
+    if manifest.get("sweep_event"):
+        if (manifest.get("out_dir") and manifest.get("fetched_at")
+                and manifest.get("fetched_exit_code") == manifest.get("exit_code")):
+            return Path(manifest["out_dir"])
+        raise ColabError(f"runtime for {job_id!r} was stopped before its final outputs could be collected")
     if manifest.get("pool_released_at"):
         if manifest.get("status") == "finished-unfetched":
             raise ColabError(f"job {job_id!r} finished, but its outputs were left uncollected and the runtime was recycled")

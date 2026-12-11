@@ -11,12 +11,13 @@ What is here, and what is deliberately not:
   session is noticed at the next heartbeat and replaced. Within 30 min of that cap, and only
   while demand is on and the pool is below ``max_size``, the tick starts the replacement
   before it stops the old one.
-* Its toolchains come from an archive in Google Drive (``MyDrive/colab-runs/pool-cache``):
+* With Drive mounted, its toolchains come from an archive in Google Drive (``MyDrive/colab-runs/pool-cache``):
   elan with the pinned Lean toolchains, Mathlib's built ``.lake`` for each pinned revision,
   rust and a uv cache. An archive is keyed by what the repositories pin
   (``lean-toolchain``, ``lake-manifest.json``, ``rust-toolchain``, ``uv.lock``), so a changed
   pin builds a new one. Each repo's own ``.lake/build`` is archived beside that, keyed by
-  the same pin hash, and restored before a new session is marked free.
+  the same pin hash, and restored before a new session is marked free. Without Drive,
+  provisioning bootstraps the runtime directly and its work trees last for that session.
 * A job on a warm session uploads only what changed since that session's last sync of the
   repository: the same scoped file set ``colab-run auto`` uploads, minus the files whose
   content the session already has. It returns changed files through the same manifest diff
@@ -57,7 +58,10 @@ from fleet.colab import (
     CmdResult,
     JobSpec,
     UsageInfo,
+    cli_deadline,
     cli_detail,
+    compute_live_cu_spent,
+    job_dir,
     redact_url_queries,
     _atomic_write_json,
     _fetch_job_locked,
@@ -79,8 +83,10 @@ STOP_S = 20
 START_S = 120  # Runtime assignment; boot plus cache restore measured ~96 s (11 Dec 2026).
 CACHE_RESTORE_S = 600
 CACHE_BUILD_S = 3600  # A first Lean cache build can take 50 minutes.
-TICK_ARCHIVE_S = 120  # Shared by every stop-time archive in a tick.
-TICK_FETCH_S = 120  # Shared by all finished submissions in a tick.
+TICK_S = 55
+SWEEP_S = 30  # Includes listing, exit probes, best-effort fetches and stops.
+TICK_ARCHIVE_S = 45  # Shared by every stop-time archive in a tick.
+TICK_FETCH_S = 45  # Shared by all finished submissions in a tick.
 WATCH_SLICE_S = 900
 REMOTE_ROOT = "/content/pool"
 POOL_DIRNAME = "pool"
@@ -290,9 +296,8 @@ def _restore_key(cfg: ColabConfig, cli: ColabCLI, rec: dict[str, Any], spec: Map
     return True
 
 
-def _build_cache(cfg: ColabConfig, cli: ColabCLI, rec: dict[str, Any], spec: Mapping[str, Any]) -> None:
-    """Build a cache entry on Colab: upload what the repository pins against, bootstrap, and
-    write the archive to Drive. The session keeps the tree it built from."""
+def _bootstrap_repo(cfg: ColabConfig, cli: ColabCLI, rec: dict[str, Any], spec: Mapping[str, Any]) -> None:
+    """Bootstrap a guarded source bundle in its warm tree. Archive it when Drive is mounted."""
     from fleet.colab_auto import detect_bootstrap_steps, prepare_auto_bundle
 
     session = rec["id"]
@@ -300,7 +305,9 @@ def _build_cache(cfg: ColabConfig, cli: ColabCLI, rec: dict[str, Any], spec: Map
     bundle = prepare_auto_bundle(repo, cfg, command=["lake", "build"])
     try:
         steps = [
-            s for s in detect_bootstrap_steps(bundle.root, "", {"lean", "rust", "uv"}, "") if s["name"] in CACHE_STEPS
+            step for step in detect_bootstrap_steps(
+                bundle.root, "", {"lean", "rust", "uv"}, require_mathlib_cache=not rec["drive"],
+            ) if step["name"] in CACHE_STEPS
         ]
         if not any(s["name"] == "elan-lean" for s in steps):
             raise ColabError(f"{repo.name} pins no Lean toolchain, so there is nothing to cache")
@@ -310,20 +317,24 @@ def _build_cache(cfg: ColabConfig, cli: ColabCLI, rec: dict[str, Any], spec: Map
         if res_up.returncode != 0:
             raise ColabError(f"cache upload to {session!r} failed: {cli_detail(res_up)}")
         tree = f"{REMOTE_ROOT}/work/{spec['repo_id']}"
-        code = POOL_CACHE_BUILD.format(
-            cfg_json=json.dumps({"tree": tree, "steps": steps, "archive": _archive_path(cfg, spec)})
-        )
+        payload = {"tree": tree, "steps": steps}
+        template = POOL_BOOTSTRAP
+        if rec["drive"]:
+            template = POOL_CACHE_BUILD
+            payload["archive"] = _archive_path(cfg, spec)
+        code = template.format(cfg_json=json.dumps(payload))
         res = cli.exec_code(session, code, timeout=CACHE_BUILD_S, hard_timeout=CACHE_BUILD_S)
         if res.returncode != 0:
-            raise ColabError(f"could not build cache {spec['key']} on {session}: {cli_detail(res, 300)}")
-        rec.setdefault("cache", {})[spec["key"]] = {
-            "staged": f"{REMOTE_ROOT}/cache/{spec['key']}/lake/packages",
-            "at": utc_now_iso(),
-            "built": True,
-        }
-        # The tree the archive was built from is already synced to this repository.
+            raise ColabError(f"could not bootstrap {repo.name} on {session}: {cli_detail(res, 300)}")
+        if rec["drive"]:
+            rec.setdefault("cache", {})[spec["key"]] = {
+                "staged": f"{REMOTE_ROOT}/cache/{spec['key']}/lake/packages",
+                "at": utc_now_iso(),
+                "built": True,
+            }
         rec.setdefault("repos", {})[spec["repo_id"]] = {
             "root": str(repo),
+            "lean_key": spec["key"],
             "manifest": bundle.pre_manifest,
             "synced_at": utc_now_iso(),
             "apply_ok": True,
@@ -333,18 +344,25 @@ def _build_cache(cfg: ColabConfig, cli: ColabCLI, rec: dict[str, Any], spec: Map
 
 
 def _provision(cfg: ColabConfig, cli: ColabCLI, rec: dict[str, Any], notes: list[str]) -> None:
-    """Mount Drive and put every cache entry on a new session."""
+    """Prepare the configured repositories, using persistent archives when Drive mounts."""
     session = rec["id"]
-    res = cli.drivemount(session, cfg.drive_mount)
-    if res.returncode != 0:
-        raise ColabError(f"Google Drive did not mount on {session}: {cli_detail(res, 200)}")
+    try:
+        res = cli.drivemount(session, cfg.drive_mount)
+    except (ColabError, OSError) as exc:
+        res = CmdResult(1, "", str(exc))
+    rec["drive"] = res.returncode == 0 and not res.timed_out
+    if not rec["drive"]:
+        notes.append(f"Google Drive did not mount on {session}: {cli_detail(res, 200)}")
     for spec in cache_entries(cfg):
+        if not rec["drive"]:
+            _bootstrap_repo(cfg, cli, rec, spec)
+            continue
         if spec["key"] in rec.get("cache", {}):
             continue
         if _restore_key(cfg, cli, rec, spec):
             notes.append(f"restored cache {spec['key']} ({spec['toolchain'] or 'no toolchain'}) on {session}")
         else:
-            _build_cache(cfg, cli, rec, spec)
+            _bootstrap_repo(cfg, cli, rec, spec)
             notes.append(f"built cache {spec['key']} ({spec['toolchain'] or 'no toolchain'}) on {session}")
         restored = _restore_build_for(cfg, cli, session, spec)
         if restored:
@@ -409,7 +427,7 @@ def _stop_session(
 ) -> bool:
     # The work tree dies with the runtime. Archive `.lake/build` first so the next session
     # restores it. A session Colab already reclaimed cannot be archived; the hourly copy remains.
-    if not reclaimed and rec.get("state") in ("up", "booting"):
+    if not reclaimed and rec.get("drive", True) and rec.get("state") in ("up", "booting"):
         try:
             _archive_session_builds(cfg, cli, rec, force=True, deadline=archive_deadline)
         except Exception as exc:
@@ -638,6 +656,7 @@ def pool_status(
             {
                 "id": session_id,
                 "state": rec.get("state", "?"),
+                "drive": rec.get("drive", True),
                 "age_min": round(age, 1),
                 "idle_min": round(idle, 1),
                 "free": free,
@@ -675,7 +694,7 @@ def pool_status(
 
 
 def pool_up(cfg: ColabConfig, cli: ColabCLI, size: int | None = None) -> dict[str, Any]:
-    """Bring the pool to ``size`` sessions (default: the cap), each bootstrapped from Drive."""
+    """Bring the pool to ``size`` warm sessions (default: the cap)."""
     state = load_state(cfg)
     cap = pool_cap(cfg)
     state["desired"] = cap if size is None else max(0, min(int(size), cap))
@@ -738,6 +757,8 @@ def format_pool_status(payload: Mapping[str, Any]) -> str:
         state = row["state"] + (", free" if row["free"] else ", busy" if row["state"] == "up" else "")
         boot = f"{row['boot_seconds']:.0f}s" if isinstance(row.get("boot_seconds"), (int, float)) else "-"
         note = f"  {row['note']}" if row.get("note") and row["state"] != "up" else ""
+        if row.get("drive") is False:
+            note += "  no Drive: builds kept in memory only"
         lines.append(
             f"  {row['id']:<10} {state:<14} age {age:<6} idle {idle:<6} jobs {row['jobs']:<4} "
             f"{row['cu']:.2f} CU  boot {boot}{note}"
@@ -1477,6 +1498,10 @@ def _boot_session(
         if not ok:
             notes.append(f"{session_id} not started: {why}")
             return False, usage
+        deadline = cli_deadline.get()
+        if deadline is not None and deadline - time.monotonic() < 1:
+            notes.append(f"{session_id} boot deferred to the next tick")
+            return False, usage
         token = uuid.uuid4().hex
         lease.truncate(0)
         lease.write(token)
@@ -1559,16 +1584,160 @@ elif not os.path.exists(JOB_ROOT + "/out/pid"):
 """
 
 
+_EXIT_MARKER = re.compile(r"^SUBMIT_EXIT (-?[0-9]{1,10}) ([0-9]{1,12})$", re.MULTILINE)
+
+
+def _one_shot_candidate(m: Mapping[str, Any]) -> bool:
+    if not m.get("job_id") or not m.get("session"):
+        return False
+    if m.get("pool") or m.get("pool_token") or m.get("stopped_at") or m.get("status") == "stopped":
+        return False
+    if m.get("auto"):
+        pid = m.get("watcher_pid")
+        # Older manifests cannot establish that their watcher died.
+        return type(pid) is int and pid > 0 and not _pid_alive(pid)
+    return True
+
+
+def _fetch_orphan_changes(cfg: ColabConfig, cli: ColabCLI, m: dict[str, Any], deadline: float) -> None:
+    """Keep auto's work-tree outputs in the job directory without changing the owner's checkout."""
+    from fleet.colab_auto import pack_return_code
+
+    code = pack_return_code(pull_paths=m.get("pull_paths", []), work_root="/content/work",
+                            manifest_path="/content/pre_manifest.json")
+    remaining = deadline - time.monotonic()
+    if remaining < 1:
+        raise ColabError("return archive deadline reached")
+    res = cli.exec_code(m["session"], code, timeout=remaining, hard_timeout=remaining)
+    if res.returncode or res.timed_out:
+        raise ColabError(cli_detail(res, 200))
+    remaining = int(deadline - time.monotonic())
+    if remaining < 1:
+        raise ColabError("return download deadline reached")
+    path = job_dir(cfg.state_dir, m["job_id"]) / "return.tar.gz"
+    partial = path.with_suffix(".part")
+    try:
+        res = cli.download(m["session"], "/content/return.tar.gz", str(partial), timeout=remaining)
+        if res.returncode or res.timed_out:
+            raise ColabError(cli_detail(res, 200))
+        partial.replace(path)
+    finally:
+        partial.unlink(missing_ok=True)
+
+
+def _sweep_one_shots(
+    cfg: ColabConfig, cli: ColabCLI, manifests: Sequence[dict[str, Any]], now: dt.datetime,
+    usage: UsageInfo | None, deadline: float,
+) -> list[str]:
+    candidates = [m for m in manifests if _one_shot_candidate(m)]
+    remaining = deadline - time.monotonic()
+    if not candidates or remaining < 1:
+        return []
+    try:
+        listing = cli.sessions(timeout=min(PROBE_S, remaining))
+    except (ColabError, OSError) as exc:
+        return [f"one-shot sweep could not list sessions: {redact_url_queries(str(exc))[:200]}"]
+    if listing.returncode or listing.timed_out:
+        return []
+    live = {row["session"]: row["gpu"] for row in parse_sessions_output(listing.stdout)}
+    for sid, _ in _live_sessions(load_state(cfg)):
+        live.pop(sid, None)
+    notes = []
+    for snapshot in sorted(candidates, key=lambda m: m.get("sweep_checked_at", "")):
+        job, session = snapshot["job_id"], snapshot["session"]
+        if session not in live:
+            continue
+        if deadline - time.monotonic() < 1:
+            break
+        with _job_lock(cfg, job) as lock:
+            if not _try_lock(lock):
+                continue
+            m = load_manifest(cfg.state_dir, job)
+            if m["session"] != session or not _one_shot_candidate(m):
+                continue
+            try:
+                _sweep_one_shot(cfg, cli, m, live[session], now, usage, deadline, notes)
+            except (ColabError, OSError) as exc:
+                notes.append(f"{job}: {redact_url_queries(str(exc))[:200]}")
+    return notes
+
+
+def _sweep_one_shot(cfg: ColabConfig, cli: ColabCLI, m: dict[str, Any], hardware: str, now: dt.datetime,
+                    usage: UsageInfo | None, deadline: float, notes: list[str]) -> None:
+    job, session = m["job_id"], m["session"]
+    attached = m.get("auto", False)
+    m["sweep_checked_at"] = now.isoformat()
+    save_manifest(cfg.state_dir, job, m)
+    if not attached or hardware != DEFAULT_GPU or m.get("gpu", DEFAULT_GPU) != DEFAULT_GPU:
+        # A fresh exit marker is required even if a local watcher or an earlier tick
+        # observed completion. A failed probe never authorizes stopping a GPU.
+        timeout = min(PROBE_S, deadline - time.monotonic())
+        if timeout < 1:
+            return
+        probe = cli.exec_code(session, _job_template(_SUBMIT_EXIT_PROBE, m), timeout=timeout, hard_timeout=timeout)
+        match = _EXIT_MARKER.search(probe.stdout)
+        if probe.returncode or probe.timed_out or not match:
+            return
+        rc, finished = map(int, match.groups())
+        if not attached:
+            fetched = _parse(m.get("fetched_at"))
+            if (not m.get("sweep_stop_pending") and fetched and fetched.timestamp() >= finished
+                    and m.get("fetched_exit_code", rc) == rc):
+                return
+            if now.timestamp() - finished < 3600:
+                return
+        m["exit_code"] = rc
+
+    # Persist intent before fetching. A successful fetch followed by a failed stop
+    # must still be stopped next tick. Reserve time for the stop even if packing hangs.
+    if deadline - time.monotonic() < 2:
+        return
+    m["sweep_stop_pending"] = True
+    save_manifest(cfg.state_dir, job, m)
+    fetch_deadline = min(time.monotonic() + 12, deadline - 1)
+    remaining = fetch_deadline - time.monotonic()
+    if attached:
+        try:
+            _fetch_orphan_changes(cfg, cli, m, time.monotonic() + remaining / 2)
+        except (ColabError, OSError) as exc:
+            notes.append(f"{job}: return archive failed: {redact_url_queries(str(exc))[:200]}")
+    try:
+        remaining = fetch_deadline - time.monotonic()
+        if remaining >= 1:
+            _fetch_job_locked(job, cfg, cli, remaining, remaining, tick_deadline=fetch_deadline)
+    except (ColabError, OSError, EOFError, ValueError, tarfile.TarError) as exc:
+        notes.append(f"{job}: output collection failed: {redact_url_queries(str(exc))[:200]}")
+    timeout = min(STOP_S, deadline - time.monotonic())
+    if timeout <= 0:
+        return
+    stopped = cli.stop(session, timeout=timeout)
+    if stopped.returncode or stopped.timed_out:
+        notes.append(f"{job}: stop pending")
+        return
+    m = load_manifest(cfg.state_dir, job)
+    total = compute_live_cu_spent(m, usage)
+    delta = round(total - float(m.get("cu_spent") or 0), 4) if total is not None else None
+    event = "orphan_stopped" if attached else "finished_unfetched_stopped"
+    m.update(status="stopped", sweep_event=event, stopped_at=utc_now_iso(), cu_spent=total or 0.0,
+             balance_end_cu=usage.balance_cu if usage else None)
+    m.pop("sweep_stop_pending", None)
+    save_manifest(cfg.state_dir, job, m)
+    append_ledger(cfg.state_dir, {"event": event, "job": job, "session": session, "gpu": hardware,
+                                  "auto": attached, "cu_spent": delta, "exit_code": m.get("exit_code")})
+    notes.append(f"{job}: {event}")
+
+
 def _collect_submissions(
-    cfg: ColabConfig, cli: ColabCLI, now: dt.datetime, usage: UsageInfo | None, archive_deadline: float,
+    cfg: ColabConfig, cli: ColabCLI, manifests: Sequence[dict[str, Any]], now: dt.datetime,
+    usage: UsageInfo | None, archive_deadline: float,
 ) -> tuple[list[str], set[str]]:
     """Called under tick.lock. Skip jobs a submitter, fetcher or watcher is updating."""
-    deadline = time.monotonic() + TICK_FETCH_S
+    deadline = min(time.monotonic() + TICK_FETCH_S, cli_deadline.get() or float("inf"))
     notes = []
     finished_sessions: set[str] = set()
     pending = []
     leases = {p.stem: _lease_owner(p) for p in (pool_dir(cfg) / "locks").glob("*.lock")}
-    for m in list_jobs(cfg.state_dir):
+    for m in manifests:
         if not m.get("pool_token"):
             continue
         if not m.get("pool_released_at"):
@@ -1643,7 +1812,7 @@ def _collect_submission(
         except ColabError as exc:
             notes.append(str(exc))  # The stopping session is retried next tick.
         return
-    match = re.search(r"^SUBMIT_EXIT (-?[0-9]{1,10}) ([0-9]{1,12})$", output, re.MULTILINE)
+    match = _EXIT_MARKER.search(output)
     if match:
         rc, finished_epoch = map(int, match.groups())
     elif manifest.get("pool_finished_epoch") is not None:
@@ -1713,7 +1882,12 @@ def _single_tick(run: Callable) -> Callable:
         with (directory / "tick.lock").open("a") as lock:
             if not _try_lock(lock):
                 return {"skipped": "pool state is being updated", "actions": []}
-            return run(cfg, cli, **kwargs)
+            deadline = time.monotonic() + TICK_S
+            token = cli_deadline.set(deadline)
+            try:
+                return run(cfg, cli, **kwargs)
+            finally:
+                cli_deadline.reset(token)
 
     return locked
 
@@ -1736,6 +1910,7 @@ def pool_tick(
     Starts nothing on a GPU. Health and medical paths are not demand. A second call with the
     same world appends no decision and starts no extra session."""
     archive_deadline = time.monotonic() + TICK_ARCHIVE_S
+    sweep_deadline = time.monotonic() + SWEEP_S
     now = now or _utcnow()
     today = sample_pool_hours(cfg, now=now)
     if routing_rows is None:
@@ -1769,11 +1944,13 @@ def pool_tick(
     else:
         heavy_demand = queued_n > 0
 
-    state = load_state(cfg)
+    manifests = list_jobs(cfg.state_dir)
     usage = record_usage_quiet(cfg, cli)
-    notes = _close_dead(cfg, cli, state, usage, now)
+    notes = _sweep_one_shots(cfg, cli, manifests, now, usage, sweep_deadline)
+    state = load_state(cfg)
+    notes.extend(_close_dead(cfg, cli, state, usage, now))
     save_state(cfg, state)
-    collected, finished_sessions = _collect_submissions(cfg, cli, now, usage, archive_deadline)
+    collected, finished_sessions = _collect_submissions(cfg, cli, manifests, now, usage, archive_deadline)
     notes.extend(collected)
     state = load_state(cfg)
 
@@ -2032,7 +2209,7 @@ merge(stage + "/rust/rustup", home + "/.rustup")
 print(f"restored key={{CFG['key']}} seconds={{time.time() - t0:.0f}}")
 '''
 
-POOL_CACHE_BUILD = r'''
+POOL_BOOTSTRAP = r'''
 import json, os, shutil, subprocess, sys, tarfile, time
 CFG = json.loads({cfg_json!r})
 t0 = time.time()
@@ -2048,6 +2225,9 @@ for step in CFG["steps"]:
     rc = subprocess.run(["bash", "-c", step["script"]], cwd=tree, env=env).returncode
     if rc != 0:
         sys.exit(f"[pool-cache] bootstrap {{step['name']}} failed (exit {{rc}})")
+'''
+
+POOL_CACHE_BUILD = POOL_BOOTSTRAP + r'''
 # What makes a session warm, and nothing of the repository's own build.
 holds = [
     ("lake", os.path.join(tree, ".lake")),
@@ -2080,6 +2260,8 @@ os.makedirs(out_dir, exist_ok=True)
 
 # Mathlib's packages for this repository's pins, hard-linked from the cache (instant, no copy).
 staged = CFG.get("staged_packages")
+if CFG.get("local_packages") and os.path.isdir(CFG["local_packages"]):
+    staged = CFG["local_packages"]
 if staged:
     marker = os.path.join(tree, ".lake", ".pool-cache-key")
     current = open(marker, encoding="utf-8").read().strip() if os.path.isfile(marker) else None
@@ -2163,7 +2345,7 @@ def _pool_packages(
 ) -> tuple[str | None, str | None]:
     spec = cache_spec(git_root) if git_root is not None else None
     staged = None
-    if spec is not None and spec["lean"]:
+    if rec.get("drive", True) and spec is not None and spec["lean"]:
         entry = rec.get("cache", {}).get(spec["key"])
         if entry is None or entry.get("built"):
             # A freshly built archive has not been extracted to the staging directory yet.
@@ -2192,7 +2374,7 @@ def try_submit_on_pool(
     spec: JobSpec, cfg: ColabConfig, cli: ColabCLI, tar_path: Path, manifest: dict[str, Any], err: Any,
 ) -> CmdResult | None:
     """Launch submit's already validated bundle. The job owns the claim across CLI calls."""
-    from fleet.colab_auto import _claim_pool, classify_explicit_job
+    from fleet.colab_auto import _claim_pool, classify_explicit_job, detect_bootstrap_steps
 
     if free_session(cfg) is None:
         return None
@@ -2210,6 +2392,10 @@ def try_submit_on_pool(
         _require_live_claim(cfg, cli, claim)
         staged, key = _pool_packages(cfg, cli, claim.rec, cwd)
         repo_id = repo_id_of(cwd)
+        local_build = not claim.rec.get("drive", True) and bool(key)
+        warm_repo = claim.rec.get("repos", {}).get(repo_id, {})
+        local_packages = (f"{REMOTE_ROOT}/work/{repo_id}/.lake/packages"
+                          if local_build and warm_repo.get("lean_key") == key else None)
         if staged:
             # A restored cache may predate the first source sync. Register its build
             # tree for the usual stop-time archive without claiming the sources match.
@@ -2243,10 +2429,19 @@ def try_submit_on_pool(
                 "COLAB_RUN_RESUME": "0",
             },
         }
+        if not claim.rec.get("drive", True):
+            # Detached jobs execute only their allow-listed source tree. A repository
+            # prepared at boot can lend its packages, just as a Drive cache does.
+            job["bootstrap_steps"] = [
+                step for step in detect_bootstrap_steps(
+                    cwd, "", set(), included=set(manifest["uploaded_files"]), require_mathlib_cache=True,
+                ) if step["name"] == "elan-lean"
+            ]
         payload = {
             "work_root": job["work_root"], "out_dir": job["out_dir"], "submit_root": root,
             "removed": [], "delta": delta, "staged_packages": staged, "cache_key": key,
-            "cached_build": f"{REMOTE_ROOT}/work/{repo_id}/.lake/build" if staged else None,
+            "local_packages": local_packages,
+            "cached_build": f"{REMOTE_ROOT}/work/{repo_id}/.lake/build" if staged or local_build else None,
             "job": job,
         }
         return _launch_pool_command(cli, claim.session_id, payload)
@@ -2363,12 +2558,21 @@ def run_pool_job(
     bundle = prepare_auto_bundle(
         cwd, cfg, pull_paths=pull_paths, command=command, home=home, delta_from=delta_from
     )
+    script_args = _script_bootstrap_args(command, cwd, dict(os.environ), cfg, bundle.sub_rel)
     steps = detect_bootstrap_steps(
         bundle.root, bundle.sub_rel, set(toolchain), bundle.project_rel,
-        **_script_bootstrap_args(command, cwd, dict(os.environ), cfg, bundle.sub_rel),
+        require_mathlib_cache=not rec.get("drive", True),
+        **script_args,
     )
     staged, cache_key = _pool_packages(cfg, cli, rec, git_root)
-    if staged:
+    # Subprojects may pin a different toolchain from the provisioned repository.
+    warm_root = (
+        repo_rec and cache_key and repo_rec.get("lean_key") == cache_key and delta_from is not None
+        and not script_args.get("script_dirs") and not bundle.sub_rel and not bundle.project_rel
+        and bundle.root == git_root and all(delta_from.get(name) == bundle.pre_manifest.get(name)
+                                            for name in ("lakefile.toml", "lakefile.lean"))
+    )
+    if staged or warm_root:
         steps = [s for s in steps if s["name"] != "elan-lean"]
     claim.save(cfg)
 
@@ -2399,6 +2603,8 @@ def run_pool_job(
             "synced_at": utc_now_iso(),
             "apply_ok": False,
         }
+        if warm_root:
+            rec["repos"][repo_id]["lean_key"] = cache_key
         if isinstance(prev_repo, dict) and prev_repo.get("build_archived_at"):
             rec["repos"][repo_id]["build_archived_at"] = prev_repo["build_archived_at"]
         claim.save(cfg)
@@ -2583,7 +2789,7 @@ def run_pool_job(
             updated_at=utc_now_iso(),
             cu_spent=job_cu,
         )
-        if finished and exit_code == 0:
+        if finished and exit_code == 0 and rec.get("drive", True):
             _archive_repo_build(cfg, cli, rec, repo_id, force=False, now=now)
         save_manifest(cfg.state_dir, job_id, manifest)
         claim.save(cfg)

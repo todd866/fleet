@@ -16,10 +16,12 @@ import os
 import posixpath
 from pathlib import Path
 import re
+import shlex
 import subprocess
 import sys
 import tarfile
 import tempfile
+import tomllib
 from typing import Any, Mapping, Sequence
 
 from fleet.colab import (
@@ -458,6 +460,26 @@ def normalize_remote_command(cmd: Sequence[str]) -> list[str]:
     return out
 
 
+def _uses_mathlib(root: Path, lake_dir: str, included: set[str] | None) -> bool:
+    for name in ("lake-manifest.json", "lakefile.toml", "lakefile.lean"):
+        rel = Path(lake_dir) / name
+        if included is not None and rel.as_posix() not in included:
+            continue
+        try:
+            source = (root / rel).read_text(encoding="utf-8")
+            if name == "lake-manifest.json":
+                deps = json.loads(source).get("packages", [])
+            elif name == "lakefile.toml":
+                deps = tomllib.loads(source).get("require", [])
+            else:
+                return bool(re.search(r'^\s*require\s+(?:"[^"]+"\s*/\s*)?"?mathlib\b', source, re.M))
+            if any(isinstance(dep, dict) and dep.get("name") == "mathlib" for dep in deps):
+                return True
+        except (OSError, ValueError, TypeError, AttributeError):
+            continue
+    return False
+
+
 def detect_bootstrap_steps(
     root: Path,
     sub_rel: str,
@@ -466,6 +488,8 @@ def detect_bootstrap_steps(
     *,
     script_dirs: Sequence[str] = (),
     shell: str | None = None,
+    included: set[str] | None = None,
+    require_mathlib_cache: bool = False,
 ) -> list[dict[str, str]]:
     """Return ordered remote bootstrap steps from repo markers and classified toolchain.
 
@@ -485,7 +509,7 @@ def detect_bootstrap_steps(
         for rel_dir, dpath in reversed(search_dirs):
             for nm in names:
                 cand = dpath / nm
-                if cand.is_file():
+                if (included is None or cand.relative_to(root).as_posix() in included) and cand.is_file():
                     return rel_dir, cand
         return None
 
@@ -514,26 +538,23 @@ def detect_bootstrap_steps(
         if tc_hit is not None:
             rel_tc = (Path(tc_hit[0]) / "lean-toolchain").as_posix() if tc_hit[0] else "lean-toolchain"
             tc_install = (
-                f'tc=$(tr -d "[:space:]" < /content/work/{rel_tc}); '
-                'if [ -n "$tc" ]; then elan toolchain install "$tc" && elan default "$tc"; fi; '
+                f'tc=$(tr -d "[:space:]" < {shlex.quote(rel_tc)}); '
+                'if [ -n "$tc" ]; then elan toolchain install "$tc"; elan default "$tc"; fi; '
             )
         # Mathlib projects: fetch the prebuilt Mathlib oleans instead of compiling Mathlib from
         # source (hours on a Colab CPU; a 4 Dec 2026 test spent 50 min and was still building).
         lake_dir = lean_hit[0] if lean_hit is not None else ""
-        manifest = (root / lake_dir / "lake-manifest.json") if lake_dir else (root / "lake-manifest.json")
-        try:
-            uses_mathlib = manifest.is_file() and "mathlib" in manifest.read_text(errors="ignore").lower()
-        except OSError:
-            uses_mathlib = False
-        if uses_mathlib:
-            cd = f"cd /content/work/{lake_dir} && " if lake_dir else "cd /content/work && "
-            tc_install += f"( {cd}lake exe cache get ) || echo 'colab-run: mathlib cache get failed; lake will build from source'; "
+        if _uses_mathlib(root, lake_dir, included):
+            tc_install += f"( cd {shlex.quote('./' + lake_dir)} && lake exe cache get )"
+            if not require_mathlib_cache:
+                tc_install += " || echo 'colab-run: mathlib cache get failed; lake will build from source'"
+            tc_install += "; "
         steps.append(
             {
                 "name": "elan-lean",
                 "cwd": "",
                 "script": (
-                    'export PATH="$HOME/.elan/bin:$PATH"; '
+                    'set -eo pipefail; export PATH="$HOME/.elan/bin:$PATH"; '
                     'if ! command -v elan >/dev/null 2>&1; then '
                     "curl -sSf https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh "
                     "| sh -s -- -y --no-modify-path --default-toolchain none; "
@@ -1457,6 +1478,37 @@ def run_auto_job(
             )
         session_created = True
 
+        manifest: dict[str, Any] = {
+            "job_id": resolved_job_id,
+            "session": session,
+            "attempt": 1,
+            "auto": True,
+            "watcher_pid": os.getpid(),
+            "reason": reason,
+            "status": "launching",
+            "created_at": utc_now_iso(),
+            "updated_at": utc_now_iso(),
+            "command": cmd_list,
+            "remote_command": remote_cmd,
+            "source_dir": str(bundle.root),
+            "sub_rel": bundle.sub_rel,
+            "uploaded_files": bundle.files,
+            "bundle_bytes": bundle.raw_bytes,
+            "bytes_uploaded": bundle.tar_bytes,
+            "bootstrap_steps": [s["name"] for s in bootstrap_steps],
+            "pull_paths": norm_pulls,
+            "gpu": norm_gpu,
+            "high_mem": high_mem,
+            "use_drive": False,
+            "max_restarts": 0,
+            "poll_interval_s": poll_interval_s,
+            "balance_start_cu": usage.balance_cu,
+            "attempt_balance_start_cu": usage.balance_cu,
+            "exit_code": None,
+            "cu_spent": 0.0,
+        }
+        save_manifest(cfg.state_dir, resolved_job_id, manifest)
+
         res_up = cli.upload(session, str(bundle.tar_path), "/content/job.tar.gz")
         if res_up.returncode != 0:
             raise ColabError(
@@ -1490,34 +1542,7 @@ def run_auto_job(
                 f"remote launch failed on {session!r}: {cli_detail(res_launch)}"
             )
 
-        manifest: dict[str, Any] = {
-            "job_id": resolved_job_id,
-            "session": session,
-            "attempt": 1,
-            "auto": True,
-            "reason": reason,
-            "status": "running",
-            "created_at": utc_now_iso(),
-            "updated_at": utc_now_iso(),
-            "command": cmd_list,
-            "remote_command": remote_cmd,
-            "source_dir": str(bundle.root),
-            "sub_rel": bundle.sub_rel,
-            "uploaded_files": bundle.files,
-            "bundle_bytes": bundle.raw_bytes,
-            "bytes_uploaded": bundle.tar_bytes,
-            "bootstrap_steps": [s["name"] for s in bootstrap_steps],
-            "pull_paths": norm_pulls,
-            "gpu": norm_gpu,
-            "high_mem": high_mem,
-            "use_drive": False,
-            "max_restarts": 0,
-            "poll_interval_s": poll_interval_s,
-            "balance_start_cu": usage.balance_cu,
-            "attempt_balance_start_cu": usage.balance_cu,
-            "exit_code": None,
-            "cu_spent": 0.0,
-        }
+        manifest.update(status="running", updated_at=utc_now_iso())
         save_manifest(cfg.state_dir, resolved_job_id, manifest)
         append_ledger(
             cfg.state_dir,
