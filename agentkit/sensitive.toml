@@ -1,0 +1,54 @@
+# Which hook calls are sensitive. agentkit compiles this file in; a hook cannot
+# point itself at a different list. A call matches when any entry matches.
+# `tool`, when set, must also match the tool name.
+
+[[match]]
+field = "decision"
+regex = '^(?!allow$).+'
+why = "the guard asked or denied the call"
+
+[[match]]
+field = "cmd"
+regex = '^\s*(cred|anthropic-key-rotate)\b'
+why = "credential use or key rotation"
+
+[[match]]
+field = "cmd"
+regex = 'security\s+find-generic-password.*\s-w\b'
+why = "keychain password printed to stdout"
+
+[[match]]
+field = "cmd"
+regex = '\b(launchctl\s+(load|bootstrap|enable)|deploy-service)\b'
+why = "launchd load or service deploy"
+
+[[match]]
+field = "cmd"
+regex = '\bssh\s'
+why = "ssh to another host"
+
+[[match]]
+field = "cmd"
+regex = '\bgit\s+push\b'
+why = "git push"
+
+[[match]]
+field = "cmd"
+regex = '\bgh\s+repo\s+create\b'
+why = "repository creation"
+
+[[match]]
+field = "cmd"
+regex = '\b(trash|agent-bin)\b'
+why = "trash or agent-bin"
+
+[[match]]
+field = "path"
+regex = '/(\.config/fleet|\.local/bin)/|\.plist$'
+tool = '^(Write|Edit)$'
+why = "write to fleet config, local bin, or a plist"
+
+[[match]]
+field = "cmd"
+regex = '\b(docker|limactl)\s+(run|start|create)\b.*(-v|--mount)'
+why = "container start with a host mount"

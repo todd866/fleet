@@ -8,7 +8,7 @@ Fleet can route self-contained compute jobs (Rust/Lean/Python/Node/Julia/R/make 
 |---|---|
 | `colab-run usage [--json] [--log]` | Print live Colab compute-unit balance, hourly burn rate, active assignments, and UTC daily budget remaining. Every call appends the reading to `balance.jsonl` (below); `--log` says where, and is the path for a scheduled check that has no launchd job of its own. |
 | `colab-run pace [--json] [--pool-row]` | Is the credit pool on track to run dry at the refill? Prints balance, refill date (or assumed), target CU/day, actual CU/day over the last 3 days, and `PUSH`, `ON PACE` or `EASE`; then the warm pool (sessions up and free, CU per pool-hour). `--pool-row` prints the Colab row for a token-pool pacer. |
-| `colab-run pool up\|status\|down [--size N] [--json]` | Warm sessions: `up` keeps N (default and at most 2, leaving a session slot for one-off jobs), `status` is a heartbeat, `down` stops them. See "Warm pool". |
+| `colab-run pool up\|status\|down\|tick [--size N] [--json]` | Warm sessions: `up` keeps N (default and at most 2, leaving a session slot for one-off jobs), `status` is a heartbeat, `down` stops them, `tick` brings the pool up around demand. See "Warm pool". |
 | `colab-run predict [--json] -- <cmd...>` | The command's signature and its predicted duration and peak memory from `heavy-slot`'s history. Starts nothing. |
 | `colab-run eligible [--json] -- <cmd...>` | Classify whether `<cmd>` from the current directory is eligible for automatic Colab routing (`exit 0` eligible, `exit 1` local-only). |
 | `colab-run auto [--gpu X] [--pull PATH]... -- <cmd...>` | Automatically bundle the job's scope, bootstrap toolchains, run `<cmd>` on Colab, stream output, sync new/changed non-build files back, and stop the session. |
@@ -39,6 +39,7 @@ colab-run run --dry-run --dir ./sim --allow sweep.py --allow lib/ -- python swee
 - **Dependencies:** `--requirements requirements.txt` (relative to source root) and/or repeatable `--pip PKG`.
 - **Accelerator:** defaults strictly to **`CPU`**. A GPU runtime is never provisioned unless the job explicitly passes `--gpu T4|L4|G4|A100|H100` (and optional `--high-mem`).
 - **Authentication:** delegates exclusively to `colab --auth adc` (configurable via `colab.toml`). Fleet never copies, logs, or prints OAuth tokens or credential files.
+- **No browser, ever (owner, 11 Dec 2026).** Every new runtime asks for Google Drive consent, and the colab CLI would open a login page and wait at the terminal. `ColabCLI.run` sets `BROWSER=false`, closes stdin and detaches from the terminal; `drivemount` turns a consent request into exit 78. A job whose Drive was only auto-enabled (`--est-cu >= 5`) carries on with local checkpoints; an explicit `--drive` fails with the reason. For unattended work pass `--no-drive` and write results to `$COLAB_RUN_OUT`.
 
 ## Visible liveness, fast inspection, and safe stop
 
@@ -249,14 +250,19 @@ Owner, 11 Dec 2026: "couldn't we just keep an instance spooled up with the right
 
 ```sh
 colab-run pool up [--size N]   # keep N warm sessions (default and at most 2); prints boot time and cache steps
-colab-run pool status [--json] # a heartbeat: which sessions are alive, free, old or idle; CU per pool-hour
+colab-run pool status [--json] # a heartbeat, plus today's on-hours, idle-hours, and the busy-hour profile
 colab-run pool down            # stop them and record what each spent
+colab-run pool tick            # one idempotent pass: demand now, the hour-of-week profile, up / down / recycle
 ```
 
 - **Session.** A high-memory CPU runtime named `pool-N`. The pool never holds every Colab session slot (at most 2, and one less than `[budget] max_active_sessions`), so one-off jobs always have one.
 - **Toolchain cache** (`[pool] cache_repos`, `drive_cache_dir`). For each repository named in `colab.toml`, an archive in Google Drive (`MyDrive/colab-runs/pool-cache/<key>.tar.gz`) holds elan with the pinned Lean toolchains, Mathlib's built `.lake` (its packages after `lake exe cache get`), rust and a uv cache. The key is the content of the repository's `lean-toolchain`, `lake-manifest.json`, `rust-toolchain` and `uv.lock`, so a changed pin is a new archive and gets built the next time a session needs it. The first session builds an archive on Colab (it uploads what the repository pins against, bootstraps, and writes the archive to Drive); every session after that restores it in minutes. A job whose repository is not in the list still uses the pool; it bootstraps its own toolchain on the first job and the session keeps it.
 - **Dispatch.** `colab-run auto` claims a free session for a CPU job inside a git worktree. It uploads only the files that changed since that session's last sync of the repository: the same scoped file set a one-shot job uploads, with the same private-data and secret rules, minus the files whose content the session already has (a file deleted or untracked since is removed there). It runs the command, streams the log, returns new and changed files through the same manifest diff, and removes what the job left outside the build directories, so the tree is as synced as it was. The session stays up. One job runs on a session at a time; when none is free the job takes the one-shot path.
-- **Health.** There is no daemon. Every `colab-run pool` command and every pool job is a heartbeat. A session Colab reclaimed is closed in the ledger and replaced when the pool is next asked for its size; a session older than `[pool] max_age_min` (default 720) is recycled between jobs; while `colab-run pace` says `EASE`, a session with no job for `ease_idle_min` (default 30) is stopped and the pool scales to 0.
+- **Build tree.** Stopping a session, and every successful job (at most once an hour per repo), archives that work tree's `.lake/build` plus the lake trace and `lake-manifest.json` into the Drive cache, keyed by repo and by the toolchain/manifest hash. The file is written to `.part` and renamed into place. An archive over `[pool] build_max_gb` (default 3) is skipped and logged; the newest two per repo are kept. Provisioning restores the newest match into the work tree before the session is marked free, so the next build is the changed modules.
+- **Tick.** `colab-run pool tick` is idempotent. It keeps one CPU session free when a Colab-eligible job was routed in the last 30 minutes, a pool job is running, the heavy slots are all held with jobs queued, the current hour-of-week is busy, or a busy hour starts within 10 minutes. A second session, up to `max_size`, comes up when two or more eligible jobs are waiting or running. A free session idle past the pace limit (`push_idle_min` 60, `on_pace_idle_min` 30, `tick_ease_idle_min` 15) stops, unless this hour or the next is busy. Within 30 minutes of `max_age_min`, and while demand holds, the replacement is started before the old session stops, and the pool never goes past `max_size`. The tick never starts a GPU and never treats a health or medical path as demand. Each up, down and recycle is a line in `pool/decisions.jsonl`. An hour-of-week is busy when both of the last two weeks had eligible work in it (`pool/profile.json`).
+- **Tick timeouts.** A tick gives runtime creation 45 seconds and hands Drive mounting, cache builds and restores to a detached worker. A session stays `booting` until a heartbeat reads its worker's result. Only one worker provisions at a time. The first cache build has an hour, and each restore has ten minutes. Overlapping ticks skip immediately, and a dead owner releases its lock automatically. Stop-time archives share a deadline 45 seconds from the start of the tick. A timed-out stop leaves the session `stopping` for the next tick to check and retry.
+- **Health.** There is no daemon inside the process, and nothing keeps an idle runtime busy. Every `colab-run pool` command and every pool job is a heartbeat. A session Colab reclaimed is closed in the ledger and replaced when the pool is next asked for its size; a session older than `[pool] max_age_min` (default 720) is recycled between jobs; while `colab-run pace` says `EASE`, a heartbeat still stops a session with no job for `ease_idle_min` (default 30) and scales the pool to 0. `pool status` prints today's on-hours, idle-hours and the busy-hour profile, one line each.
+- **On demand.** When `colab-run auto` takes the one-shot path because no pool session is free or booting, it starts one CPU session in the background for the jobs that follow. The job in hand does not wait for that boot.
 - **Measure.** The ledger's `pool` rows carry each session's idle CU and each job's CU. `colab-run pool status` and `colab-run pace` print CU per pool-hour from them.
 
 **Does a long-lived runtime driven only through the `colab` CLI comply?** (read 11 Dec 2026) The [Colab FAQ](https://research.google.com/colaboratory/faq.html) and the paid-plan terms do not forbid it, with one condition this pool is built around.
@@ -347,7 +353,13 @@ Rules that did not change: the health, patient, learner, financial and PII path 
 
 ## Launchd / registry note
 
-No new launchd job is required for the Colab lane: `colab-run`, `colab-run pace` and `offload-target` run on demand, `fleet morning` already records Colab balance/burn on its existing UTC schedule (`[compute]` in `morning.toml`), and every `colab-run usage` call (with or without `--log`) appends to `balance.jsonl`, so that check is what gives the pool its daily reading. `pace-state.json` and `refills.jsonl` are written by the same calls.
+`docs/launchd/com.example.colab-pool-tick.plist` runs `colab-run pool tick` every 5 minutes (`StartInterval` 300, no `StartCalendarInterval`). It is not loaded by this change. It belongs on the Mac that holds the Colab ADC and the pool state. Replace `REPLACE_HOME`, then add a registry line:
+
+```tsv
+com.example.colab-pool-tick	HOST	Every 5 min: colab-run pool tick, CPU only, around demand	fleet	2027-03-11
+```
+
+No other launchd job is required for the Colab lane: `colab-run`, `colab-run pace` and `offload-target` run on demand, `fleet morning` already records Colab balance/burn on its existing UTC schedule (`[compute]` in `morning.toml`), and every `colab-run usage` call (with or without `--log`) appends to `balance.jsonl`, so that check is what gives the pool its daily reading. `pace-state.json` and `refills.jsonl` are written by the same calls.
 
 If an optional daily maintenance timer (for example, auditing stale sessions or refreshing the usage cache) is added later, schedule it in **UTC** through `bin/utc-daily` on `StartInterval` (never `StartCalendarInterval` with an hour) and add a `jobs.tsv` registry line following the standard format with a ~90-day review date (e.g. `2027-02-28` from `2026-11-30`):
 

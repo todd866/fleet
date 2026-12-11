@@ -49,9 +49,17 @@ max_size = 2
 # Colab deletes a runtime when it is idle and caps its life (12 hours in its FAQ). A session
 # this old is recycled between jobs; nothing keeps an idle one busy against Colab's timeout.
 max_age_min = 720
-# While the credit pool is under EASE (colab-run pace), a session with no job for this many
-# minutes is stopped and the pool scales to 0.
+# While the credit pool is under EASE (colab-run pace), a heartbeat stops a session with no
+# job for this many minutes and scales the pool to 0.
 ease_idle_min = 30
+# `colab-run pool tick` stops a free session after this many idle minutes, by pace, unless
+# the current or next hour-of-week is busy. PUSH keeps a session longer; EASE lets it go.
+push_idle_min = 60
+on_pace_idle_min = 30
+tick_ease_idle_min = 15
+# Skip a `.lake/build` archive bigger than this (GiB) and log it. The newest two per repo
+# are kept.
+build_max_gb = 3
 # Pool sessions are high-memory CPU runtimes.
 high_mem = true
 # Where the toolchain cache lives in Google Drive. An archive is built on Colab the first

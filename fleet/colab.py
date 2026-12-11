@@ -94,6 +94,12 @@ DEFAULT_POOL_MAX_SIZE = 2
 DEFAULT_POOL_MAX_AGE_MIN = 720.0
 DEFAULT_POOL_EASE_IDLE_MIN = 30.0
 DEFAULT_POOL_CACHE_DIR = "MyDrive/colab-runs/pool-cache"
+# How long `pool tick` leaves a free session up with no job, by pace. The heartbeat's
+# `ease_idle_min` is separate: under EASE it still scales the pool to 0.
+DEFAULT_POOL_PUSH_IDLE_MIN = 60.0
+DEFAULT_POOL_ON_PACE_IDLE_MIN = 30.0
+DEFAULT_POOL_TICK_EASE_IDLE_MIN = 15.0
+DEFAULT_POOL_BUILD_MAX_BYTES = 3 * 1024 * 1024 * 1024
 EX_COLAB_UNAVAILABLE = 76
 VALID_GPUS = ("T4", "L4", "G4", "A100", "H100")
 HEARTBEAT_PREFIX = "__COLAB_HEARTBEAT__="
@@ -159,6 +165,10 @@ class ColabConfig:
     pool_max_size: int = DEFAULT_POOL_MAX_SIZE
     pool_max_age_min: float = DEFAULT_POOL_MAX_AGE_MIN
     pool_ease_idle_min: float = DEFAULT_POOL_EASE_IDLE_MIN
+    pool_push_idle_min: float = DEFAULT_POOL_PUSH_IDLE_MIN
+    pool_on_pace_idle_min: float = DEFAULT_POOL_ON_PACE_IDLE_MIN
+    pool_tick_ease_idle_min: float = DEFAULT_POOL_TICK_EASE_IDLE_MIN
+    pool_build_max_bytes: int = DEFAULT_POOL_BUILD_MAX_BYTES
     pool_high_mem: bool = True
     pool_cache_dir: str = DEFAULT_POOL_CACHE_DIR
     pool_cache_repos: tuple[str, ...] = ()
@@ -306,10 +316,18 @@ class ColabConfig:
         max_size = int(num("max_size", DEFAULT_POOL_MAX_SIZE))
         max_sessions = int(pick(budget_sec, "max_active_sessions", DEFAULT_MAX_ACTIVE_SESSIONS))
         # At least one session slot stays free for one-off jobs.
+        try:
+            build_gb = float(raw.get("build_max_gb", DEFAULT_POOL_BUILD_MAX_BYTES / (1024 ** 3)))
+        except (TypeError, ValueError):
+            build_gb = DEFAULT_POOL_BUILD_MAX_BYTES / (1024 ** 3)
         return {
             "pool_max_size": max(0, min(max_size, max_sessions - 1)),
             "pool_max_age_min": max(1.0, num("max_age_min", DEFAULT_POOL_MAX_AGE_MIN)),
             "pool_ease_idle_min": max(0.0, num("ease_idle_min", DEFAULT_POOL_EASE_IDLE_MIN)),
+            "pool_push_idle_min": max(0.0, num("push_idle_min", DEFAULT_POOL_PUSH_IDLE_MIN)),
+            "pool_on_pace_idle_min": max(0.0, num("on_pace_idle_min", DEFAULT_POOL_ON_PACE_IDLE_MIN)),
+            "pool_tick_ease_idle_min": max(0.0, num("tick_ease_idle_min", DEFAULT_POOL_TICK_EASE_IDLE_MIN)),
+            "pool_build_max_bytes": max(1, int(build_gb * (1024 ** 3))),
             "pool_high_mem": bool(raw.get("high_mem", True)),
             "pool_cache_dir": str(raw.get("drive_cache_dir", DEFAULT_POOL_CACHE_DIR)).strip("/"),
             "pool_cache_repos": repos,
@@ -454,6 +472,26 @@ def generate_job_id(prefix: str = "job") -> str:
     return f"{tag}-{stamp}-{secrets.token_hex(3)}"
 
 
+DRIVE_CONSENT_RC = 78
+DRIVE_CONSENT_MESSAGE = (
+    "Google Drive needs browser consent for this runtime; automation does not open a "
+    "browser, so Drive was not mounted. The job continues with local checkpoints "
+    "(fetched back to the Mac) when Drive was only switched on automatically; pass "
+    "--no-drive to skip the attempt."
+)
+_DRIVE_CONSENT_MARKERS = (
+    "Google Drive Authorization needed",
+    "Press Enter after you have granted access",
+    "unauthorized_redirect_uri",
+)
+
+
+def drive_consent_requested(res: "CmdResult") -> bool:
+    """True when the colab CLI asked for interactive Drive consent."""
+    text = f"{res.stdout}\n{res.stderr}"
+    return any(marker in text for marker in _DRIVE_CONSENT_MARKERS)
+
+
 class ColabCLI:
     """Thin subprocess wrapper over ``colab --auth <mode>``."""
 
@@ -465,12 +503,19 @@ class ColabCLI:
     def run(self, *args: str, timeout: int | float | None = None) -> CmdResult:
         cmd = [self.colab_bin, "--auth", self.auth, *args]
         try:
+            # Automation never opens a browser or waits at a prompt (owner, 11 Dec 2026: login
+            # pages from unknown agents are "not a reliable way of doing infrastructure").
+            # BROWSER=false makes Python's webbrowser fail, no stdin and a new session (no
+            # controlling terminal, so /dev/tty cannot be opened) stop the CLI waiting for Enter.
             proc = subprocess.run(
                 cmd,
                 text=True,
                 capture_output=True,
                 check=False,
                 timeout=timeout,
+                stdin=subprocess.DEVNULL,
+                start_new_session=True,
+                env={**os.environ, "BROWSER": "false"},
             )
             return _clean_result(CmdResult(
                 returncode=proc.returncode,
@@ -518,10 +563,18 @@ class ColabCLI:
         mount_path: str = DEFAULT_DRIVE_MOUNT,
         timeout: int = 300,
     ) -> CmdResult:
-        return retry_transport(
+        res = retry_transport(
             lambda: self.run("drivemount", "-s", session, mount_path, timeout=timeout),
             self.transport_sleeper,
         )
+        if drive_consent_requested(res):
+            return CmdResult(
+                returncode=DRIVE_CONSENT_RC,
+                stdout="",
+                stderr=DRIVE_CONSENT_MESSAGE,
+                timed_out=False,
+            )
+        return res
 
     def upload(self, session: str, local_path: str, remote_path: str, timeout: int = 900) -> CmdResult:
         # The runtime's contents API answers 500 for a file in a directory that does not exist
@@ -1684,7 +1737,16 @@ def submit_job(
 
         if use_drive:
             res_dm = cli.drivemount(session, cfg.drive_mount)
-            if res_dm.returncode != 0:
+            if res_dm.returncode == DRIVE_CONSENT_RC and drive_auto_enabled:
+                # Drive was only switched on because the job is long: carry on headless.
+                print(f"colab-run: {DRIVE_CONSENT_MESSAGE}", file=sys.stderr)
+                use_drive = False
+                ckpt_dir, drive_out_dir = None, None
+                durable_warning = (
+                    f"WARNING: NO DURABLE CHECKPOINTS — job={spec.job_id}: Drive needs browser "
+                    "consent, so checkpoints stay in /content/checkpoints and are fetched back."
+                )
+            elif res_dm.returncode != 0:
                 cli.stop(session)
                 raise ColabError(
                     f"could not mount Google Drive at {cfg.drive_mount}: "
@@ -2851,9 +2913,9 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_pool = sub.add_parser(
         "pool",
-        help="Warm Colab sessions: keep one up so short jobs start in seconds (up, status, down)",
+        help="Warm Colab sessions: up, status, down, or tick (bring the pool up around demand)",
     )
-    p_pool.add_argument("action", choices=("up", "status", "down"))
+    p_pool.add_argument("action", choices=("up", "status", "down", "tick"))
     p_pool.add_argument(
         "--size",
         type=int,
@@ -2995,8 +3057,24 @@ def main(argv: Sequence[str] | None = None) -> int:
             return 0 if u.balance_cu is not None else 1
 
         if args.subcmd == "pool":
-            from fleet.colab_pool import format_pool_status, pool_down, pool_status, pool_up
+            from fleet.colab_pool import format_pool_status, format_pool_tick, pool_down, pool_status, pool_tick, pool_up
 
+            if args.action == "tick":
+                from fleet.colab_routing import resolve_decision_log_path
+                from fleet.job_size import jobs_log_path
+
+                payload = pool_tick(
+                    cfg,
+                    cli,
+                    routing_log=resolve_decision_log_path(getattr(args, "config", None)),
+                    heavy_slot_dir=jobs_log_path().parent,
+                    probe_heavy=True,
+                )
+                if args.json:
+                    print(json.dumps(payload, indent=2))
+                else:
+                    print(format_pool_tick(payload))
+                return 0
             if args.action == "up":
                 payload = pool_up(cfg, cli, args.size)
             elif args.action == "down":
@@ -3007,7 +3085,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 print(json.dumps(payload, indent=2))
             else:
                 print(format_pool_status(payload))
-            return 2 if int(payload["cap"]) == 0 and args.action == "up" else 0
+            return 2 if int(payload.get("cap") or 0) == 0 and args.action == "up" else 0
 
         if args.subcmd == "pace":
             from fleet.colab_pace import PUSH_GPU_HINT_AFTER_H, compute_pace, format_pace, gpu_shortfall

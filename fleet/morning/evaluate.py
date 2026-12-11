@@ -76,6 +76,7 @@ def evaluate(snapshot, config, now):
     rows.extend(_coverage(snapshot.get("coverage"), now))
     rows.extend(_agentkit(snapshot.get("agentkit")))
     rows.extend(_security_evidence(snapshot.get("security_evidence"), now))
+    rows.extend(_security_review(snapshot.get("security_review"), now))
     rows.extend(_surface_probes(snapshot.get("surface_probes"), config))
     rows.extend(_job_reviews(snapshot.get("job_reviews"), now))
     rows.extend(_upstream(snapshot.get("upstream"), config, now))
@@ -1450,6 +1451,56 @@ def _security_evidence(doc, now):
         rows.append(_row(key, status, "security", name, value, datum, detail))
     return rows or [_row("sec:verify", "warn", "security", "security evidence", "empty", "check.json",
                          "verifier output contains no check results")]
+
+
+def _security_review(doc, now):
+    """One digest row: cases, verdicts by kind, open high, active acks, reviewer heartbeat."""
+    if not isinstance(doc, dict):
+        return []
+    if doc.get("error"):
+        return [_row("security-review", "fail", "security", "review", "unread", "no heartbeat", str(doc["error"]))]
+    verdicts = doc.get("verdicts") if isinstance(doc.get("verdicts"), dict) else {}
+
+    def count(key):
+        try:
+            return int(verdicts.get(key) or 0)
+        except (TypeError, ValueError):
+            return 0
+
+    def whole(key):
+        try:
+            return int(doc.get(key) or 0)
+        except (TypeError, ValueError):
+            return 0
+
+    cases = whole("cases")
+    high = whole("open_high")
+    acks_n = whole("acks_active")
+    try:
+        generated = int(doc.get("generated") or 0)
+    except (TypeError, ValueError):
+        generated = 0
+    if generated <= 0:
+        age = "heartbeat none"
+        stale = True
+    else:
+        age_s = max(0, now - generated)
+        age = f"heartbeat {age_s // 60} min" if age_s < 3600 else f"heartbeat {age_s // 3600} h"
+        stale = age_s > 36 * 3600
+    status = "fail" if stale or high else "info"
+    datum = (
+        f"consistent {count('consistent')} · unclear {count('unclear')} · "
+        f"inconsistent {count('inconsistent')} · {high} high · {acks_n} acks · {age}"
+    )
+    parts = []
+    for item in doc.get("acks") or []:
+        if not isinstance(item, dict):
+            continue
+        bits = [str(item.get("rule") or ""), str(item.get("fingerprint") or "")[:8], str(item.get("why") or "")]
+        text = " ".join(bit for bit in bits if bit)
+        if text:
+            parts.append(text)
+    return [_row("security-review", status, "security", "review", f"{cases} cases", datum, "; ".join(parts))]
 
 
 def _surface_probes(doc, config):

@@ -7,7 +7,7 @@ one changes it starts an agent to find out why.
 
 | Wire | Raises when |
 |---|---|
-| `files` | a login, shell-startup, sudo, ssh or guard-config file changes (`files` in the config); so do tripwire's own config and programs, the Python that runs them and the investigator's provider program, which are always watched |
+| `files` | a login, shell-startup, sudo, ssh or guard-config file changes (`files` in the config); so do tripwire's own config and programs, the Python that runs them and the investigator's provider program, which are always watched. A provider Mach-O that stays signed by the same team does not raise (see below) |
 | `guards` | a provider's hook file stops calling the guard, or calls it from somewhere else (`must_contain`) |
 | `tripwire` | part of tripwire's own saved state is missing or does not carry its seal |
 | `launchd` | a plist appears whose label the job registry does not list, or any plist changes |
@@ -16,7 +16,18 @@ one changes it starts an agent to find out why.
 | `public_repos` | a repository of the signed-in GitHub account becomes public (`"github": true` in the config; one Mac is enough) |
 
 The first `tripwire check` records a baseline and raises nothing. After that a change raises
-once, and the baseline moves on. An incident is a folder under
+once, and the baseline moves on. A watched Mach-O's fingerprint is
+`sha:<16>|team:<TeamIdentifier>|sig:ok`. The team is empty when the binary is unsigned, ad-hoc,
+or `TeamIdentifier` is not set, and the signature is `sig:bad` when `codesign --verify --strict`
+fails. A provider program whose old and new values name the same non-empty team, and whose new
+value is `sig:ok`, is an ordinary self-update: tripwire appends one line to
+`ordinary-updates.jsonl` (`t`, `path`, `before`, `after`, `team`) and moves the baseline, and
+does not raise. A different team, an empty team, a bad signature, a Mach-O that is not a
+provider, and every other file still raise. An older baseline value with no `|team:` is that
+same ordinary update only when the new sha differs and the new binary is signed by a team; the
+same sha merely gaining a team still raises once.
+
+An incident is a folder under
 `~/.local/state/fleet/tripwire/incidents/` holding `incident.json` (the evidence), `brief.md`
 (what the agent was told), `agent.log` and the agent's `report.md`, whose first line is exactly
 `VERDICT: BENIGN`, `VERDICT: NEEDS REVIEW`, `VERDICT: SUSPICIOUS` or `VERDICT: HOSTILE`,
@@ -89,8 +100,10 @@ whether the incident was a drill, and seals the report. A report is then read on
 verdict and seal are judged over the same bytes. The investigator is this checkout's own file,
 run by the same Python, with a PATH of system folders; its provider program is passed by
 absolute path, pinned by SHA-256 in the sealed record, checked again before use, and watched,
-so a replaced provider raises an incident and is not used for the check that notices it. A
-provider swapped in the moment between that check and its start is not caught; under the rule
+so a provider whose signing team changed, or whose signature does not verify, raises an
+incident and is not used for the check that notices it. A binary still signed by the same
+team is recorded as an ordinary update and is used. A provider swapped in the moment between
+that check and its start is not caught; under the rule
 above the most it can do is let a held job or process go on an hour early.
 `tripwire-investigate` run by hand prints an answer and saves nothing.
 

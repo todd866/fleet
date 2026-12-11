@@ -744,6 +744,12 @@ fn should_run_offload_check() -> bool {
     if env::var("REMOTE_RUN").ok().as_deref() == Some("1") {
         return false;
     }
+    // A build that asks to be routed is routed even under launchd: pool-drain's workers run
+    // inside the pool-drain launchd job, and without this their lake builds never reached the
+    // warm Colab pool (11 Dec 2026: pool idle 2.4 h while 11 lake builds ran here).
+    if env::var("HEAVY_SLOT_ROUTE").ok().as_deref() == Some("1") {
+        return true;
+    }
     let xpc = env::var("XPC_SERVICE_NAME").unwrap_or_else(|_| "0".to_string());
     if xpc != "0" && !xpc.starts_with("application.") {
         return false;

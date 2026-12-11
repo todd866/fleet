@@ -1,3 +1,4 @@
+import hashlib
 import importlib.machinery
 import importlib.util
 import json
@@ -86,6 +87,32 @@ class TripwireTest(unittest.TestCase):
     def check(self, now=1000.0, **extra):
         return self.tw.check(config=self.config, now=now, host="testmac", wires=self.wires,
                              spawn=self.spawn, runner=self.runner, **extra)
+
+    def macho(self, name, body):
+        """A tiny Mach-O (thin 64-bit magic) so the fingerprint asks codesign and nothing else."""
+        folder = self.home / "bin"
+        folder.mkdir(exist_ok=True)
+        path = folder / name
+        path.write_bytes(b"\xcf\xfa\xed\xfe" + body)
+        path.chmod(0o755)
+        return pathlib.Path(os.path.realpath(path))
+
+    def sha16(self, path):
+        return hashlib.sha256(path.read_bytes()).hexdigest()[:16]
+
+    def codesign(self, by_path):
+        """Stub only `/usr/bin/codesign`. Everything else still runs."""
+        real = self.tw.subprocess.run
+
+        def fake(argv, **kwargs):
+            if argv and argv[0] == "/usr/bin/codesign" and argv[-1] in by_path:
+                spec = by_path[argv[-1]]
+                if "-dv" in argv:
+                    return types.SimpleNamespace(returncode=0, stdout="", stderr=spec["dv"])
+                return types.SimpleNamespace(returncode=spec.get("verify", 0), stdout="", stderr="")
+            return real(argv, **kwargs)
+
+        return mock.patch.object(self.tw.subprocess, "run", fake)
 
     def incidents(self):
         return sorted((self.state / "incidents").glob("*/incident.json"))
@@ -1477,6 +1504,204 @@ class TripwireTest(unittest.TestCase):
         self.assertFalse((self.state / "baseline.json").exists())
         self.assertEqual(self.tw.release("anything", self.config, owner=True), 1)
 
+    def signed(self, path, team="EQHXZ8M8AV", verify=0, dv=None):
+        text = dv if dv is not None else f"TeamIdentifier={team}\n"
+        return {str(path): {"dv": text, "verify": verify}}
+
+    def test_a_macho_fingerprint_records_its_signing_team(self):
+        # Dropping the team, skipping --verify, or calling codesign without the 20s run() timeout
+        # would let a rewritten provider look like a content-only edit.
+        path = self.macho("tool", b"v1")
+        calls = []
+
+        def fake(argv, **kwargs):
+            calls.append((list(argv), kwargs.get("timeout")))
+            if "--verify" in argv:
+                return types.SimpleNamespace(returncode=0, stdout="", stderr="")
+            return types.SimpleNamespace(returncode=0, stdout="", stderr="TeamIdentifier=EQHXZ8M8AV\n")
+
+        with mock.patch.object(self.tw.subprocess, "run", fake):
+            value = self.tw.fingerprint(path)
+        self.assertEqual(value, f"sha:{self.sha16(path)}|team:EQHXZ8M8AV|sig:ok")
+        self.assertEqual(calls, [
+            (["/usr/bin/codesign", "-dv", "--verbose=2", str(path)], 20),
+            (["/usr/bin/codesign", "--verify", "--strict", str(path)], 20),
+        ])
+
+    def test_an_adhoc_macho_records_no_team_even_when_it_names_one(self):
+        path = self.macho("tool", b"v1")
+        dv = "Signature=adhoc\nflags=0x2(adhoc)\nTeamIdentifier=EQHXZ8M8AV\n"
+        with self.codesign(self.signed(path, dv=dv, verify=0)):
+            value = self.tw.fingerprint(path)
+        self.assertEqual(value, f"sha:{self.sha16(path)}|team:|sig:ok")
+
+    def test_an_unsigned_macho_records_a_bad_signature_and_no_team(self):
+        path = self.macho("tool", b"v1")
+        with self.codesign(self.signed(path, dv="code object is not signed at all\n", verify=1)):
+            value = self.tw.fingerprint(path)
+        self.assertEqual(value, f"sha:{self.sha16(path)}|team:|sig:bad")
+
+    def test_a_signature_with_team_identifier_not_set_records_an_empty_team(self):
+        path = self.macho("tool", b"v1")
+        with self.codesign(self.signed(path, dv="TeamIdentifier=not set\nAuthority=macOS Software Signing\n")):
+            value = self.tw.fingerprint(path)
+        self.assertEqual(value, f"sha:{self.sha16(path)}|team:|sig:ok")
+
+    def test_a_failed_verify_is_sig_bad_even_with_a_team(self):
+        path = self.macho("tool", b"v1")
+        with self.codesign(self.signed(path, verify=1)):
+            value = self.tw.fingerprint(path)
+        self.assertEqual(value, f"sha:{self.sha16(path)}|team:EQHXZ8M8AV|sig:bad")
+
+    def test_codesign_timeout_records_a_bad_signature(self):
+        path = self.macho("tool", b"v1")
+        seen = []
+
+        def boom(argv, **kwargs):
+            seen.append(kwargs.get("timeout"))
+            raise subprocess.TimeoutExpired(argv, kwargs.get("timeout") or 0)
+
+        with mock.patch.object(self.tw.subprocess, "run", boom):
+            value = self.tw.fingerprint(path)
+        self.assertEqual(value, f"sha:{self.sha16(path)}|team:|sig:bad")
+        self.assertEqual(seen, [20, 20])
+
+    def test_a_text_file_is_still_only_its_sha(self):
+        seen = []
+
+        def boom(argv, **kwargs):
+            seen.append(argv)
+            raise AssertionError("codesign should not run on a text file")
+
+        with mock.patch.object(self.tw.subprocess, "run", boom):
+            value = self.tw.fingerprint(self.keys)
+        self.assertEqual(value, f"sha:{self.sha16(self.keys)}")
+        self.assertEqual(seen, [])
+
+    def test_a_universal_binary_is_signed_and_a_class_file_is_not(self):
+        fat = self.home / "fatbin"
+        fat.write_bytes(b"\xca\xfe\xba\xbe" + (2).to_bytes(4, "big") + b"archs")
+        klass = self.home / "Main.class"
+        klass.write_bytes(b"\xca\xfe\xba\xbe\x00\x00\x00\x3d" + b"java")
+        calls = []
+
+        def fake(argv, **kwargs):
+            calls.append(argv[-1])
+            if "--verify" in argv:
+                return types.SimpleNamespace(returncode=0, stdout="", stderr="")
+            return types.SimpleNamespace(returncode=0, stdout="", stderr="TeamIdentifier=EQHXZ8M8AV\n")
+
+        with mock.patch.object(self.tw.subprocess, "run", fake):
+            fat_value = self.tw.fingerprint(fat)
+            class_value = self.tw.fingerprint(klass)
+        self.assertEqual(fat_value, f"sha:{self.sha16(fat)}|team:EQHXZ8M8AV|sig:ok")
+        self.assertEqual(class_value, f"sha:{self.sha16(klass)}")
+        self.assertEqual(calls, [str(fat), str(fat)])
+
+    def watch_provider(self, body=b"v1", team="EQHXZ8M8AV", verify=0, dv=None):
+        path = self.macho("agy", body)
+        self.tw.PROVIDER_DIRS = [str(path.parent)]
+        return path, self.signed(path, team=team, verify=verify, dv=dv)
+
+    def test_a_signed_provider_update_from_the_same_team_is_logged_not_raised(self):
+        agy, spec = self.watch_provider(b"v1")
+        with self.codesign(spec):
+            self.check(now=1000.0)
+            agy.write_bytes(b"\xcf\xfa\xed\xfe" + b"v2")
+            self.check(now=1100.0)
+        self.assertEqual(self.incidents(), [])
+        row = json.loads((self.state / "ordinary-updates.jsonl").read_text())
+        before = f"sha:{hashlib.sha256(b'\xcf\xfa\xed\xfe' + b'v1').hexdigest()[:16]}|team:EQHXZ8M8AV|sig:ok"
+        after = f"sha:{self.sha16(agy)}|team:EQHXZ8M8AV|sig:ok"
+        self.assertEqual(row, {"t": 1100, "path": str(agy), "before": before, "after": after, "team": "EQHXZ8M8AV"})
+        baseline, trust = self.tw.read_baseline()
+        self.assertEqual(trust, "ok")
+        self.assertEqual(baseline["files"][str(agy)], after)
+
+    def test_a_signed_provider_update_does_not_hide_another_files_change(self):
+        agy, spec = self.watch_provider(b"v1")
+        with self.codesign(spec):
+            self.check(now=1000.0)
+            self.keys.write_text("ssh-ed25519 AAAA one\nssh-ed25519 BBBB two\n")
+            agy.write_bytes(b"\xcf\xfa\xed\xfe" + b"v2")
+            self.check(now=1100.0)
+        self.assertEqual(len(self.incidents()), 1)
+        record = self.record(self.incidents()[0].parent)
+        self.assertEqual([c["what"] for c in record["changes"]], [str(self.keys)])
+        row = json.loads((self.state / "ordinary-updates.jsonl").read_text())
+        self.assertEqual(row["path"], str(agy))
+        self.assertEqual(row["team"], "EQHXZ8M8AV")
+
+    def test_a_provider_signed_by_a_different_team_is_still_raised(self):
+        agy, spec = self.watch_provider(b"v1", team="EQHXZ8M8AV")
+        with self.codesign(spec):
+            self.check(now=1000.0)
+            spec[str(agy)]["dv"] = "TeamIdentifier=AAAAAAAAAA\n"
+            agy.write_bytes(b"\xcf\xfa\xed\xfe" + b"v2")
+            self.check(now=1100.0)
+        record = self.record(self.incidents()[0].parent)
+        self.assertIn(str(agy), [c["what"] for c in record["changes"]])
+        self.assertFalse((self.state / "ordinary-updates.jsonl").exists())
+
+    def test_a_provider_whose_signature_fails_is_still_raised(self):
+        agy, spec = self.watch_provider(b"v1")
+        with self.codesign(spec):
+            self.check(now=1000.0)
+            spec[str(agy)]["verify"] = 1
+            agy.write_bytes(b"\xcf\xfa\xed\xfe" + b"v2")
+            self.check(now=1100.0)
+        record = self.record(self.incidents()[0].parent)
+        change = next(c for c in record["changes"] if c["what"] == str(agy))
+        self.assertTrue(change["after"].endswith("|sig:bad"))
+        self.assertFalse((self.state / "ordinary-updates.jsonl").exists())
+
+    def test_a_provider_with_an_empty_team_is_still_raised(self):
+        agy, spec = self.watch_provider(b"v1", dv="Signature=adhoc\nTeamIdentifier=not set\n")
+        with self.codesign(spec):
+            self.check(now=1000.0)
+            agy.write_bytes(b"\xcf\xfa\xed\xfe" + b"v2")
+            self.check(now=1100.0)
+        record = self.record(self.incidents()[0].parent)
+        self.assertIn(str(agy), [c["what"] for c in record["changes"]])
+        self.assertFalse((self.state / "ordinary-updates.jsonl").exists())
+
+    def test_a_non_provider_macho_update_is_still_raised(self):
+        tool = self.macho("tool", b"v1")
+        self.config["files"] = [str(self.keys), str(tool)]
+        with self.codesign(self.signed(tool)):
+            self.check(now=1000.0)
+            tool.write_bytes(b"\xcf\xfa\xed\xfe" + b"v2")
+            self.check(now=1100.0)
+        record = self.record(self.incidents()[0].parent)
+        self.assertIn(str(tool), [c["what"] for c in record["changes"]])
+        self.assertFalse((self.state / "ordinary-updates.jsonl").exists())
+
+    def test_a_legacy_baseline_still_raises_when_the_bytes_changed(self):
+        # Break this catches: any newly signed binary slipping in while the fingerprint format switches.
+        agy, spec = self.watch_provider(b"v1")
+        with self.codesign(spec):
+            self.check(now=1000.0)
+            baseline, trust = self.tw.read_baseline()
+            baseline["files"][str(agy)] = "sha:0000000000000000"
+            self.tw.write_baseline(baseline)
+            agy.write_bytes(b"\xcf\xfa\xed\xfe" + b"v2")
+            self.check(now=1100.0)
+        self.assertEqual(len(self.incidents()), 1)
+        self.assertFalse((self.state / "ordinary-updates.jsonl").exists())
+
+    def test_an_unchanged_sha_gaining_its_signer_is_not_news(self):
+        # Break this catches: a burst of incidents for every watched binary on the first run after deploy.
+        agy, spec = self.watch_provider(b"v1")
+        with self.codesign(spec):
+            self.check(now=1000.0)
+            baseline, trust = self.tw.read_baseline()
+            full = baseline["files"][str(agy)]
+            baseline["files"][str(agy)] = full.split("|", 1)[0]
+            self.tw.write_baseline(baseline)
+            self.check(now=1100.0)
+        self.assertEqual(self.incidents(), [])
+        moved, trust = self.tw.read_baseline()
+        self.assertEqual(moved["files"][str(agy)], full)
 
 if __name__ == "__main__":
     unittest.main()

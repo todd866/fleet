@@ -12,6 +12,11 @@
 //! HMAC of the whole command. The HMAC key is a random file beside the ledger and never leaves
 //! this machine. No environment variables are written.
 //!
+//! A sensitive call also carries `task` (the session's reason, redacted, at most 300 characters),
+//! `task_h` (HMAC of that reason) and `task_src`. Finding the reason reads at most the last
+//! 256 KiB of a transcript, or `AGENTKIT_BRIEF` / `AGENTKIT_JOB_LABEL` when a worker or a job
+//! set them. Those two are read, never written, and a missing or unreadable source is `unknown`.
+//!
 //! Path: `<agentkit state>/decisions.jsonl`, under the account's home. No environment variable
 //! moves it or switches it off: the hook's environment is the guarded agent's. The test suite
 //! passes `--state DIR` and `--ledger PATH|off` to the hook instead.
@@ -21,14 +26,18 @@ use fancy_regex::{Captures, Regex};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::fs::{self, OpenOptions};
-use std::io::{Read, Write};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::os::unix::fs::OpenOptionsExt;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::OnceLock;
 
 pub const MAX_LEDGER_BYTES: u64 = 256 * 1024 * 1024;
 pub const MAX_CMD: usize = 2048;
 const MAX_FIELD: usize = 512;
+const TASK_CHARS: usize = 300;
+/// A transcript larger than this is read from the end only, so a hook stays under 50 ms.
+/// Enough for a long autonomous stretch of tool output since the last owner turn (one was 660 KB).
+const TRANSCRIPT_TAIL_BYTES: u64 = 8 * 1024 * 1024;
 
 /// Where the ledger goes in a state folder.
 pub fn ledger_path(state_dir: &Path) -> PathBuf {
@@ -114,7 +123,7 @@ pub fn build_line(
         "rule": decision.rule,
         "pid": pid,
         "ppid": ppid,
-        "session": cut(&redact(session, key).0, 128),
+        "session": cut(&session_field(session, key), 128),
         "tool": cut(tool, 64),
         "cwd": cut(&redact(cwd, key).0, MAX_FIELD),
     });
@@ -134,7 +143,290 @@ pub fn build_line(
     if !decision.is_allow() {
         obj.insert("reason".into(), Value::String(cut(&redact(&decision.reason, key).0, 300)));
     }
+    if crate::sensitive::is_sensitive(tool, &command, target, decision.decision) {
+        let (task, src) = task_of(value);
+        let (red, _) = redact(&task, key);
+        obj.insert("sensitive".into(), json!(true));
+        obj.insert("task".into(), Value::String(cut_chars(&red, TASK_CHARS)));
+        obj.insert("task_h".into(), Value::String(mac_hex(key, task.as_bytes(), 16)));
+        obj.insert("task_src".into(), Value::String(src.to_string()));
+    }
     row.to_string()
+}
+
+/// The session's reason and where it came from. Never panics: a missing, huge, or unreadable
+/// source is `("unknown", "unknown")`.
+pub fn task_of(value: &Value) -> (String, &'static str) {
+    if let Some(text) = brief_text() {
+        return (text, "brief");
+    }
+    if let Some((text, prompt_source)) = transcript_task(value) {
+        let src = classify_task(&text, prompt_source.as_deref());
+        return (text, src);
+    }
+    if let Some(label) = env_trimmed("AGENTKIT_JOB_LABEL") {
+        let label: String = label.chars().take(TASK_CHARS).collect();
+        if !label.is_empty() {
+            return (format!("job:{label}"), "job");
+        }
+    }
+    ("unknown".to_string(), "unknown")
+}
+
+/// Append one sensitive note. Same failure rules as [`record`]: nothing is raised.
+pub fn append_note(ledger: Option<&Path>, text: &str, session: &str) {
+    let Some(path) = ledger else { return };
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let key = hmac_key(path);
+        let (note, _) = redact(text, key.as_deref());
+        let (session, _) = redact(session, key.as_deref());
+        let line = json!({
+            "t": now_iso(),
+            "tool": "note",
+            "sensitive": true,
+            "note": cut_chars(&note, TASK_CHARS),
+            "session": cut_chars(&session, 128),
+        })
+        .to_string();
+        let _ = append_line(path, &line);
+    }));
+}
+
+fn env_trimmed(key: &str) -> Option<String> {
+    let value = std::env::var(key).ok()?;
+    let value = value.trim();
+    (!value.is_empty()).then(|| value.to_string())
+}
+
+fn brief_text() -> Option<String> {
+    let path = env_trimmed("AGENTKIT_BRIEF")?;
+    let bytes = read_prefix(Path::new(&path), 4096)?;
+    let text = String::from_utf8_lossy(&bytes);
+    let text: String = text.trim().chars().take(TASK_CHARS).collect();
+    (!text.is_empty()).then_some(text)
+}
+
+/// `prompt_source` is Claude Code's `promptSource` on the user row when present:
+/// `typed`, `queued` and `suggestion_accepted` are the owner at the keyboard; `system` is a
+/// scheduled wake-up, task notification or other harness-injected turn.
+fn classify_task(text: &str, prompt_source: Option<&str>) -> &'static str {
+    let text = text.trim();
+    if text.starts_with("📬 agent-mail") {
+        return "mail";
+    }
+    match prompt_source {
+        Some("typed" | "queued" | "suggestion_accepted") => return "owner",
+        Some(_) => return "wakeup",
+        None => {}
+    }
+    if text.starts_with("<<autonomous-loop")
+        || text.starts_with("<scheduled-wakeup")
+        || text.starts_with("scheduled-wakeup")
+    {
+        "wakeup"
+    } else if text.starts_with("📬 agent-mail") {
+        "mail"
+    } else {
+        "owner"
+    }
+}
+
+/// A subagent file `…/<session>/subagents/….jsonl` is read as `<session>.jsonl`.
+fn parent_transcript(path: &Path) -> PathBuf {
+    let comps: Vec<_> = path.components().collect();
+    let Some(i) = comps.iter().rposition(|c| matches!(c, Component::Normal(name) if *name == "subagents")) else {
+        return path.to_path_buf();
+    };
+    if i == 0 {
+        return path.to_path_buf();
+    }
+    let session: PathBuf = comps[..i].iter().collect();
+    session.with_extension("jsonl")
+}
+
+fn transcript_task(value: &Value) -> Option<(String, Option<String>)> {
+    let raw = value.get("transcript_path").and_then(|p| p.as_str()).filter(|s| !s.is_empty())?;
+    let path = parent_transcript(Path::new(raw));
+    if let Some(found) = scan_tail(&path, None) {
+        return Some(found);
+    }
+    // A resumed or continued Claude session keeps writing to another file in the same folder
+    // while the hook is still given the original (sometimes a title-only stub). Rows there carry
+    // the hook's session id, so read the newest file and keep only this session's rows.
+    let session = value.get("session_id").and_then(|s| s.as_str()).filter(|s| !s.is_empty())?;
+    let newest = newest_sibling(&path)?;
+    scan_tail(&newest, Some(session))
+}
+
+/// Read a growing tail (256 KiB, 2 MiB, then the cap) so the usual case stays small.
+fn scan_tail(path: &Path, session: Option<&str>) -> Option<(String, Option<String>)> {
+    let size = fs::metadata(path).ok()?.len();
+    for cap in [256 * 1024, 2 * 1024 * 1024, TRANSCRIPT_TAIL_BYTES] {
+        let (dropped_partial, bytes) = read_tail(path, cap)?;
+        if let Some(found) = last_user_text(&bytes, dropped_partial, session) {
+            return Some(found);
+        }
+        if size <= cap {
+            break;
+        }
+    }
+    None
+}
+
+/// The most recently modified other `.jsonl` file beside `path`.
+fn newest_sibling(path: &Path) -> Option<PathBuf> {
+    let dir = path.parent()?;
+    let mut best: Option<(std::time::SystemTime, PathBuf)> = None;
+    for entry in fs::read_dir(dir).ok()?.flatten() {
+        let p = entry.path();
+        if p == path || p.extension().and_then(|e| e.to_str()) != Some("jsonl") {
+            continue;
+        }
+        let Ok(meta) = entry.metadata() else { continue };
+        if !meta.is_file() {
+            continue;
+        }
+        let Ok(m) = meta.modified() else { continue };
+        if best.as_ref().is_none_or(|(t, _)| m > *t) {
+            best = Some((m, p));
+        }
+    }
+    best.map(|(_, p)| p)
+}
+
+fn last_user_text(bytes: &[u8], drop_first: bool, session: Option<&str>) -> Option<(String, Option<String>)> {
+    let text = String::from_utf8_lossy(bytes);
+    let mut lines: Vec<&str> = text.lines().collect();
+    if drop_first && !lines.is_empty() {
+        lines.remove(0);
+    }
+    let marked_transcript = text.contains("\"promptSource\"");
+    for line in lines.into_iter().rev() {
+        // Cheap filter before parsing: most of an 8 MiB tail is tool output.
+        if !line.contains("\"user\"") {
+            continue;
+        }
+        let Ok(row) = serde_json::from_str::<Value>(line) else { continue };
+        if row.get("type").and_then(|t| t.as_str()) != Some("user") {
+            continue;
+        }
+        if let Some(want) = session {
+            let mine = ["session_id", "sessionId"]
+                .iter()
+                .any(|k| row.get(*k).and_then(|v| v.as_str()) == Some(want));
+            if !mine {
+                continue;
+            }
+        }
+        // Harness companions (a loaded skill's text, attachments) are not anyone's request.
+        if row.get("sourceToolUseID").is_some()
+            || row.get("turnCompanion").and_then(|v| v.as_bool()) == Some(true)
+        {
+            continue;
+        }
+        let Some(content) = row.get("message").and_then(|m| m.get("content")).or_else(|| row.get("content")) else {
+            continue;
+        };
+        let Some(raw) = text_of_content(content) else { continue };
+        let cleaned = strip_blocks(&raw);
+        let cleaned = cleaned.trim();
+        if cleaned.is_empty() {
+            continue;
+        }
+        let source = row.get("promptSource").and_then(|p| p.as_str()).map(str::to_string);
+        if source.is_some() {
+            // Claude Code marks every real turn; once a marked row is found it wins.
+            return Some((cleaned.to_string(), source));
+        }
+        if !marked_transcript {
+            return Some((cleaned.to_string(), None));
+        }
+    }
+    // A transcript whose rows carry `promptSource` treats unmarked rows as harness content;
+    // one without it (older CLI, other providers) returned its newest row above.
+    None
+}
+
+fn text_of_content(content: &Value) -> Option<String> {
+    match content {
+        Value::String(text) => Some(text.clone()),
+        Value::Array(parts) => {
+            let mut out = String::new();
+            for part in parts {
+                if part.get("type").and_then(|t| t.as_str()) == Some("tool_result") {
+                    continue;
+                }
+                let Some(text) = part.get("text").and_then(|t| t.as_str()).or_else(|| part.as_str()) else {
+                    continue;
+                };
+                if !out.is_empty() {
+                    out.push('\n');
+                }
+                out.push_str(text);
+            }
+            (!out.is_empty()).then_some(out)
+        }
+        _ => None,
+    }
+}
+
+fn strip_res() -> &'static [Regex] {
+    static RES: OnceLock<Vec<Regex>> = OnceLock::new();
+    RES.get_or_init(|| {
+        [
+            r"(?s)<system-reminder\b[^>]*>.*?</system-reminder>",
+            r"(?s)<pasted_content\b[^>]*>.*?</pasted_content\b[^>]*>",
+            r"(?s)<task-notification\b[^>]*>.*?</task-notification>",
+            r"(?s)<[A-Za-z0-9:_-]*[Hh]ook[A-Za-z0-9:_-]*\b[^>]*>.*?</[A-Za-z0-9:_-]*[Hh]ook[A-Za-z0-9:_-]*>",
+        ]
+        .into_iter()
+        .map(|pattern| Regex::new(pattern).expect("task strip regex"))
+        .collect()
+    })
+}
+
+fn strip_blocks(text: &str) -> String {
+    let mut out = text.to_string();
+    for re in strip_res() {
+        out = re.replace_all(&out, "").into_owned();
+    }
+    out
+}
+
+fn open_regular(path: &Path) -> Option<(fs::File, u64)> {
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(path)
+        .ok()?;
+    let meta = file.metadata().ok()?;
+    meta.file_type().is_file().then_some((file, meta.len()))
+}
+
+fn read_prefix(path: &Path, cap: u64) -> Option<Vec<u8>> {
+    let (file, _) = open_regular(path)?;
+    let mut buf = Vec::new();
+    file.take(cap).read_to_end(&mut buf).ok()?;
+    Some(buf)
+}
+
+/// `(true, bytes)` when `bytes` begins in the middle of a line.
+fn read_tail(path: &Path, cap: u64) -> Option<(bool, Vec<u8>)> {
+    let (mut file, len) = open_regular(path)?;
+    let start = len.saturating_sub(cap);
+    file.seek(SeekFrom::Start(start)).ok()?;
+    let mut buf = Vec::new();
+    file.take(cap).read_to_end(&mut buf).ok()?;
+    Some((start > 0, buf))
+}
+
+/// Session ids are kept as they are, so a ledger row leads to its transcript; they are not
+/// secrets, though they look random to the redactor. Anything else in the field is redacted.
+fn session_field(session: &str, key: Option<&[u8]>) -> String {
+    let plain = !session.is_empty()
+        && session.len() <= 128
+        && session.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b':'));
+    if plain { session.to_string() } else { redact(session, key).0 }
 }
 
 fn command_of(value: &Value) -> String {
@@ -148,6 +440,14 @@ fn command_of(value: &Value) -> String {
         .and_then(|c| c.as_str())
         .unwrap_or("")
         .to_string()
+}
+
+/// Cut to at most `max` Unicode scalar values. The result is never longer than `max`.
+fn cut_chars(s: &str, max: usize) -> String {
+    if s.chars().count() <= max {
+        return s.to_string();
+    }
+    s.chars().take(max).collect()
 }
 
 /// Cut to at most `max` bytes on a character boundary.

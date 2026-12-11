@@ -6,30 +6,40 @@ work trees and a balance in memory, and answers the same remote code the real CL
 from __future__ import annotations
 
 import ast
+from concurrent.futures import ThreadPoolExecutor
 import datetime as dt
+import fcntl
 import io
 import json
 import os
 from pathlib import Path
 import re
+import sys
 import tarfile
 import tempfile
+import threading
 import time
 import unittest
 from unittest import mock
 
 from fleet.colab import CmdResult, ColabCLI, ColabConfig, ColabError, UsageInfo, load_ledger, main as colab_main
+from fleet import colab_pool
 from fleet.colab_auto import run_auto_job
 from fleet.colab_pool import (
     POOL_APPLY_AND_LAUNCH,
+    POOL_BUILD_ARCHIVE,
+    POOL_BUILD_RESTORE,
     POOL_CACHE_BUILD,
     POOL_CACHE_RESTORE,
     cache_spec,
+    _launch_provision,
     _provision,
     claim_session,
     format_pool_status,
     free_session,
     load_state,
+    pool_tick,
+    sample_pool_hours,
     pace_pool_summary,
     pool_cap,
     pool_down,
@@ -70,6 +80,12 @@ class PoolFakeCLI(ColabCLI):
         self.stopped: list[str] = []
         self.exec_log: list[str] = []
         self.fail_upload = False
+        self.build_archives: dict[str, dict[str, bytes]] = {}
+        self.build_mtime: dict[str, int] = {}
+        self.build_seq = 0
+        self.build_hits: list[str] = []
+        self.build_skips: list[str] = []
+        self.build_restored: list[str] = []
 
     # --- Colab surface ---
     def usage(self, timeout: int = 120) -> UsageInfo:
@@ -119,7 +135,7 @@ class PoolFakeCLI(ColabCLI):
                 if member.isfile():
                     tree[member.name] = tf.extractfile(member).read()  # type: ignore[union-attr]
 
-    def exec_code(self, session: str, code: str, timeout: int = 600) -> CmdResult:
+    def exec_code(self, session: str, code: str, timeout: int = 600, *, hard_timeout: float | None = None) -> CmdResult:
         if session not in self.alive:
             self.calls.append(("exec", session, "dead"))
             return CmdResult(1, "", "session not found")
@@ -138,10 +154,54 @@ class PoolFakeCLI(ColabCLI):
             self.drive.add(cfg["archive"])
             self._extract(self.files["/content/pool/cache-build.tar.gz"], cfg["tree"])
             return CmdResult(0, "built key seconds=300\n", "")
+        if "__POOL_BUILD_ARCHIVE__" in code:
+            self.calls.append(("exec", session, "build_archive"))
+            cfg = _cfg_in(code)
+            tree = self.trees.get(cfg["work_root"], {})
+            files = {
+                rel: data
+                for rel, data in tree.items()
+                if rel.startswith(".lake/build/") or rel == "lake-manifest.json" or rel.endswith(".trace")
+            }
+            if not any(rel.startswith(".lake/build/") for rel in files):
+                return CmdResult(0, "__POOL_BUILD__ archived=false reason=empty\n", "")
+            size = sum(len(data) for data in files.values())
+            if size > int(cfg["max_bytes"]):
+                self.build_skips.append(cfg["archive"])
+                return CmdResult(0, f"__POOL_BUILD__ archived=false reason=size bytes={size}\n", "")
+            self.build_seq += 1
+            self.build_archives[cfg["archive"]] = dict(files)
+            self.build_mtime[cfg["archive"]] = self.build_seq
+            folder = cfg["archive"].rsplit("/", 1)[0]
+            same = [path for path in self.build_archives if path.rsplit("/", 1)[0] == folder]
+            same.sort(key=lambda path: self.build_mtime.get(path, 0), reverse=True)
+            for old in same[2:]:
+                self.build_archives.pop(old, None)
+                self.build_mtime.pop(old, None)
+            return CmdResult(0, f"__POOL_BUILD__ archived=true bytes={size}\n", "")
+        if "__POOL_BUILD_RESTORE__" in code:
+            self.calls.append(("exec", session, "build_restore"))
+            cfg = _cfg_in(code)
+            folder = cfg["folder"].rstrip("/")
+            prefix = cfg["key"] + "-"
+            cands = [
+                path
+                for path in self.build_archives
+                if path.rsplit("/", 1)[0] == folder and Path(path).name.startswith(prefix)
+            ]
+            if not cands:
+                return CmdResult(0, "__POOL_BUILD__ restored=false reason=none\n", "")
+            newest = max(cands, key=lambda path: self.build_mtime.get(path, 0))
+            self.trees.setdefault(cfg["work_root"], {}).update(self.build_archives[newest])
+            self.build_restored.append(newest)
+            return CmdResult(0, f"__POOL_BUILD__ restored=true archive={Path(newest).name}\n", "")
         if 'CFG["delta"]' in code:
             self.calls.append(("exec", session, "launch"))
             cfg = _cfg_in(code)
             self.exec_log.append(json.dumps(cfg, sort_keys=True))
+            pre = self.trees.get(cfg["work_root"], {})
+            if any(rel.startswith(".lake/build/") for rel in pre):
+                self.build_hits.append(cfg["work_root"])
             self._extract(self.files[cfg["delta"]], cfg["work_root"])
             tree = self.trees.setdefault(cfg["work_root"], {})
             for rel in cfg["removed"]:
@@ -214,7 +274,15 @@ class PoolCase(unittest.TestCase):
         self.env = {"HOME": str(self.home), "PATH": "/usr/bin:/bin"}
 
     def tearDown(self) -> None:
+        self._join_warm()
         self._td.cleanup()
+
+    def _join_warm(self) -> None:
+        from fleet.colab_pool import WARM_THREADS
+
+        for thread in list(WARM_THREADS):
+            thread.join(timeout=30)
+        WARM_THREADS.clear()
 
     def _up(self, **kw) -> dict:
         with mock.patch("sys.stderr", new_callable=io.StringIO):
@@ -341,7 +409,7 @@ class PoolLifecycleTests(PoolCase):
         """No remote code of the pool runs a loop to defeat Colab's idle timeout."""
         from fleet.colab import _atomic_write_json  # noqa: F401  (import check only)
 
-        for template in (POOL_CACHE_RESTORE, POOL_CACHE_BUILD, POOL_APPLY_AND_LAUNCH):
+        for template in (POOL_CACHE_RESTORE, POOL_CACHE_BUILD, POOL_APPLY_AND_LAUNCH, POOL_BUILD_ARCHIVE, POOL_BUILD_RESTORE):
             self.assertNotIn("sleep(", template)
             self.assertNotIn("while True", template)
 
@@ -432,7 +500,10 @@ class PoolJobTests(PoolCase):
         self.assertEqual(res.exit_code, 0, res.stderr)
         self.assertNotEqual(res.session, "pool-1")
         self.assertIn(("stop", res.session), self.cli.calls)
-        self.assertNotIn(("new", "pool-1", "CPU", "high_mem=True"), self.cli.calls)
+        # The job itself is one-shot. A pool session is started afterwards for the next job.
+        self._join_warm()
+        self.assertIn(("new", "pool-1", "CPU", "high_mem=True"), self.cli.calls)
+        self.assertTrue(all(call[2] == "CPU" for call in self.cli.calls if call[0] == "new"))
 
     def test_a_busy_session_sends_the_job_to_the_one_shot_path(self) -> None:
         self._up(size=1)
@@ -441,6 +512,7 @@ class PoolJobTests(PoolCase):
         res = self._job(self.lean, ["lake", "build"])
         self.assertEqual(res.exit_code, 0, res.stderr)
         self.assertNotEqual(res.session, "pool-1")
+        self._join_warm()
         release(claim)
         self.assertEqual(free_session(self.cfg)["id"], "pool-1")
 
@@ -582,7 +654,7 @@ class PoolCliTests(PoolCase):
         self.assertEqual(row["hook"], "/path/to/pool-pace/pace.py")
 
     def test_remote_templates_compile(self) -> None:
-        for template in (POOL_CACHE_RESTORE, POOL_CACHE_BUILD, POOL_APPLY_AND_LAUNCH):
+        for template in (POOL_CACHE_RESTORE, POOL_CACHE_BUILD, POOL_APPLY_AND_LAUNCH, POOL_BUILD_ARCHIVE, POOL_BUILD_RESTORE):
             compile(template.format(
                 cfg_json="{}",
                 **({"archive": "/content/drive/MyDrive/colab-runs/pool-cache/abc.tar.gz"} if template is not POOL_APPLY_AND_LAUNCH and template is not POOL_CACHE_BUILD and template is not POOL_CACHE_RESTORE else {}),
@@ -693,6 +765,589 @@ class TransportRetryTests(unittest.TestCase):
             )
             self.assertEqual(proc.returncode, 0, proc.stderr)
             self.assertEqual(proc.stdout, "python3\n")
+
+
+class PoolScheduleTests(PoolCase):
+    """Demand tick, build-tree cache, and a background warm-up. No real Colab calls."""
+
+    NOW = dt.datetime(2026, 12, 11, 6, 30, tzinfo=dt.timezone.utc)  # Friday 06:30Z
+
+    def setUp(self) -> None:
+        super().setUp()
+        # Complete the detached worker deterministically against the in-memory Colab CLI.
+        self.launcher = self.enterContext(mock.patch.object(
+            colab_pool, "_launch_provision",
+            side_effect=lambda cfg, cli, rec, fd: colab_pool._provision_boot(cfg, cli, dict(rec)),
+        ))
+
+    def _pace(self, name: str):
+        return mock.patch("fleet.colab_pool.compute_pace", return_value=mock.Mock(state=name))
+
+    def _tick(self, pace: str = "PUSH", **kw) -> dict:
+        with self._pace(pace):
+            return pool_tick(self.cfg, self.cli, now=kw.pop("now", self.NOW), **kw)
+
+    def _rows(self, *rows: dict) -> list[dict]:
+        return list(rows)
+
+    def _route(self, *, minutes_ago: float = 5, now: dt.datetime | None = None, **extra: object) -> dict:
+        moment = (now or self.NOW) - dt.timedelta(minutes=minutes_ago)
+        row = {
+            "at": moment.isoformat(timespec="seconds"),
+            "target": "colab",
+            "auto_eligible": True,
+            "label": "proofs",
+            "reason": "warm",
+        }
+        row.update(extra)
+        return row
+
+    def _backdate(self, session_id: str, minutes: float, now: dt.datetime | None = None) -> None:
+        moment = now or self.NOW
+        state = load_state(self.cfg)
+        when = (moment - dt.timedelta(minutes=minutes)).isoformat(timespec="seconds")
+        state["sessions"][session_id]["created_at"] = when
+        state["sessions"][session_id]["last_job_at"] = when
+        save_state(self.cfg, state)
+
+    def _decisions(self) -> list[dict]:
+        path = self.state / "pool" / "decisions.jsonl"
+        if not path.is_file():
+            return []
+        return [json.loads(line) for line in path.read_text().splitlines() if line.strip()]
+
+    def test_hung_drive_archives_share_a_deadline_and_the_idle_session_stops(self) -> None:
+        self._up(size=1)
+        self._backdate("pool-1", 75)
+        state = load_state(self.cfg)
+        repos = state["sessions"]["pool-1"]["repos"]
+        repos["another"] = dict(next(iter(repos.values())))
+        save_state(self.cfg, state)
+        # Exercise the real outer subprocess timeout. This local CLI ignores --timeout.
+        sleeper = self.base / "hung-colab"
+        sleeper.write_text("#!/bin/sh\nexec sleep 12\n")
+        sleeper.chmod(0o700)
+        hung = ColabCLI(str(sleeper))
+        with mock.patch.object(colab_pool, "TICK_ARCHIVE_S", 1.5), mock.patch.object(
+            self.cli, "exec_code", side_effect=hung.exec_code,
+        ) as archive, mock.patch.object(self.cli, "stop", wraps=self.cli.stop) as stop:
+            start = time.monotonic()
+            self._tick(routing_rows=[])
+            elapsed = time.monotonic() - start
+        self.assertEqual(archive.call_count, 1)
+        self.assertGreater(archive.call_args.kwargs["hard_timeout"], 0)
+        self.assertLessEqual(archive.call_args.kwargs["hard_timeout"], 1.5)
+        stop.assert_called_once_with("pool-1", timeout=colab_pool.STOP_S)
+        self.assertLess(elapsed, 4)
+        self.assertEqual(load_state(self.cfg)["sessions"]["pool-1"]["state"], "down")
+
+    def test_overlap_skips_before_probes_and_an_abandoned_tick_lock_is_reusable(self) -> None:
+        lock_path = self.state / "pool" / "tick.lock"
+        lock_path.parent.mkdir(parents=True)
+        with lock_path.open("w") as owner:
+            owner.write("stale pid")
+            fcntl.flock(owner, fcntl.LOCK_EX)
+            skipped = self._tick(routing_rows=[self._route()])
+            self.assertIn("skipped", colab_pool.format_pool_tick(skipped))
+            self.assertEqual(self.cli.calls, [])
+        self._tick(routing_rows=[self._route()])
+        self.assertEqual(self.cli.alive, {"pool-1"})
+
+    def test_long_boot_survives_ticks_and_recycle_waits_for_a_ready_replacement(self) -> None:
+        self.enterContext(mock.patch.object(colab_pool, "_utcnow", return_value=self.NOW))
+        self._up(size=1)
+        self._backdate("pool-1", self.cfg.pool_max_age_min - 10)
+        worker = {}
+        def hold_lease(cfg, cli, rec, fd):
+            worker.update(fd=os.dup(fd), rec=dict(rec))
+
+        self.launcher.side_effect = hold_lease
+        self._tick(routing_rows=[self._route()])
+        try:
+            self.assertEqual(self.cli.alive, {"pool-1", "pool-2"})
+            self._backdate("pool-2", 50)
+            self._tick(routing_rows=[self._route()])
+            self.assertEqual(self.cli.stopped, [])
+            self.assertEqual(self.launcher.call_count, 1)
+            self.assertEqual(load_state(self.cfg)["sessions"]["pool-2"]["state"], "booting")
+            colab_pool._provision_boot(self.cfg, self.cli, worker["rec"])
+        finally:
+            os.close(worker["fd"])
+        self._tick(routing_rows=[self._route()])
+        self.assertEqual(self.cli.alive, {"pool-2"})
+        self.assertEqual(load_state(self.cfg)["sessions"]["pool-2"]["state"], "up")
+
+    def test_detached_cold_build_keeps_its_lease_after_tick_returns(self) -> None:
+        # Run the real worker with a local Colab executable. Hold its first cache build
+        # until the second tick has observed it and returned.
+        marker = self.base / "building"
+        release_build = self.base / "release"
+        backend = self.base / "fake-colab"
+        backend.write_text(
+            f"#!{sys.executable}\n"
+            "import pathlib, sys, time\n"
+            "if '-f' in sys.argv:\n"
+            "    code = pathlib.Path(sys.argv[sys.argv.index('-f') + 1]).read_text()\n"
+            "    if '__POOL_CACHE__' in code: print('__POOL_CACHE__ exists=false')\n"
+            "    if '[pool-cache]' in code:\n"
+            f"        pathlib.Path({str(marker)!r}).write_text(sys.argv[-1])\n"
+            "        end = time.monotonic() + 15\n"
+            f"        while not pathlib.Path({str(release_build)!r}).exists() and time.monotonic() < end:\n"
+            "            time.sleep(0.02)\n"
+        )
+        backend.chmod(0o700)
+        self.cli.colab_bin = str(backend)
+        workers = []
+        def launch(*args):
+            workers.append(_launch_provision(*args))
+
+        self.launcher.side_effect = launch
+        try:
+            self._tick(routing_rows=[self._route()])
+            self.assertEqual(len(workers), 1)
+            worker = workers[0]
+            deadline = time.monotonic() + 8
+            while not marker.exists() and worker.poll() is None and time.monotonic() < deadline:
+                time.sleep(0.02)
+            self.assertTrue(marker.is_file(), "worker did not reach the first cache build")
+            self.assertGreaterEqual(int(marker.read_text()), 50 * 60)
+            self._tick(routing_rows=[self._route(), self._route(label="second")])
+            self.assertEqual(self.cli.alive, {"pool-1"})
+            self.assertEqual(load_state(self.cfg)["sessions"]["pool-1"]["state"], "booting")
+        finally:
+            release_build.touch()
+            for worker in workers:
+                self.assertEqual(worker.wait(timeout=10), 0)
+        self._tick(routing_rows=[self._route()])
+        self.assertEqual(load_state(self.cfg)["sessions"]["pool-1"]["state"], "up")
+        self.assertEqual(self.launcher.call_count, 1)
+
+    def test_timed_out_stop_is_unavailable_and_retried_without_archiving_again(self) -> None:
+        self._up(size=1)
+        self._backdate("pool-1", 75)
+        with mock.patch.object(self.cli, "stop", return_value=CmdResult(124, "", "", timed_out=True)) as stop:
+            self._tick(routing_rows=[])
+            stop.assert_called_once_with("pool-1", timeout=colab_pool.STOP_S)
+        self.assertEqual(load_state(self.cfg)["sessions"]["pool-1"]["state"], "stopping")
+        self.assertIsNone(free_session(self.cfg))
+        with mock.patch.object(self.cli, "exec_code", wraps=self.cli.exec_code) as archive:
+            self._tick(routing_rows=[])
+            archive.assert_not_called()
+        self.assertFalse(self.cli.alive)
+        self.assertEqual(load_state(self.cfg)["sessions"]["pool-1"]["state"], "down")
+
+    def test_an_existing_job_preserves_a_session_reserved_by_a_later_tick(self) -> None:
+        self._up(size=1)
+        claim = claim_session(self.cfg)
+        self.assertIsNotNone(claim)
+        try:
+            self._tick(routing_rows=[self._route(), self._route(label="another")])
+            claim.rec["jobs"] = 1
+            claim.save(self.cfg)
+        finally:
+            release(claim)
+        sessions = load_state(self.cfg)["sessions"]
+        self.assertEqual(sessions["pool-1"]["jobs"], 1)
+        self.assertEqual(sessions["pool-2"]["state"], "up")
+
+    def test_pool_down_during_runtime_creation_cleans_up_the_late_session(self) -> None:
+        create = self.cli.new_session
+        def late(*args, **kwargs):
+            pool_down(self.cfg, self.cli)
+            return create(*args, **kwargs)
+
+        with mock.patch.object(self.cli, "new_session", side_effect=late):
+            self._tick(routing_rows=[self._route()])
+        self.launcher.assert_not_called()
+        self.assertFalse(self.cli.alive)
+        self.assertEqual(load_state(self.cfg)["sessions"]["pool-1"]["state"], "down")
+
+    def test_an_interrupted_boot_stops_and_discards_a_previous_boot_result(self) -> None:
+        self._up(size=1)
+        pool_down(self.cfg, self.cli)
+        self.launcher.side_effect = lambda *args: None  # Worker exits without publishing.
+        self._tick(routing_rows=[self._route()])
+        self.assertFalse(self.cli.alive)
+        self.assertEqual(load_state(self.cfg)["sessions"]["pool-1"]["state"], "down")
+
+    def test_tick_holds_when_nothing_wants_a_session_and_is_idempotent(self) -> None:
+        first = self._tick(routing_rows=[], jobs=[])
+        second = self._tick(routing_rows=[], jobs=[])
+        self.assertEqual(first["want"], 0)
+        self.assertEqual(self.cli.alive, set())
+        self.assertEqual(self._decisions(), [])
+        self.assertEqual(second["actions"], [])
+        self.assertEqual(len(self._decisions()), 0)
+
+    def test_a_recent_colab_route_starts_one_cpu_session_and_a_second_tick_does_not(self) -> None:
+        payload = self._tick(routing_rows=[self._route()])
+        self.assertEqual(self.cli.alive, {"pool-1"})
+        self.assertEqual(payload["actions"][0]["action"], "up")
+        self.assertIn("routing", payload["actions"][0]["reason"])
+        self.assertTrue(all(call[2] == "CPU" for call in self.cli.calls if call[0] == "new"))
+        again = self._tick(routing_rows=[self._route()])
+        self.assertEqual(again["actions"], [])
+        self.assertEqual(len(self._decisions()), 1)
+        self.assertEqual(self.cli.alive, {"pool-1"})
+
+    def test_two_eligible_jobs_allow_a_second_session(self) -> None:
+        self._tick(routing_rows=[self._route(minutes_ago=4, label="proofs"), self._route(minutes_ago=2, label="other")])
+        self.assertEqual(self.cli.alive, {"pool-1", "pool-2"})
+        self.assertTrue(all(call[2] == "CPU" for call in self.cli.calls if call[0] == "new"))
+        self.assertLessEqual(len(self.cli.alive), self.cfg.pool_max_size)
+
+    def test_health_and_medical_routes_are_not_demand(self) -> None:
+        self._tick(
+            routing_rows=[
+                self._route(label="patient-notes", cwd="/work/medical/study", reason="matched health"),
+            ]
+        )
+        self.assertEqual(self.cli.alive, set())
+        self.assertEqual(self._decisions(), [])
+
+    def test_idle_stop_follows_pace_unless_this_hour_or_the_next_is_busy(self) -> None:
+        def quiet(pace: str, idle_min: float) -> str:
+            self.cli.alive.clear()
+            self.cli.stopped.clear()
+            self._up(size=1)
+            self._backdate("pool-1", idle_min)
+            self._tick(pace=pace, routing_rows=[], jobs=[])
+            return load_state(self.cfg)["sessions"]["pool-1"]["state"]
+
+        self.assertEqual(quiet("PUSH", 50), "up")
+        self.assertEqual(quiet("PUSH", 70), "down")
+        self.assertEqual(quiet("ON PACE", 20), "up")
+        self.assertEqual(quiet("ON PACE", 40), "down")
+        self.assertEqual(quiet("EASE", 10), "up")
+        self.assertEqual(quiet("EASE", 16), "down")
+        reasons = [row["reason"] for row in self._decisions() if row["action"] == "down"]
+        self.assertTrue(reasons)
+        self.assertTrue(all("hour quiet" in reason for reason in reasons))
+
+    def test_a_busy_hour_keeps_an_idle_session(self) -> None:
+        now = dt.datetime(2026, 12, 11, 6, 50, tzinfo=dt.timezone.utc)
+        self._up(size=1)
+        self._backdate("pool-1", 90, now)
+        both = [
+            self._route(minutes_ago=40, now=now),
+            {
+                "at": (now - dt.timedelta(days=7)).isoformat(timespec="seconds"),
+                "target": "colab",
+                "auto_eligible": True,
+                "label": "proofs",
+            },
+        ]
+        # 06:10Z this Friday and 06:50Z last Friday: the hour is busy, and neither row is demand-now.
+        payload = self._tick(now=now, routing_rows=both, jobs=[])
+        self.assertFalse(payload["demand_now"])
+        self.assertTrue(payload["busy_now"])
+        self.assertIn("Fri 06", payload["busy_line"])
+        self.assertEqual(load_state(self.cfg)["sessions"]["pool-1"]["state"], "up")
+        self.assertFalse(any(row["action"] == "down" for row in self._decisions()))
+
+    def test_a_busy_hour_within_ten_minutes_starts_a_session(self) -> None:
+        soon = dt.datetime(2026, 12, 11, 6, 51, tzinfo=dt.timezone.utc)
+        # Friday 07Z cannot be "this week" yet (it is nine minutes away), so the two
+        # occurrences are the previous Friday and the Friday before that.
+        rows = []
+        for moment in (
+            soon - dt.timedelta(days=7) + dt.timedelta(minutes=19),
+            soon - dt.timedelta(days=14) + dt.timedelta(minutes=19),
+        ):
+            rows.append(
+                {
+                    "at": moment.isoformat(timespec="seconds"),
+                    "target": "colab",
+                    "auto_eligible": True,
+                    "label": "proofs",
+                }
+            )
+        payload = self._tick(now=soon, routing_rows=rows, jobs=[])
+        self.assertTrue(payload["busy_soon"])
+        self.assertEqual(self.cli.alive, {"pool-1"})
+        self.assertTrue(any(call[2] == "CPU" for call in self.cli.calls if call[0] == "new"))
+
+    def test_the_next_busy_hour_is_not_stopped_even_when_it_is_more_than_ten_minutes_away(self) -> None:
+        self._up(size=1)
+        self._backdate("pool-1", 90)
+        rows = []
+        for moment in (
+            self.NOW - dt.timedelta(days=7) + dt.timedelta(minutes=30),
+            self.NOW - dt.timedelta(days=14) + dt.timedelta(minutes=30),
+        ):
+            rows.append(
+                {
+                    "at": moment.isoformat(timespec="seconds"),
+                    "target": "colab",
+                    "auto_eligible": True,
+                    "label": "proofs",
+                }
+            )
+        payload = self._tick(routing_rows=rows, jobs=[])
+        self.assertTrue(payload["busy_next"])
+        self.assertFalse(payload["busy_soon"])
+        self.assertEqual(load_state(self.cfg)["sessions"]["pool-1"]["state"], "up")
+
+    def test_one_week_of_work_does_not_mark_the_hour_busy(self) -> None:
+        payload = self._tick(routing_rows=[self._route()], jobs=[])
+        profile = json.loads((self.state / "pool" / "profile.json").read_text())
+        self.assertEqual(profile["busy"], [])
+        self.assertIn("both of the last 2 weeks", profile["rule"])
+        self.assertEqual(payload["busy_line"], "—")
+
+    def test_full_heavy_slots_with_a_queue_are_demand_and_a_health_queue_is_not(self) -> None:
+        status = "slot 1: proofs · pid 1 · lake build\nslot 2: other · pid 2 · cargo test\nslot 3: off (limit 2)\n"
+        jobs = [
+            {
+                "start": (self.NOW - dt.timedelta(minutes=5)).timestamp(),
+                "end": self.NOW.timestamp(),
+                "waited": 12,
+                "cmd": "lake build",
+                "label": "proofs",
+            }
+        ]
+        self._tick(routing_rows=[], jobs=jobs, heavy_status=status)
+        self.assertEqual(self.cli.alive, {"pool-1"})
+        pool_down(self.cfg, self.cli)
+        health = [
+            {
+                "start": (self.NOW - dt.timedelta(minutes=5)).timestamp(),
+                "waited": 20,
+                "cmd": "python train.py",
+                "label": "patient-export",
+                "cwd": "/work/medical/notes",
+            }
+        ]
+        self._tick(routing_rows=[], jobs=health, heavy_status=status + "heavy-slot: all slots busy; waiting\n")
+        self.assertEqual(self.cli.alive, set())
+
+    def test_recycle_starts_the_replacement_before_the_old_session_stops(self) -> None:
+        self._up(size=1)
+        self._backdate("pool-1", self.cfg.pool_max_age_min - 10)
+        before = len(self.cli.calls)
+        self._tick(routing_rows=[self._route()])
+        calls = self.cli.calls[before:]
+        new_at = next(i for i, call in enumerate(calls) if call[0] == "new" and call[1] == "pool-2")
+        stop_at = next(i for i, call in enumerate(calls) if call[0] == "stop" and call[1] == "pool-1")
+        self.assertLess(new_at, stop_at)
+        self.assertEqual(self.cli.alive, {"pool-2"})
+        self.assertTrue(any(row["action"] == "recycle" for row in self._decisions()))
+        self.assertTrue(all(call[2] == "CPU" for call in self.cli.calls if call[0] == "new"))
+
+    def test_recycle_does_not_exceed_max_size(self) -> None:
+        self._up(size=2)
+        self._backdate("pool-1", self.cfg.pool_max_age_min - 10)
+        self._backdate("pool-2", self.cfg.pool_max_age_min - 10)
+        self._tick(routing_rows=[self._route(), self._route(label="other")])
+        self.assertEqual(self.cli.alive, {"pool-1", "pool-2"})
+        self.assertFalse(any(call[0] == "new" and call[1] == "pool-3" for call in self.cli.calls))
+        self.assertFalse(any(row["action"] == "recycle" for row in self._decisions()))
+
+    def test_status_shows_on_hours_idle_hours_and_the_busy_profile_on_one_line_each(self) -> None:
+        self._up(size=1)
+        start = dt.datetime(2026, 12, 11, 1, 0, tzinfo=dt.timezone.utc)
+        state = load_state(self.cfg)
+        state["sessions"]["pool-1"]["created_at"] = start.isoformat(timespec="seconds")
+        save_state(self.cfg, state)
+        sample_pool_hours(self.cfg, now=start)
+        sample_pool_hours(self.cfg, now=start + dt.timedelta(hours=2))
+        today = json.loads((self.state / "pool" / "today.json").read_text())
+        today["at"] = dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds")
+        (self.state / "pool" / "today.json").write_text(json.dumps(today))
+        (self.state / "pool").mkdir(parents=True, exist_ok=True)
+        (self.state / "pool" / "profile.json").write_text(
+            json.dumps({"busy": [{"dow": 4, "hour": 6, "label": "Fri 06:00Z"}], "rule": "both weeks"})
+        )
+        text = format_pool_status(pool_status(self.cfg, None, check=False))
+        on = next(line for line in text.splitlines() if line.strip().startswith("on"))
+        idle = next(line for line in text.splitlines() if line.strip().startswith("idle"))
+        busy = next(line for line in text.splitlines() if line.strip().startswith("busy"))
+        self.assertIn("2.0 h", on)
+        self.assertIn("today", on)
+        self.assertIn("2.0 h", idle)
+        self.assertIn("Fri 06", busy)
+        self.assertEqual(on.count("\n") + idle.count("\n") + busy.count("\n"), 0)
+
+    def test_archive_script_keeps_two_skips_oversize_and_restores_the_marker(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            work = root / "work"
+            build = work / ".lake" / "build"
+            build.mkdir(parents=True)
+            (build / ".pool-build-key").write_text("abc\n")
+            (build / "Main.olean").write_bytes(b"olean")
+            (work / "lake-manifest.json").write_text("{}\n")
+            (work / ".lake" / "extra.trace").write_text("trace\n")
+            folder = root / "drive"
+            folder.mkdir()
+
+            def _run(archive: Path, max_bytes: int) -> str:
+                code = POOL_BUILD_ARCHIVE.format(
+                    cfg_json=json.dumps(
+                        {"work_root": str(work), "archive": str(archive), "max_bytes": max_bytes, "key": "abc"}
+                    )
+                )
+                buf = io.StringIO()
+                with contextlib.redirect_stdout(buf):
+                    exec(code, {})
+                return buf.getvalue()
+
+            import contextlib
+
+            first = folder / "abc-1.tar.gz"
+            out = _run(first, max_bytes=3 * 1024**3)
+            self.assertIn("archived=true", out)
+            self.assertIn("os.replace", POOL_BUILD_ARCHIVE)
+            self.assertFalse(Path(str(first) + ".part").exists())
+            os.utime(first, (1, 1))
+            second = folder / "abc-2.tar.gz"
+            _run(second, max_bytes=3 * 1024**3)
+            os.utime(second, (2, 2))
+            third = folder / "abc-3.tar.gz"
+            _run(third, max_bytes=3 * 1024**3)
+            left = sorted(p.name for p in folder.glob("*.tar.gz"))
+            self.assertEqual(left, ["abc-2.tar.gz", "abc-3.tar.gz"])
+
+            huge = build / "big.o"
+            huge.write_bytes(b"x" * 50)
+            skipped = folder / "abc-big.tar.gz"
+            out = _run(skipped, max_bytes=10)
+            self.assertIn("reason=size", out)
+            self.assertFalse(skipped.exists())
+            self.assertFalse(Path(str(skipped) + ".part").exists())
+            huge.unlink()
+
+            dest = root / "restored"
+            code = POOL_BUILD_RESTORE.format(
+                cfg_json=json.dumps({"folder": str(folder), "key": "abc", "work_root": str(dest)})
+            )
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                exec(code, {})
+            self.assertIn("restored=true", buf.getvalue())
+            self.assertTrue((dest / ".lake" / "build" / ".pool-build-key").is_file())
+            self.assertEqual((dest / "lake-manifest.json").read_text(), "{}\n")
+            self.assertEqual((dest / ".lake" / "extra.trace").read_text(), "trace\n")
+
+    def test_a_restored_build_tree_makes_the_next_job_skip_the_rebuild(self) -> None:
+        self._up(size=1)
+        spec = cache_spec(self.lean)
+        root = f"/content/pool/work/{spec['repo_id']}"
+        tree = self.cli.trees.setdefault(root, {})
+        tree[".lake/build/.pool-build-key"] = (spec["key"] + "\n").encode()
+        tree[".lake/build/Main.olean"] = b"olean"
+        tree["lake-manifest.json"] = b"{}\n"
+        pool_down(self.cfg, self.cli)
+        self.assertTrue(self.cli.build_archives, "stopping archives the build tree")
+        self.cli.trees.clear()
+        self._up(size=1)
+        restored = self.cli.trees[root]
+        self.assertEqual(restored[".lake/build/.pool-build-key"], (spec["key"] + "\n").encode())
+        self.assertTrue(self.cli.build_restored)
+        self.cli.build_hits.clear()
+        res = self._job(self.lean, ["lake", "build"])
+        self.assertEqual(res.exit_code, 0, res.stderr)
+        self.assertIn(root, self.cli.build_hits)
+
+    def test_a_successful_job_archives_at_most_hourly_and_a_stop_still_archives(self) -> None:
+        self._up(size=1)
+        spec = cache_spec(self.lean)
+        self.cli.job_writes = {".lake/build/.pool-build-key": b"k\n", ".lake/build/a.o": b"abc"}
+        self._job(self.lean, ["lake", "build"])
+        self.assertEqual(len(self.cli.build_archives), 1)
+        self._job(self.lean, ["lake", "build"])
+        self.assertEqual(len(self.cli.build_archives), 1, "a second job inside the hour does not write again")
+        state = load_state(self.cfg)
+        state["sessions"]["pool-1"]["repos"][spec["repo_id"]]["build_archived_at"] = (
+            dt.datetime.now(dt.timezone.utc) - dt.timedelta(hours=2)
+        ).isoformat(timespec="seconds")
+        save_state(self.cfg, state)
+        self._job(self.lean, ["lake", "build"])
+        self.assertEqual(len(self.cli.build_archives), 2)
+        state = load_state(self.cfg)
+        state["sessions"]["pool-1"]["repos"][spec["repo_id"]]["build_archived_at"] = (
+            dt.datetime.now(dt.timezone.utc) - dt.timedelta(hours=2)
+        ).isoformat(timespec="seconds")
+        save_state(self.cfg, state)
+        self._job(self.lean, ["lake", "build"])
+        self.assertEqual(len(self.cli.build_archives), 2, "only the newest two archives are kept")
+
+    def test_a_failed_job_does_not_archive_and_an_oversize_tree_is_logged(self) -> None:
+        self._up(size=1)
+        self.cli.job_rc = 7
+        self.cli.job_writes = {".lake/build/a.o": b"abc"}
+        res = self._job(self.lean, ["lake", "build"])
+        self.assertEqual(res.exit_code, 7)
+        self.assertEqual(self.cli.build_archives, {})
+        self.cli.job_rc = 0
+        self.cfg.pool_build_max_bytes = 4
+        self.cli.job_writes = {".lake/build/a.o": b"abcdef"}
+        self._job(self.lean, ["lake", "build"])
+        self.assertEqual(self.cli.build_archives, {})
+        self.assertTrue(self.cli.build_skips)
+        log = (self.state / "pool" / "build.jsonl").read_text()
+        self.assertIn('"action": "skip"', log)
+        self.assertNotIn("?", log)
+
+    def test_the_current_job_does_not_wait_for_the_background_pool_boot(self) -> None:
+        boot_started = threading.Event()
+        release_boot = threading.Event()
+
+        def _blocked(cfg, cli, size=None):
+            boot_started.set()
+            release_boot.wait()
+            return pool_up(cfg, cli, size)
+
+        with mock.patch("fleet.colab_pool.pool_up", _blocked), ThreadPoolExecutor(max_workers=1) as executor:
+            job = executor.submit(self._job, self.lean, ["lake", "build"])
+            try:
+                self.assertTrue(boot_started.wait(timeout=30), "background pool boot never started")
+                res = job.result(timeout=30)
+                self.assertEqual(res.exit_code, 0, res.stderr)
+                self.assertNotEqual(res.session, "pool-1")
+                self.assertIn(("stop", res.session), self.cli.calls)
+            finally:
+                release_boot.set()
+                self._join_warm()
+        self.assertIn("pool-1", self.cli.alive)
+
+    def test_idle_defaults_and_the_example_config_name_them(self) -> None:
+        defaults = ColabConfig()
+        self.assertEqual(
+            (defaults.pool_push_idle_min, defaults.pool_on_pace_idle_min, defaults.pool_tick_ease_idle_min),
+            (60.0, 30.0, 15.0),
+        )
+        self.assertEqual(defaults.pool_build_max_bytes, 3 * 1024**3)
+        example = Path(__file__).resolve().parent.parent / "docs/examples/colab.toml"
+        text = example.read_text()
+        for knob in ("push_idle_min", "on_pace_idle_min", "tick_ease_idle_min", "build_max_gb"):
+            self.assertIn(knob, text)
+        loaded = ColabConfig.load(example)
+        self.assertEqual(
+            (loaded.pool_push_idle_min, loaded.pool_on_pace_idle_min, loaded.pool_tick_ease_idle_min, loaded.pool_build_max_bytes),
+            (60.0, 30.0, 15.0, 3 * 1024**3),
+        )
+
+    def test_tick_cli_and_the_plist(self) -> None:
+        import contextlib
+
+        with mock.patch("fleet.colab_pool.pool_tick", return_value={"actions": [], "want": 0, "pace": "PUSH", "cap": 2}) as tick:
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                rc = colab_main(["--config", _write_toml(self.base, self.state, str(self.lean)), "pool", "tick"])
+        self.assertEqual(rc, 0)
+        self.assertIn("held", buf.getvalue())
+        self.assertTrue(tick.called)
+        plist = Path(__file__).resolve().parent.parent / "docs/launchd/com.example.colab-pool-tick.plist"
+        body = plist.read_text()
+        self.assertIn("REPLACE_HOME", body)
+        self.assertIn("<integer>300</integer>", body)
+        self.assertNotIn("StartCalendarInterval", body)
+        self.assertIn("pool", body)
+        self.assertIn("tick", body)
+        doc = (Path(__file__).resolve().parent.parent / "docs/colab-lane.md").read_text()
+        self.assertIn("com.example.colab-pool-tick", doc)
+        self.assertIn("pool tick", doc)
 
 
 def _write_toml(base: Path, state: Path, lean_repo: str) -> str:

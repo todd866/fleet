@@ -629,3 +629,317 @@ fn agy_tool_call_fields_populate_ledger_lines() {
     assert_eq!(fv["cwd"], "/var/tmp/ex/ws");
     assert_eq!(fv["path"], "/var/tmp/ex/ws/.config/agentkit/agentkit.toml");
 }
+
+fn fixture(name: &str) -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures")
+        .join(name)
+}
+
+fn parse_line(line: &str) -> Value {
+    serde_json::from_str(line).unwrap()
+}
+
+const TASK_KEY: &[u8] = &[9u8; 32];
+
+fn sensitive_bash(command: &str, transcript: Option<&std::path::Path>) -> Value {
+    let mut call =
+        json!({"tool_name": "Bash", "session_id": "s-task", "tool_input": {"command": command}});
+    if let Some(path) = transcript {
+        call["transcript_path"] = json!(path.display().to_string());
+    }
+    let line = ledger::build_line(
+        "claude",
+        "all",
+        &call,
+        &Decision::allow(),
+        Some(TASK_KEY),
+        "2026-12-11T00:00:00.000Z".into(),
+        3,
+        2,
+    );
+    parse_line(&line)
+}
+
+/// `task_of` reads process env. Tests that set it take this lock and put the old values back.
+struct TaskEnv {
+    _guard: std::sync::MutexGuard<'static, ()>,
+    brief: Option<String>,
+    job: Option<String>,
+}
+
+static TASK_ENV: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+impl TaskEnv {
+    fn cleared() -> Self {
+        let guard = TASK_ENV.lock().unwrap_or_else(|e| e.into_inner());
+        let brief = std::env::var("AGENTKIT_BRIEF").ok();
+        let job = std::env::var("AGENTKIT_JOB_LABEL").ok();
+        unsafe {
+            std::env::remove_var("AGENTKIT_BRIEF");
+            std::env::remove_var("AGENTKIT_JOB_LABEL");
+        }
+        Self {
+            _guard: guard,
+            brief,
+            job,
+        }
+    }
+
+    fn set(key: &str, value: &str) {
+        unsafe { std::env::set_var(key, value) }
+    }
+}
+
+impl Drop for TaskEnv {
+    fn drop(&mut self) {
+        unsafe {
+            match self.brief.take() {
+                Some(v) => std::env::set_var("AGENTKIT_BRIEF", v),
+                None => std::env::remove_var("AGENTKIT_BRIEF"),
+            }
+            match self.job.take() {
+                Some(v) => std::env::set_var("AGENTKIT_JOB_LABEL", v),
+                None => std::env::remove_var("AGENTKIT_JOB_LABEL"),
+            }
+        }
+    }
+}
+
+#[test]
+fn a_sensitive_row_records_the_owners_last_prompt_redacted() {
+    let _env = TaskEnv::cleared();
+    let v = sensitive_bash(
+        "git push origin main",
+        Some(&fixture("transcript_owner.jsonl")),
+    );
+    assert_eq!(v["sensitive"], true);
+    assert_eq!(v["task_src"], "owner");
+    let task = v["task"].as_str().unwrap();
+    assert!(task.contains("rotate the keys"), "{task}");
+    assert!(!task.contains("sk-ant-"), "{task}");
+    assert!(!task.contains("REMINDER_LEAK"), "{task}");
+    assert!(!task.contains("PASTE_LEAK"), "{task}");
+    assert!(!task.contains("HOOK_LEAK"), "{task}");
+    assert!(!task.contains("task-id"), "{task}");
+    assert_eq!(v["task_h"].as_str().unwrap().len(), 16);
+    assert!(task.chars().count() <= 300, "{}", task.chars().count());
+}
+
+#[test]
+fn a_non_sensitive_row_has_no_task() {
+    let _env = TaskEnv::cleared();
+    let v = sensitive_bash("ls -la", Some(&fixture("transcript_owner.jsonl")));
+    assert!(v.get("task").is_none(), "{v}");
+    assert!(v.get("task_src").is_none(), "{v}");
+    assert!(v.get("task_h").is_none(), "{v}");
+    assert!(v.get("sensitive").is_none(), "{v}");
+}
+
+#[test]
+fn a_missing_transcript_records_task_unknown() {
+    let _env = TaskEnv::cleared();
+    let missing =
+        std::env::temp_dir().join(format!("agentkit-no-transcript-{}", std::process::id()));
+    let v = sensitive_bash("git push origin main", Some(&missing));
+    assert_eq!(v["task_src"], "unknown");
+    assert_eq!(v["task"], "unknown");
+    assert_eq!(v["sensitive"], true);
+    let bare = sensitive_bash("git push origin main", None);
+    assert_eq!(bare["task_src"], "unknown");
+    let dir = tmpdir("transcript-dir");
+    let mid = dir.join("mid.jsonl");
+    fs::write(&mid, "{\"type\":\"user\",\"message\":").unwrap();
+    let v = sensitive_bash("git push origin main", Some(&mid));
+    assert_eq!(v["task_src"], "unknown");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_huge_transcript_is_read_from_the_tail_within_50ms() {
+    let dir = tmpdir("huge-transcript");
+    let path = dir.join("huge.jsonl");
+    {
+        let mut f = std::io::BufWriter::new(fs::File::create(&path).unwrap());
+        let pad =
+            b"{\"type\":\"assistant\",\"message\":{\"role\":\"assistant\",\"content\":\"pad\"}}\n";
+        let mut n = 0u64;
+        while n < 50 * 1024 * 1024 {
+            f.write_all(pad).unwrap();
+            n += pad.len() as u64;
+        }
+        let tail = "{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":\"tail-task-marker\"}}\n";
+        f.write_all(tail.as_bytes()).unwrap();
+        f.flush().unwrap();
+    }
+    let _env = TaskEnv::cleared();
+    // Compile the lazily built regexes first: in a debug build that alone takes ~80 ms.
+    let _ = sensitive_bash("git push origin main", None);
+    let started = std::time::Instant::now();
+    let v = sensitive_bash("git push origin main", Some(&path));
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed < std::time::Duration::from_millis(50),
+        "build_line took {elapsed:?}"
+    );
+    assert_eq!(v["task_src"], "owner");
+    assert!(
+        v["task"].as_str().unwrap().contains("tail-task-marker"),
+        "{}",
+        v["task"]
+    );
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_scheduled_wakeup_is_not_recorded_as_the_owner() {
+    let _env = TaskEnv::cleared();
+    let v = sensitive_bash(
+        "git push origin main",
+        Some(&fixture("transcript_wakeup.jsonl")),
+    );
+    assert_eq!(v["task_src"], "wakeup");
+    let task = v["task"].as_str().unwrap();
+    assert!(task.contains("check backups"), "{task}");
+    assert!(!task.contains("REMINDER_LEAK"), "{task}");
+}
+
+#[test]
+fn an_autonomous_loop_and_agent_mail_are_not_owner_typed() {
+    let dir = tmpdir("task-src");
+    let loop_path = dir.join("loop.jsonl");
+    fs::write(
+        &loop_path,
+        "{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":\"<<autonomous-loop>>\\nkeep going\"}}\n",
+    )
+    .unwrap();
+    let mail_path = dir.join("mail.jsonl");
+    fs::write(
+        &mail_path,
+        "{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":\"\\ud83d\\udcec agent-mail: 1 unread for fleet\"}}\n",
+    )
+    .unwrap();
+    let _env = TaskEnv::cleared();
+    let loop_row = sensitive_bash("git push origin main", Some(&loop_path));
+    assert_eq!(loop_row["task_src"], "wakeup");
+    let mail_row = sensitive_bash("git push origin main", Some(&mail_path));
+    assert_eq!(mail_row["task_src"], "mail");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_subagent_transcript_uses_the_parent_sessions_task() {
+    let dir = tmpdir("subagent");
+    fs::write(
+        dir.join("sess.jsonl"),
+        "{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":\"parent-task-text\"}}\n",
+    )
+    .unwrap();
+    let sub = dir.join("sess/subagents");
+    fs::create_dir_all(&sub).unwrap();
+    fs::write(
+        sub.join("agent-1.jsonl"),
+        "{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":\"child-task-text\"}}\n",
+    )
+    .unwrap();
+    let _env = TaskEnv::cleared();
+    let v = sensitive_bash("git push origin main", Some(&sub.join("agent-1.jsonl")));
+    assert_eq!(v["task_src"], "owner");
+    assert!(
+        v["task"].as_str().unwrap().contains("parent-task-text"),
+        "{}",
+        v["task"]
+    );
+    assert!(
+        !v["task"].as_str().unwrap().contains("child-task-text"),
+        "{}",
+        v["task"]
+    );
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn the_brief_file_and_job_label_supply_the_task_when_set() {
+    let dir = tmpdir("brief");
+    let brief = dir.join("brief.txt");
+    fs::write(&brief, "from-brief-file\n").unwrap();
+    let _env = TaskEnv::cleared();
+    TaskEnv::set("AGENTKIT_BRIEF", &brief.to_string_lossy());
+    let v = sensitive_bash(
+        "git push origin main",
+        Some(&fixture("transcript_owner.jsonl")),
+    );
+    assert_eq!(v["task_src"], "brief");
+    assert!(
+        v["task"].as_str().unwrap().contains("from-brief-file"),
+        "{}",
+        v["task"]
+    );
+    unsafe { std::env::remove_var("AGENTKIT_BRIEF") };
+    TaskEnv::set("AGENTKIT_JOB_LABEL", "com.example.daily");
+    let v = sensitive_bash("git push origin main", None);
+    assert_eq!(v["task_src"], "job");
+    assert_eq!(v["task"], "job:com.example.daily");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn note_appends_a_sensitive_redacted_row() {
+    let state = tmpdir("note");
+    let ledger_path = state.join("decisions.jsonl");
+    let why = format!(
+        "rotate sk-ant-api03-AAAAAAAAAAAAAAAAAAAAAAAA {}",
+        "n".repeat(400)
+    );
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_agentkit"));
+    cmd.args([
+        "note",
+        "--home",
+        state.to_str().unwrap(),
+        "--ledger",
+        ledger_path.to_str().unwrap(),
+        &why,
+    ])
+    .env("CLAUDE_SESSION_ID", "sess-9")
+    .env("HOME", &state);
+    let out = cmd.output().unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let text = fs::read_to_string(&ledger_path).unwrap();
+    assert_eq!(text.lines().count(), 1, "{text}");
+    let v: Value = serde_json::from_str(text.lines().next().unwrap()).unwrap();
+    assert_eq!(v["tool"], "note");
+    assert_eq!(v["sensitive"], true);
+    assert_eq!(v["session"], "sess-9");
+    let note = v["note"].as_str().unwrap();
+    assert!(note.contains("rotate"), "{note}");
+    assert!(!note.contains("sk-ant-"), "{note}");
+    assert_eq!(note.chars().count(), 300, "{note}");
+    let _ = fs::remove_dir_all(&state);
+}
+
+#[test]
+fn prompt_source_system_is_a_wakeup_even_without_a_marker() {
+    let _env = TaskEnv::cleared();
+    let v = sensitive_bash("git push origin main", Some(&fixture("transcript_system.jsonl")));
+    assert_eq!(v["task_src"], "wakeup");
+    assert!(v["task"].as_str().unwrap().contains("MEDIA COPY"));
+}
+
+#[test]
+fn prompt_source_typed_is_the_owner() {
+    let _env = TaskEnv::cleared();
+    let dir = tmpdir("typed");
+    let p = dir.join("t.jsonl");
+    fs::write(
+        &p,
+        "{\"type\":\"user\",\"promptSource\":\"queued\",\"message\":{\"role\":\"user\",\"content\":\"<<autonomous-loop>> literally typed\"}}\n",
+    )
+    .unwrap();
+    let v = sensitive_bash("git push origin main", Some(&p));
+    assert_eq!(v["task_src"], "owner");
+    let _ = fs::remove_dir_all(&dir);
+}

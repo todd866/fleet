@@ -46,6 +46,9 @@ def collect(config, *, here, now, state=None, run=None, home=None, gather=None, 
     merged["board"] = _board(home, run)
     merged["agentkit"] = _agentkit(run)
     merged["security_evidence"] = _security_evidence(merged.get("hosts") or {}, home, config)
+    review = _security_review(merged.get("hosts") or {}, home, config)
+    if review is not None:
+        merged["security_review"] = review
     merged["surface_probes"] = _surface_probes(merged.get("hosts") or {}, home, config, now)
     merged["upstream"] = _upstream(home)
     from fleet.ai_usage import read_summary
@@ -102,6 +105,9 @@ def collect_local(config, *, here, now, home, run=None, gather=None):
     sec = _security_evidence_local(home, config)
     if sec is not None:
         reading["security_evidence"] = sec
+    review = _security_review_local(home, config)
+    if review is not None:
+        reading["security_review"] = review
     probes = _surface_probes_local(home, config, now)
     if probes is not None:
         reading["surface_probes"] = probes
@@ -117,16 +123,65 @@ def collect_local(config, *, here, now, home, run=None, gather=None):
     }
 
 
+def _evidence_check_path(home, config):
+    raw_path = (config.get("security_evidence") or {}).get("check_path")
+    if raw_path:
+        return Path(str(raw_path)).expanduser()
+    return Path(home).parent / "evidence" / "archive" / "check.json"
+
+
 def _security_evidence_local(home, config):
     """Read the archive host's security-evidence check.json when present."""
-    raw_path = (config.get("security_evidence") or {}).get("check_path")
-    path = Path(str(raw_path)).expanduser() if raw_path else Path(home).parent / "evidence" / "archive" / "check.json"
+    path = _evidence_check_path(home, config)
     if not path.is_file():
         return None
     doc = _read_json(path)
     if isinstance(doc, dict) and isinstance(doc.get("rows"), list):
         return doc
     return {"status": "warn", "generated": int(path.stat().st_mtime), "rows": [], "error": "unreadable"}
+
+
+def _security_review_local(home, config):
+    """The reviewer's digest, beside the archive the check is read from, unless config names a path."""
+    raw = (config.get("security_evidence") or {}).get("review_path")
+    if raw:
+        path = Path(str(raw)).expanduser()
+    else:
+        check = _evidence_check_path(home, config)
+        root = check.parent.parent if check.parent.name == "archive" else check.parent
+        path = root / "review" / "digest.json"
+    if not path.is_file():
+        return None
+    doc = _read_json(path)
+    if isinstance(doc, dict) and "cases" in doc:
+        return doc
+    try:
+        generated = int(path.stat().st_mtime)
+    except OSError:
+        generated = 0
+    return {"error": "unreadable", "generated": generated, "cases": 0, "verdicts": {}, "open_high": 0, "acks_active": 0, "acks": []}
+
+
+def _security_review(hosts, home, config):
+    """Newest review digest: this Mac's file, or a host snapshot that carried one."""
+    best = None
+    best_gen = -1
+    candidates = []
+    local = _security_review_local(home, config)
+    if isinstance(local, dict):
+        candidates.append(local)
+    for host in (hosts or {}).values():
+        if isinstance(host, dict) and isinstance(host.get("security_review"), dict):
+            candidates.append(host["security_review"])
+    for doc in candidates:
+        try:
+            gen = int(doc.get("generated") or 0)
+        except (TypeError, ValueError):
+            gen = 0
+        if best is None or gen >= best_gen:
+            best = doc
+            best_gen = gen
+    return best
 
 
 def _security_evidence(hosts, home, config):

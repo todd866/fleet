@@ -10,6 +10,7 @@ pub mod guard;
 pub mod inventory;
 pub mod ledger;
 pub mod memory;
+pub mod sensitive;
 pub mod site;
 
 use std::env;
@@ -40,6 +41,7 @@ pub fn run(args: &[String]) -> i32 {
             0
         }
         Some("hook") => cmd_hook(&args[2..]),
+        Some("note") => cmd_note(&args[2..]),
         Some("memory") => cmd_memory(&args[2..]),
         Some("posture") => cmd_posture(&args[2..]),
         Some(other) => {
@@ -64,6 +66,7 @@ agentkit doctor --accept-guards     owner only: accept the site's [guards] (disa
 agentkit context                    time, capacity, unread mail, fleet alerts
 agentkit hook <claude|codex|cursor|agy> <guard|all>
                                     provider adapter: tool-call JSON on stdin; `all` runs every enabled guard
+agentkit note WHY                   append a redacted sensitive note to the decision ledger
 agentkit memory import --from DIR   import Claude memory files into the notebook
 agentkit memory path                print the notebook directory
 agentkit posture write [--out PATH] refresh ~/.local/state/ai-budget/posture.json from ai-capacity"
@@ -72,6 +75,25 @@ agentkit posture write [--out PATH] refresh ~/.local/state/ai-budget/posture.jso
 
 fn flag<'a>(args: &'a [&str], name: &str) -> Option<&'a str> {
     args.windows(2).find(|w| w[0] == name).map(|w| w[1])
+}
+
+/// The note text: the first argument that is not a placement flag or its value.
+fn note_text<'a>(args: &'a [&str]) -> Option<&'a str> {
+    let mut skip = false;
+    for arg in args {
+        if skip {
+            skip = false;
+            continue;
+        }
+        if matches!(*arg, "--home" | "--config" | "--state" | "--ledger") {
+            skip = true;
+            continue;
+        }
+        if !arg.starts_with('-') {
+            return Some(arg);
+        }
+    }
+    None
 }
 
 fn cmd_inventory(args: &[&str]) -> i32 {
@@ -176,6 +198,17 @@ fn cmd_hook(args: &[&str]) -> i32 {
     }
     // After the answer is out: the ledger can only add time, never change the decision.
     ledger::record(provider, guard_name, &judged.value, &judged.decision, judged.ledger.as_deref());
+    0
+}
+
+fn cmd_note(args: &[&str]) -> i32 {
+    let Some(text) = note_text(args) else {
+        eprintln!("usage: agentkit note WHY");
+        return 2;
+    };
+    let Some(paths) = paths_or_complain(args) else { return 2 };
+    let session = env::var("CLAUDE_SESSION_ID").unwrap_or_default();
+    ledger::append_note(paths.ledger.as_deref(), text, &session);
     0
 }
 

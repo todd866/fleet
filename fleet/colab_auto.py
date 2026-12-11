@@ -1398,6 +1398,7 @@ def run_auto_job(
     )
     session = resolved_job_id
 
+    warm_ready = None
     try:
         usage = _check_auto_availability(
             cli,
@@ -1409,6 +1410,16 @@ def run_auto_job(
             estimated_cu=estimated_cu,
             reason=reason,
         )
+        # The job in hand stays on the one-shot path. When no pool session is free or
+        # booting, start one in the background for the jobs that follow. It waits until
+        # this attempt has finished its own Colab calls, and this function does not join it.
+        if norm_gpu == "CPU":
+            import threading
+
+            from fleet.colab_pool import spawn_pool_if_cold
+
+            warm_ready = threading.Event()
+            spawn_pool_if_cold(cfg, cli, warm_ready)
 
         bootstrap_steps = detect_bootstrap_steps(
             bundle.root, bundle.sub_rel, toolchain, bundle.project_rel,
@@ -1522,8 +1533,12 @@ def run_auto_job(
 
         finished = False
         rc: int | None = None
-        for _ in range(6):
-            res_w = cli.exec_code_stream(session, watch_code, timeout=0, on_stdout=_emit_line)
+        # Each watch is bounded: a websocket that stalls without closing left `colab exec
+        # --timeout 0` waiting forever after the job had exited (11 Dec 2026, 15 min hung on
+        # an 8 s build). The watcher resumes from .watch_offset, so re-watching repeats nothing.
+        dead_checks = 0
+        while dead_checks < 3:
+            res_w = cli.exec_code_stream(session, watch_code, timeout=0, hard_timeout=900, on_stdout=_emit_line)
             if res_w.stderr:
                 print(redact_url_queries(res_w.stderr)[-500:], file=err, flush=True)
             m_done = re.search(re.escape(AUTO_EXIT_SENTINEL) + r"(\S+)", res_w.stdout)
@@ -1538,7 +1553,9 @@ def run_auto_job(
             st = cli.status(session)
             combined = (st.stdout + st.stderr).lower()
             if st.returncode != 0 or "not found" in combined or "no active" in combined or "disconnected" in combined:
-                break
+                dead_checks += 1
+            else:
+                dead_checks = 0
 
         # Pack and return new/changed files into local worktree
         bytes_downloaded = 0
@@ -1624,6 +1641,8 @@ def run_auto_job(
             balance_after_cu=stop_info["balance_after_cu"],
         )
     finally:
+        if warm_ready is not None:
+            warm_ready.set()
         if session_created:
             try:
                 jdir = job_dir(cfg.state_dir, resolved_job_id)
