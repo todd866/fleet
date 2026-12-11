@@ -370,6 +370,7 @@ class CmdResult:
 _URL_QUERY = re.compile(r"(https?://[^\s'\"<>?#]+)\?[^\s'\"<>]*")
 # One try, then these waits. A mount or a transfer that is still failing is reported.
 TRANSPORT_RETRY_DELAYS_S = (5, 15, 45)
+TRANSFER_RETRY_WINDOW_S = 90
 _TRANSIENT_PHRASES = (
     "connection was lost",
     "connection aborted",
@@ -590,33 +591,39 @@ class ColabCLI:
         return res
 
     def upload(self, session: str, local_path: str, remote_path: str, timeout: int = 900) -> CmdResult:
-        # The runtime's contents API answers 500 for a file in a directory that does not exist
-        # yet (11 Dec 2026: every upload to /content/pool/… failed until the folder was made).
-        # A 500 or a dropped connection in the first seconds after the runtime starts is
-        # retried; four failures are reported and not tried again.
-        def once() -> CmdResult:
-            parent = posixpath.dirname(remote_path.rstrip("/"))
-            if parent and parent not in ("/", "/content"):
-                made = self.exec_code(
-                    session, f"import os\nos.makedirs({parent!r}, exist_ok=True)\n", timeout=120,
-                )
-                if made.returncode != 0:
-                    return made
-            return self.run("upload", "-s", session, local_path, remote_path, timeout=timeout)
-
-        return retry_transport(once, self.transport_sleeper)
+        return self._transfer("upload", session, local_path, remote_path, timeout)
 
     def download(self, session: str, remote_path: str, local_path: str, timeout: int = 1800) -> CmdResult:
+        return self._transfer("download", session, remote_path, local_path, timeout)
+
+    def _transfer(self, verb: str, session: str, src: str, dst: str, timeout: int) -> CmdResult:
         deadline = time.monotonic() + timeout
+        if (outer_deadline := cli_deadline.get()) is not None:
+            deadline = min(deadline, outer_deadline)
+        # The contents API returns 500 if the upload's destination directory is missing.
+        parent = posixpath.dirname(dst.rstrip("/")) if verb == "upload" else ""
 
         def once() -> CmdResult:
             remaining = deadline - time.monotonic()
+            if remaining > 0 and parent not in ("", "/", "/content"):
+                made = self.exec_code(
+                    session, f"import os\nos.makedirs({parent!r}, exist_ok=True)\n",
+                    hard_timeout=min(120, remaining),
+                )
+                if made.returncode:
+                    return made
+                remaining = deadline - time.monotonic()
             if remaining <= 0:
-                return CmdResult(124, "", "download timed out", timed_out=True)
-            return self.run("download", "-s", session, remote_path, local_path, timeout=remaining)
+                return CmdResult(124, "", f"{verb} timed out", timed_out=True)
+            return self.run(verb, "-s", session, src, dst, timeout=remaining)
 
         def sleep(delay: float) -> None:
-            self.transport_sleeper(min(delay, max(0.0, deadline - time.monotonic())))
+            # Large transfers get their normal timeout on the first attempt. After a
+            # connection failure the retries and their backoff share at most 90 seconds.
+            nonlocal deadline
+            now = time.monotonic()
+            deadline = min(deadline, now + TRANSFER_RETRY_WINDOW_S)
+            self.transport_sleeper(min(delay, max(0.0, deadline - now)))
 
         return retry_transport(once, sleep)
 
@@ -1478,6 +1485,7 @@ class JobSpec:
     daily_budget_cu: float | None = None
     estimated_cu: float = 0.0
     no_pool: bool = False
+    no_pool_reason: str | None = "--no-pool"  # None for run, which always uses a dedicated runtime.
 
 
 def resolve_durable_checkpoints(spec: JobSpec) -> tuple[bool, bool, str | None]:
@@ -1868,6 +1876,34 @@ def submit_job(
         return _submit_job_locked(spec, cfg, cli, attempt, force_resume, policy_check, file_resolver, warn_stream)
 
 
+def _submit_pool_skip_reason(spec: JobSpec, gpu: str, use_drive: bool, retry: bool) -> str | None:
+    if spec.no_pool:
+        return spec.no_pool_reason
+    if gpu != "CPU":
+        return "GPU requested"
+    if spec.high_mem:
+        return "high-mem"
+    if retry:
+        return "resumed or retried job"
+    if spec.estimated_cu >= DEFAULT_DURABLE_CHECKPOINT_EST_CU:
+        return f"est-cu >= {DEFAULT_DURABLE_CHECKPOINT_EST_CU:g}"
+    if use_drive or spec.drive_subdir:
+        return "Drive/durable checkpoints requested"
+    if spec.git_ref:
+        return "--git-ref"
+    if spec.requirements:
+        return "--requirements"
+    if spec.pip_packages:
+        return "--pip"
+    return None
+
+
+def report_pool_fallback(subcommand: str, reason: str, err: Any) -> None:
+    reason = " ".join(redact_url_queries(reason).splitlines())
+    print(f"colab-run {subcommand}: not using the warm pool: {reason}; starting a fresh runtime",
+          file=err, flush=True)
+
+
 def _submit_job_locked(
     spec: JobSpec, cfg: ColabConfig, cli: ColabCLI, attempt: int, force_resume: bool,
     policy_check: Callable | None, file_resolver: Callable | None, warn_stream: Any,
@@ -1934,17 +1970,18 @@ def _submit_job_locked(
     }
     try:
         assert tar_path is not None
+        reason = _submit_pool_skip_reason(spec, gpu, use_drive, attempt != 1 or force_resume or jdir.exists())
         res_exec = None
-        if (
-            gpu == "CPU" and not spec.no_pool and not spec.high_mem
-            and not (use_drive or spec.drive_subdir or spec.git_ref or spec.requirements or spec.pip_packages)
-            and spec.estimated_cu < DEFAULT_DURABLE_CHECKPOINT_EST_CU
-            and attempt == 1 and not force_resume and not jdir.exists()
-        ):
-            from fleet.colab_pool import try_submit_on_pool
+        if not spec.no_pool and reason is None:
+            from fleet.colab_pool import PoolUnavailable, try_submit_on_pool
 
-            res_exec = try_submit_on_pool(spec, cfg, cli, tar_path, manifest, err_out)
+            try:
+                res_exec = try_submit_on_pool(spec, cfg, cli, tar_path, manifest)
+            except PoolUnavailable as exc:
+                reason = str(exc)
         if res_exec is None:
+            if reason is not None:
+                report_pool_fallback("submit", reason, err_out)
             res_exec = _launch_dedicated_submit(spec, cfg, cli, manifest, tar_path, force_resume=force_resume)
     finally:
         if tmpdir is not None:
@@ -3224,6 +3261,9 @@ def _spec_from_args(args: argparse.Namespace, command: list[str], cfg: ColabConf
     if not any(ch.isalnum() for ch in prefix):
         prefix = "colab"
     job_id = sanitize_job_id(args.job_id) if args.job_id else generate_job_id(prefix)
+    no_pool = getattr(args, "no_pool", False)
+    wants_restarts = args.max_restarts is not None and args.max_restarts > 0
+    no_pool_reason = "--max-restarts requested" if wants_restarts and not no_pool else "--no-pool"
     return JobSpec(
         job_id=job_id,
         command=command,
@@ -3243,8 +3283,8 @@ def _spec_from_args(args: argparse.Namespace, command: list[str], cfg: ColabConf
         heartbeat_interval_s=cfg.heartbeat_interval_s if args.heartbeat is None else args.heartbeat,
         floor_cu=args.floor,
         daily_budget_cu=args.daily_budget,
-        no_pool=(args.subcmd == "run" or getattr(args, "no_pool", False)
-                 or (args.max_restarts is not None and args.max_restarts > 0)),
+        no_pool=(args.subcmd == "run" or no_pool or wants_restarts),
+        no_pool_reason=None if args.subcmd == "run" else no_pool_reason,
         estimated_cu=float(args.est_cu or 0.0),
     )
 

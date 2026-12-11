@@ -34,6 +34,7 @@ from fleet.colab import (
     UsageInfo,
     cli_detail,
     redact_url_queries,
+    report_pool_fallback,
     append_ledger,
     generate_job_id,
     job_dir,
@@ -74,7 +75,7 @@ from fleet.colab_guard import (
     record_usage,
 )
 from fleet.colab_pace import effective_floor_cu
-from fleet.colab_pool import PoolUnavailable, release
+from fleet.colab_pool import Claim, PoolUnavailable, release
 
 def _is_dotgit_segment(seg: str) -> bool:
     """True if ``seg`` could name the repo's .git on this volume.
@@ -1286,19 +1287,26 @@ def classify_explicit_job(
     return clean_env, elig
 
 
-def _claim_pool(cfg: ColabConfig, cmd_list: Sequence[str], cwd: Path, env: Mapping[str, str]) -> Any:
-    """Claim a free warm pool session for this job, or None. A pool that is not configured,
-    empty or broken never keeps a job from the one-shot path."""
-    from fleet.colab_eligible import resolve_job_scope
+def _claim_pool(
+    cfg: ColabConfig, cmd_list: Sequence[str], cwd: Path, env: Mapping[str, str], elig: EligibilityResult,
+) -> Claim:
+    """Claim a warm session or explain why the job needs its own runtime."""
     from fleet.colab_pool import claim_session
 
+    if not elig.eligible:
+        raise PoolUnavailable(f"not Colab-eligible ({elig.reason})")
     try:
         scope, _ = resolve_job_scope(cwd.resolve(), command_path_values(cmd_list), home=home_from_env(env))
         if scope is None or not scope.is_git:
-            return None
-        return claim_session(cfg)
-    except Exception:
-        return None
+            raise PoolUnavailable("not inside a git work tree")
+        claim = claim_session(cfg)
+    except PoolUnavailable:
+        raise
+    except Exception as exc:
+        raise PoolUnavailable(f"no free pool session ({exc})") from exc
+    if claim is None:
+        raise PoolUnavailable("no free pool session")
+    return claim
 
 
 def _rebuild_pool_quietly(cfg: ColabConfig, cli: ColabCLI, err: Any) -> None:
@@ -1403,32 +1411,38 @@ def run_auto_job(
     # A warm pool session that is free runs the job and stays up (fleet.colab_pool). Only a
     # CPU job inside a git worktree, with no session name of its own, goes to the pool; the
     # rest, and any job the pool cannot take, run the one-shot path below.
-    if norm_gpu == "CPU" and not job_id and elig.eligible:
-        claim = _claim_pool(cfg, cmd_list, cwd, clean_env)
-        if claim is not None:
-            pool_job_id = generate_job_id(f"pool-{claim.session_id}")
-            try:
-                usage = _check_auto_availability(
-                    cli,
-                    cfg,
-                    job_id=pool_job_id,
-                    gpu=norm_gpu,
-                    floor_cu=floor_cu,
-                    daily_budget_cu=daily_budget_cu,
-                    estimated_cu=estimated_cu,
-                    reason=reason,
-                )
-                return _run_on_pool(
-                    cfg, cli, claim,
-                    cmd_list=cmd_list, cwd=cwd, clean_env=clean_env, toolchain=toolchain,
-                    norm_pulls=norm_pulls, job_id=pool_job_id, poll_interval_s=poll_interval_s,
-                    reason=reason, usage=usage, out=out, err=err,
-                )
-            except PoolUnavailable as exc:
-                print(f"colab-run: {exc}; taking a one-shot session instead", file=err, flush=True)
-            finally:
-                release(claim)
-                _rebuild_pool_quietly(cfg, cli, err)
+    try:
+        if norm_gpu != "CPU":
+            raise PoolUnavailable("GPU requested")
+        if job_id:
+            raise PoolUnavailable("named session requested")
+        claim = _claim_pool(cfg, cmd_list, cwd, clean_env, elig)
+    except PoolUnavailable as exc:
+        fallback_reason = str(exc)
+    else:
+        pool_job_id = generate_job_id(f"pool-{claim.session_id}")
+        try:
+            usage = _check_auto_availability(
+                cli,
+                cfg,
+                job_id=pool_job_id,
+                gpu=norm_gpu,
+                floor_cu=floor_cu,
+                daily_budget_cu=daily_budget_cu,
+                estimated_cu=estimated_cu,
+                reason=reason,
+            )
+            return _run_on_pool(
+                cfg, cli, claim,
+                cmd_list=cmd_list, cwd=cwd, clean_env=clean_env, toolchain=toolchain,
+                norm_pulls=norm_pulls, job_id=pool_job_id, poll_interval_s=poll_interval_s,
+                reason=reason, usage=usage, out=out, err=err,
+            )
+        except PoolUnavailable as exc:
+            fallback_reason = f"upload or launch failed ({exc})"
+        finally:
+            release(claim)
+            _rebuild_pool_quietly(cfg, cli, err)
 
     bundle = prepare_auto_bundle(
         cwd, cfg, pull_paths=norm_pulls, command=cmd_list, home=home_from_env(clean_env)
@@ -1470,6 +1484,7 @@ def run_auto_job(
         )
         remote_cmd = normalize_remote_command(cmd_list)
 
+        report_pool_fallback("auto", fallback_reason, err)
         res_new = cli.new_session(session, gpu=norm_gpu, high_mem=high_mem)
         if res_new.returncode != 0:
             raise ColabUnavailableError(

@@ -25,7 +25,7 @@ from unittest import mock
 
 from fleet.colab import DRIVE_CONSENT_RC, CmdResult, ColabCLI, ColabConfig, ColabError, UsageInfo, fetch_job, load_ledger, load_manifest, main as colab_main
 from fleet import colab_pool
-from fleet.colab_auto import run_auto_job
+from fleet.colab_auto import classify_explicit_job, run_auto_job
 from fleet.colab_pool import (
     POOL_APPLY_AND_LAUNCH,
     POOL_BUILD_ARCHIVE,
@@ -306,6 +306,10 @@ class PoolCase(unittest.TestCase):
         res.stderr = err.getvalue()
         return res
 
+    def assertFallback(self, stderr, command, reason):
+        lines = [line for line in stderr.splitlines() if "not using the warm pool" in line]
+        self.assertEqual(lines, [f"colab-run {command}: not using the warm pool: {reason}; starting a fresh runtime"])
+
     def _age(self, session_id: str, minutes: float, *, last_job: float | None = None) -> None:
         """Move a session's record back in time."""
         state = load_state(self.cfg)
@@ -484,6 +488,7 @@ class PoolJobTests(PoolCase):
         res = self._job(self.lean, ["lake", "build"])
         self.assertEqual(res.exit_code, 0, res.stderr)
         self.assertEqual(res.session, "pool-1")
+        self.assertNotIn("not using the warm pool", res.stderr)
         self.assertIn("hello from the warm session", res.stdout)
         self.assertNotIn("bootstrap: elan-lean", res.stdout, "the cache holds elan and Mathlib's oleans")
         self.assertNotIn(("stop", "pool-1"), self.cli.calls)
@@ -556,6 +561,7 @@ class PoolJobTests(PoolCase):
         res = self._job(self.lean, ["lake", "build"])
         self.assertEqual(res.exit_code, 0, res.stderr)
         self.assertNotEqual(res.session, "pool-1")
+        self.assertFallback(res.stderr, "auto", "no free pool session")
         self._join_warm()
         release(claim)
         self.assertEqual(free_session(self.cfg)["id"], "pool-1")
@@ -566,15 +572,25 @@ class PoolJobTests(PoolCase):
         res = self._job(self.lean, ["lake", "build"])
         self.assertEqual(res.exit_code, 0, res.stderr)
         self.assertNotEqual(res.session, "pool-1")
-        self.assertIn("taking a one-shot session", res.stderr)
+        self.assertFallback(res.stderr, "auto", "upload or launch failed (pool-1 was reclaimed before the job started)")
         # ... and the pool was brought back to its size afterwards.
         self.assertIn("pool-1", self.cli.alive)
+
+    def test_auto_reports_the_classifiers_reason(self):
+        self._up(size=1)
+        cmd = ["unlisted-tool"]
+        _, classification = classify_explicit_job(cmd, self.lean, self.cfg, self.env)
+        self.assertFalse(classification.eligible)
+        result = self._job(self.lean, cmd)
+        self.assertFallback(result.stderr, "auto", f"not Colab-eligible ({classification.reason})")
 
     def test_a_gpu_job_or_a_named_session_never_uses_the_pool(self) -> None:
         self._up(size=1)
         res = self._job(self.lean, ["lake", "build"], gpu="T4")
         self.assertNotEqual(res.session, "pool-1")
+        self.assertFallback(res.stderr, "auto", "GPU requested")
         res = self._job(self.lean, ["lake", "build"], job_id="mine")
+        self.assertFallback(res.stderr, "auto", "named session requested")
         self.assertNotEqual(res.session, "pool-1")
         self.assertEqual(load_manifest(self.state, "mine")["watcher_pid"], os.getpid())
         self.assertEqual(load_state(self.cfg)["sessions"]["pool-1"]["jobs"], 0)
@@ -638,6 +654,7 @@ class PoolSubmitTests(PoolCase):
                 self.assertEqual(manifest["session"], "pool-1")
                 self.assertEqual(manifest["status"], "running")
                 self.assertIn("ran on warm pool session pool-1", message)
+                self.assertNotIn("not using the warm pool", message)
                 self.assertNotIn("new", self.cli.names())
                 self.assertNotIn("exec:watch", self.cli.names())
                 self.assertEqual(list(self.cli.trees[self.cli.job_cfg["work_root"]]), ["Main.lean"])
@@ -999,6 +1016,28 @@ raise SystemExit(17)
             self.assertNotIn("upload", self.cli.names())
             self.assertNotIn("new", self.cli.names())
 
+    def test_upload_connection_loss_recovers_on_the_claimed_session(self):
+        self._up(size=1)
+        self.cli.calls.clear()
+        delays = []
+        upload = self.cli.upload
+
+        def run(verb, flag, session, src, dst, *, timeout):
+            self.assertEqual((verb, flag, session), ("upload", "-s", "pool-1"))
+            if len(delays) < 2:
+                return CmdResult(1, "", "RuntimeError: Connection was lost.")
+            return upload(session, src, dst)
+
+        with (mock.patch.object(self.cli, "upload", ColabCLI.upload.__get__(self.cli)),
+              mock.patch.object(self.cli, "run", side_effect=run) as attempts,
+              mock.patch.object(self.cli, "transport_sleeper", delays.append)):
+            manifest, message = self._submit("recovered")
+        self.assertEqual(manifest["session"], "pool-1")
+        self.assertEqual(attempts.call_count, 3)
+        self.assertEqual(delays, [5, 15])
+        self.assertNotIn("new", self.cli.names())
+        self.assertNotIn("not using the warm pool", message)
+
     def test_pre_dispatch_failure_releases_claim_and_launches_only_once(self):
         self._up(size=1)
         self.cli.calls.clear()
@@ -1006,11 +1045,12 @@ raise SystemExit(17)
 
         def upload(session, *args, **kwargs):
             if session == "pool-1":
-                raise OSError("upload interrupted")
+                raise OSError("upload interrupted\nconnection closed")
             return original(session, *args, **kwargs)
 
         with mock.patch.object(self.cli, "upload", upload):
-            manifest, _ = self._submit("fallback")
+            manifest, message = self._submit("fallback")
+        self.assertFallback(message, "submit", "upload or launch failed (upload interrupted connection closed)")
         self.assertEqual(manifest["session"], "fallback")
         self.assertEqual(self.cli.names().count("exec:launch"), 1)
         self.assertIsNotNone(free_session(self.cfg))
@@ -1126,7 +1166,9 @@ raise SystemExit(17)
         self._submit("lost-resume")
         self.cli.alive.clear()
         self.cli.calls.clear()
-        m = resume_job("lost-resume", self.cfg, self.cli)
+        with mock.patch("sys.stderr", new_callable=io.StringIO) as err:
+            m = resume_job("lost-resume", self.cfg, self.cli)
+        self.assertFallback(err.getvalue(), "submit", "resumed or retried job")
         self.assertEqual(m["attempt"], 2)
         self.assertNotIn("pool_token", m)
         self.assertEqual(self.cli.names().count("new"), 1)
@@ -1134,26 +1176,53 @@ raise SystemExit(17)
 
     def test_options_requesting_a_dedicated_runtime(self):
         self._up(size=1)
-        for index, options in enumerate((["--gpu", "T4"], ["--no-pool"], ["--high-mem"], ["--drive"],
-                                         ["--drive-dir", "checkpoints"], ["--est-cu", "5"],
-                                         ["--est-cu", "5", "--no-drive"], ["--max-restarts", "3"])):
+        subprocess.run(["git", "-C", str(self.lean), "commit", "-qm", "fixture"], check=True)
+        _write(self.lean, "requirements.txt", "")
+        for index, (options, reason) in enumerate((
+            (["--gpu", "T4"], "GPU requested"),
+            (["--no-pool"], "--no-pool"),
+            (["--high-mem"], "high-mem"),
+            (["--drive"], "Drive/durable checkpoints requested"),
+            (["--drive-dir", "checkpoints"], "Drive/durable checkpoints requested"),
+            (["--est-cu", "5"], "est-cu >= 5"),
+            (["--est-cu", "5", "--no-drive"], "est-cu >= 5"),
+            (["--max-restarts", "3"], "--max-restarts requested"),
+            (["--git-ref", "HEAD"], "--git-ref"),
+            (["--requirements", "requirements.txt"], "--requirements"),
+            (["--pip", "numpy"], "--pip"),
+        )):
             with self.subTest(options=options):
                 self.cli.calls.clear()
                 job = f"dedicated-{index}"
                 manifest, message = self._submit(job, *options)
                 self.assertEqual(manifest["session"], job)
                 self.assertIn("new", self.cli.names())
-                self.assertNotIn("warm pool", message)
+                self.assertFallback(message, "submit", reason)
+                self.assertNotIn("ran on warm pool", message)
 
     def test_ineligible_scope_keeps_explicit_submit_guard_and_route(self):
         self._up(size=1)
         _write(self.lean, "peer_review/draft.md", "draft")
         _track(self.lean, "peer_review/draft.md")
         self.cli.calls.clear()
-        manifest, _ = self._submit("public-input")
+        _, classification = classify_explicit_job(["lake", "build"], self.lean, self.cfg, self.env)
+        self.assertFalse(classification.eligible)
+        manifest, message = self._submit("public-input")
+        self.assertFallback(message, "submit", f"not Colab-eligible ({classification.reason})")
         self.assertEqual(manifest["session"], "public-input")
         self.assertEqual(manifest["uploaded_files"], ["Main.lean"])
         self.assertFalse(any(c[:2] == ("upload", "pool-1") for c in self.cli.calls))
+
+    def test_eligible_non_git_scope_gets_a_fresh_runtime(self):
+        self._up(size=1)
+        source = self.home / ".local/state/simulation"
+        _write(source, "compute.py", "print(1)\n")
+        cmd = ["python3", "compute.py"]
+        manifest, message = self._submit("simulation", source=source, allow="compute.py", command=cmd)
+        self.assertEqual(manifest["session"], "simulation")
+        self.assertFallback(message, "submit", "not inside a git work tree")
+        result = self._job(source, cmd)
+        self.assertFallback(result.stderr, "auto", "not inside a git work tree")
 
     def test_busy_pool_falls_through_without_waiting_or_starting_another_pool_session(self):
         self._up(size=1)
@@ -1161,7 +1230,8 @@ raise SystemExit(17)
         self.assertIsNotNone(other)
         try:
             self.cli.calls.clear()
-            manifest, _ = self._submit("busy")
+            manifest, message = self._submit("busy")
+            self.assertFallback(message, "submit", "no free pool session")
             self.assertEqual(manifest["session"], "busy")
             self.assertEqual([c[1] for c in self.cli.calls if c[0] == "new"], ["busy"])
         finally:
@@ -1307,7 +1377,29 @@ class TransportRetryTests(unittest.TestCase):
         self.assertEqual(res.returncode, 0)
         self.assertEqual(cli.delays, [5])
 
-    def test_download_transport_retries_share_one_timeout(self):
+    def test_transfers_recover_after_two_lost_connections(self):
+        for verb in ("upload", "download"):
+            with self.subTest(verb=verb):
+                cli = self.cli()
+                cli.run = mock.Mock(side_effect=[
+                    CmdResult(1, "", "RuntimeError: Connection was lost."),
+                    CmdResult(1, "", "RuntimeError: Connection was lost."),
+                    CmdResult(0, "ok", ""),
+                ])
+                cli.exec_code = mock.Mock(return_value=CmdResult(0, "", ""))
+                remote = "/content/pool/job.tar.gz"
+                paths = ("job.tar.gz", remote) if verb == "upload" else (remote, "job.tar.gz")
+                result = getattr(cli, verb)("pool-1", *paths)
+                self.assertEqual(result.returncode, 0)
+                self.assertEqual(cli.delays, [5, 15])
+                self.assertEqual([c.args for c in cli.run.call_args_list], [(verb, "-s", "pool-1", *paths)] * 3)
+
+    def test_transfer_retries_share_one_timeout(self):
+        for verb in ("upload", "download"):
+            with self.subTest(verb=verb):
+                self._check_transfer_timeout(verb)
+
+    def _check_transfer_timeout(self, verb):
         cli = self.cli()
         elapsed = 0
         attempts = []
@@ -1325,10 +1417,34 @@ class TransportRetryTests(unittest.TestCase):
         cli.run = run
         cli.transport_sleeper = sleep
         with mock.patch("time.monotonic", side_effect=lambda: elapsed):
-            result = cli.download("pool-1", "/content/out.tar.gz", "/tmp/out.tar.gz", timeout=12)
+            remote, local = "/content/out.tar.gz", "/tmp/out.tar.gz"
+            paths = (local, remote) if verb == "upload" else (remote, local)
+            result = getattr(cli, verb)("pool-1", *paths, timeout=12)
         self.assertTrue(result.timed_out)
         self.assertEqual(attempts, [12, 4])
         self.assertEqual(elapsed, 12)
+
+    def test_retry_window_bounds_slow_transfer_attempts(self):
+        cli = self.cli()
+        elapsed = 0
+        timeouts = []
+
+        def advance(seconds):
+            nonlocal elapsed
+            elapsed += seconds
+
+        def run(*args, timeout):
+            timeouts.append(timeout)
+            advance(min(timeout, 30))
+            return CmdResult(1, "", "RuntimeError: Connection was lost.")
+
+        cli.run = run
+        cli.transport_sleeper = advance
+        with mock.patch("time.monotonic", side_effect=lambda: elapsed):
+            result = cli.upload("pool-1", "job.tar.gz", "/content/job.tar.gz", timeout=900)
+        self.assertTrue(result.timed_out)
+        self.assertEqual(timeouts, [900, 85, 40])
+        self.assertEqual(elapsed, 30 + 90)
 
     def test_a_mount_that_keeps_failing_says_why_without_the_token(self) -> None:
         cli = self.cli()

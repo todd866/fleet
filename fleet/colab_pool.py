@@ -2371,20 +2371,16 @@ def _launch_pool_command(cli: ColabCLI, session: str, payload: dict[str, Any]) -
 
 
 def try_submit_on_pool(
-    spec: JobSpec, cfg: ColabConfig, cli: ColabCLI, tar_path: Path, manifest: dict[str, Any], err: Any,
-) -> CmdResult | None:
-    """Launch submit's already validated bundle. The job owns the claim across CLI calls."""
+    spec: JobSpec, cfg: ColabConfig, cli: ColabCLI, tar_path: Path, manifest: dict[str, Any],
+) -> CmdResult:
+    """Launch submit's validated bundle or raise PoolUnavailable if safe to fall back."""
     from fleet.colab_auto import _claim_pool, classify_explicit_job, detect_bootstrap_steps
 
     if free_session(cfg) is None:
-        return None
+        raise PoolUnavailable("no free pool session")
     cwd = (spec.source_dir or Path.cwd()).resolve()
     env, elig = classify_explicit_job(spec.command, cwd, cfg)
-    if not elig.eligible:
-        return None
-    claim = _claim_pool(cfg, spec.command, cwd, env)
-    if claim is None:
-        return None
+    claim = _claim_pool(cfg, spec.command, cwd, env, elig)
     reserved = False
     try:
         token = uuid.uuid4().hex
@@ -2455,8 +2451,7 @@ def try_submit_on_pool(
             raise ColabError(f"could not confirm launch of {spec.job_id!r} on {claim.session_id}: {exc}") from exc
         if manifest.get("pool_token") or not isinstance(exc, (ColabError, OSError)):
             raise
-        print(f"colab-run: {exc}; taking a one-shot session instead", file=err, flush=True)
-        return None
+        raise PoolUnavailable(f"upload or launch failed ({exc})") from exc
     finally:
         if not reserved:
             release(claim)
@@ -2595,7 +2590,7 @@ def run_pool_job(
             raise PoolUnavailable(f"upload to {session_id!r} failed: {cli_detail(res_up, 200)}")
         res_mf = cli.upload(session_id, str(bundle.pre_manifest_path), f"{out_dir}/pre_manifest.json")
         if res_mf.returncode != 0:
-            raise PoolUnavailable(f"manifest upload to {session_id!r} failed")
+            raise PoolUnavailable(f"manifest upload to {session_id!r} failed: {cli_detail(res_mf, 200)}")
         prev_repo = rec["repos"].get(repo_id)
         rec["repos"][repo_id] = {
             "root": str(git_root or bundle.root),
