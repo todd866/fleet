@@ -12,6 +12,8 @@ import importlib.machinery
 import importlib.util
 import json
 import os
+import shlex
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -194,6 +196,122 @@ class CapacitySafety(unittest.TestCase):
             home = Path(tmp); (home/'Desktop').mkdir()
             with self.assertRaises(RuntimeError):
                 M.dataless(home, ['Desktop'], run=lambda *a, **k: SimpleNamespace(returncode=1, stdout=''))
+
+
+class CapacityFigures(unittest.TestCase):
+    """Free space at the destination is what macOS can hand out: `df`'s figure plus what the hub purges on
+    demand. The script home-mirror sends runs for real here, against a temporary home that stands in for the
+    hub's, with a shell script in place of the hub's `avail-important` (so no Xcode and no second Mac).
+    Nothing here runs ssh: the command home-mirror would send is run by `hub()`, in a local shell."""
+    PURGEABLE = 51 * 10 ** 9
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.home = Path(tmp.name)
+        self.cfg = dict(CFG, dest=str(self.home / "laptop-home"))
+        # A call that starts a command of its own fails here instead of reaching this Mac's ssh or rsync.
+        self.shell_run = subprocess.run
+        trip = patch.object(subprocess, "run", side_effect=AssertionError("a test started a real command"))
+        trip.start()
+        self.addCleanup(trip.stop)
+
+    def install_helper(self):
+        """The hub's `avail-important`: answers as the real one does on a disk with 51 GB of purgeable content."""
+        helper = self.home / ".local/bin/avail-important"
+        helper.parent.mkdir(parents=True)
+        helper.write_text("#!/bin/sh\n"
+                          "plain=$(df -Pk \"$1\" | awk 'NR==2 {print $4}')\n"
+                          f"echo $((plain * 1024 + {self.PURGEABLE}))\n")
+        helper.chmod(0o755)
+
+    def hub_env(self):
+        return dict(os.environ, HOME=str(self.home))
+
+    def hub(self):
+        """A run() in place of ssh, for `cfg["hub"]`: what home-mirror asks it to run there, it runs here in a
+        local shell. It only answers the request it was written for, so a changed command line is a failure
+        here and never a command sent somewhere else."""
+        def run(args, **kw):
+            self.assertEqual(args[:6], ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", self.cfg["hub"]])
+            self.assertEqual(len(args), 7)
+            done = self.shell_run(["/bin/sh", "-c", args[6]], capture_output=True, text=True, env=self.hub_env())
+            # Kept for the message when the shell's answer gives no figure.
+            self.said = f"exit {done.returncode}, stdout {done.stdout!r}, stderr {done.stderr!r}"
+            return done
+        return run
+
+    def hub_free(self):
+        """remote_free_gb as the hub's shell answers it here. No figure is a failure that quotes that shell."""
+        free = M.remote_free_gb(self.cfg, run=self.hub())
+        self.assertIsNotNone(free, f"the hub's shell gave no usable figure: {getattr(self, 'said', 'it was not asked')}")
+        return free
+
+    def test_the_hub_answers_two_figures_and_the_copy_goes_by_the_second(self):
+        def answering(stdout, code=0):
+            return lambda args, **kw: SimpleNamespace(returncode=code, stdout=stdout, stderr="")
+        self.assertAlmostEqual(M.remote_free_gb(self.cfg, run=answering("16503906 66406250\n")), 66406250 * 1024 / 1e9)
+        self.assertAlmostEqual(M.remote_free_gb(self.cfg, run=answering("16503906 16503906\n")), 16503906 * 1024 / 1e9)
+        self.assertIsNone(M.remote_free_gb(self.cfg, run=answering("16503906\n")))   # no figure: no destination
+        self.assertIsNone(M.remote_free_gb(self.cfg, run=answering("", code=255)))   # hub unreachable
+
+    def test_purgeable_room_at_the_destination_counts_once_the_hub_has_the_helper(self):
+        plain = self.hub_free()
+        st = os.statvfs(self.home)
+        self.assertAlmostEqual(plain, st.f_bavail * st.f_frsize / 1e9, delta=0.05)
+        self.install_helper()
+        self.assertAlmostEqual(self.hub_free(), plain + self.PURGEABLE / 1e9, delta=0.05)
+
+    def test_the_reserve_recheck_inside_the_disk_slot_reads_the_same_figure(self):
+        plain = self.hub_free()
+        # Needs 20 GB more than df shows: not copied without the helper, copied with 51 GB of purgeable room.
+        cfg = dict(self.cfg, required_free_gb=plain + 20)
+        sender = self.home / "rsync"
+        sender.write_text('#!/bin/sh\nprintf "%s\\n" "$@"\n')
+        sender.chmod(0o755)
+        with patch.object(M, "REMOTE_RSYNC", str(sender)):
+            args = M.rsync_args(cfg, Path("/tmp/ex"), "stamp")
+        parts = shlex.split(args[args.index("--rsync-path") + 1])
+        self.assertIn("disk-slot", parts[0])
+        script = parts[parts.index("-c") + 1]
+        self.assertEqual(parts[parts.index("-c") + 2:], ["home-mirror", str(self.home)])
+
+        def received():
+            # rsync's own arguments follow the two the script was given; the copy must get exactly those.
+            return self.shell_run(["/bin/sh", "-c", script, "home-mirror", str(self.home), "--server", "-sender", "."],
+                                  capture_output=True, text=True, env=self.hub_env())
+        held = received()
+        self.assertEqual((held.returncode, held.stderr.strip()), (75, "destination reserve changed"))
+        self.install_helper()
+        copied = received()
+        self.assertEqual((copied.returncode, copied.stdout.splitlines()), (0, ["--server", "-sender", "."]))
+
+    def test_a_destination_with_purgeable_room_is_not_skipped(self):
+        state = tempfile.TemporaryDirectory()
+        self.addCleanup(state.cleanup)
+        patches = [patch.object(M, "STATE", Path(state.name)),
+                   patch.object(M, "METERED", Path(state.name) / "METERED_LINK"),
+                   patch.object(M, "on_ac", return_value=True),
+                   patch.object(M, "idle_allowed", return_value=True),
+                   patch.object(M, "priority_busy", return_value=False)]
+        for item in patches:
+            item.start()
+            self.addCleanup(item.stop)
+
+        def run(free, **cfg):
+            """One forced run with `free` GB at the destination: its state, and how many copies started."""
+            with patch.object(M, "remote_free_gb", return_value=float(free)), patch.object(M, "copy_pass") as copy:
+                status = M.run_once(dict(self.cfg, **cfg), force=True)
+            return status.get("state"), copy.call_count
+
+        # 17 GB by df: under the 40 GB floor. The same disk with 51 GB purgeable on demand has room.
+        self.assertEqual(run(17), ("skipped: 17 GB free at the destination (floor 40)", 0))
+        self.assertEqual(run(68), (None, 1))
+        # A first-ever pass waits for first_pass_free_gb, and still keeps min_free_gb as its floor.
+        first = dict(first_pass_free_gb=50, min_free_gb=45)
+        self.assertEqual(run(17, **first), ("waiting for space: 17 GB free, first pass needs 50", 0))
+        self.assertEqual(run(47, **first), ("waiting for space: 47 GB free, first pass needs 50", 0))
+        self.assertEqual(run(68, **first), (None, 1))
 
 
 class BackupScheduling(unittest.TestCase):
@@ -434,6 +552,36 @@ class PersonalPass(unittest.TestCase):
         self.assertEqual((st["personal"]["state"], st["state"]), ("ok", "ok"))
         self.assertTrue(st["personal"]["last_success_epoch"])
 
+    def test_a_repeatedly_sliced_first_set_yields_so_later_sets_can_copy(self):
+        # Run 1 & 2: Projects (first) exhausts its slice twice (slice_hits reaches slice_yield_after=2).
+        st = self.run_once(free=2000, stops={"Projects": SLICE})
+        self.assertEqual(st["personal"]["sets"][0]["slice_hits"], 1)
+        self.calls.clear()
+        st = self.run_once(stops={"Projects": SLICE})
+        self.assertEqual(self.steps(), [("Projects", "plan"), ("Projects", "copy")])
+        self.assertEqual(st["personal"]["sets"][0]["slice_hits"], 2)
+        # Run 3: Projects rotates behind Documents and Music; both complete and Projects still gets a turn after.
+        self.calls.clear()
+        st = self.run_once(stops={"Projects": SLICE})
+        self.assertEqual(self.steps(), [("Documents", "plan"), ("Documents", "copy"),
+                                        ("Music/Liked", "plan"), ("Music/Liked", "copy"),
+                                        ("Projects", "plan"), ("Projects", "copy")])
+        self.assertEqual(self.states(st), {"Projects": "slice used, continues", "Documents": "ok", "Music": "ok"})
+        self.assertEqual(st["personal"]["copied_paths"], ["Documents", "Music/Liked"])
+        self.assertEqual(st["personal"]["sets"][0]["slice_hits"], 3)
+        # Run 4: Projects finishes and clears slice_hits.
+        self.calls.clear()
+        st = self.run_once()
+        self.assertEqual((st["personal"]["state"], st["state"]), ("ok", "ok"))
+        self.assertNotIn("slice_hits", st["personal"]["sets"][0])
+
+    def test_slice_yield_after_one_rotates_after_a_single_slice(self):
+        self.run_once(free=2000, stops={"Projects": SLICE}, slice_yield_after=1)
+        self.calls.clear()
+        st = self.run_once(stops={"Projects": SLICE}, slice_yield_after=1)
+        self.assertEqual([w for w, step in self.steps() if step == "copy"], ["Documents", "Music/Liked", "Projects"])
+        self.assertEqual(st["personal"]["copied_paths"], ["Documents", "Music/Liked"])
+
     def test_a_copy_stopped_by_the_laptop_is_deferred_not_failed(self):
         st = self.run_once(free=2000, stops={"Documents": STOPPED})
         self.assertEqual(self.states(st)["Documents"], M.STOPPED)
@@ -531,6 +679,14 @@ class PersonalPass(unittest.TestCase):
         st = self.run_once(free=2000)
         self.assertTrue(st["personal"]["state"].startswith("not applicable"), st["personal"])
         self.assertEqual(st["state"], "ok")
+
+    def test_placement_datasets_reads_probe_from_outside_repo_root(self):
+        clean_env = {k: v for k, v in os.environ.items() if k != "PYTHONPATH"}
+        def run_from_root(cmd, **kw):
+            return subprocess.run(cmd, cwd="/", env=clean_env, **kw)
+        rows = M.placement_datasets(run=run_from_root)
+        self.assertIsInstance(rows, list)
+        self.assertEqual([r["name"] for r in rows], ["Projects", "Documents", "Music", "Old phone", "Games"])
 
     def test_a_dry_run_of_the_personal_pass_plans_every_set_and_copies_nothing(self):
         self.to_send["Music/Liked"] = 40

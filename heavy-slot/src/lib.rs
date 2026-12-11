@@ -751,12 +751,137 @@ fn should_run_offload_check() -> bool {
     true
 }
 
-fn run_offload_target() -> Result<(i32, String), ()> {
+fn offload_target_bin() -> Result<PathBuf, ()> {
+    if let Ok(p) = env::var("OFFLOAD_TARGET")
+        && !p.is_empty()
+    {
+        return Ok(PathBuf::from(p));
+    }
     let home = env::var("HOME").map_err(|_| ())?;
-    let ot = PathBuf::from(home).join(".local/bin/offload-target");
-    let out = Command::new(&ot).output().map_err(|_| ())?;
+    Ok(PathBuf::from(home).join(".local/bin/offload-target"))
+}
+
+const EX_COLAB_UNAVAILABLE: i32 = 76;
+
+fn colab_ok_requested(flag: bool) -> bool {
+    flag || env::var("HEAVY_SLOT_COLAB_OK").ok().as_deref() == Some("1")
+}
+
+pub fn parse_colab_auto_enabled(toml_text: &str) -> bool {
+    let mut in_auto = false;
+    for raw in toml_text.lines() {
+        let line = raw.split('#').next().unwrap_or("").trim();
+        if line.is_empty() {
+            continue;
+        }
+        if line.starts_with('[') && line.ends_with(']') {
+            in_auto = line[1..line.len() - 1].trim() == "auto";
+            continue;
+        }
+        if in_auto
+            && let Some((k, v)) = line.split_once('=')
+            && k.trim() == "enabled"
+        {
+            match v.trim() {
+                "false" => return false,
+                "true" => return true,
+                _ => {}
+            }
+        }
+    }
+    true
+}
+
+fn colab_auto_enabled() -> bool {
+    let cfg_path = env::var("COLAB_RUN_CONFIG")
+        .ok()
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| env::var("HOME").ok().map(|h| PathBuf::from(h).join(".config/fleet/colab.toml")));
+    let Some(path) = cfg_path else {
+        return true;
+    };
+    let Ok(content) = fs::read_to_string(path) else {
+        return true;
+    };
+    parse_colab_auto_enabled(&content)
+}
+
+fn colab_run_bin() -> PathBuf {
+    if let Ok(p) = env::var("COLAB_RUN")
+        && !p.is_empty()
+    {
+        return PathBuf::from(p);
+    }
+    if let Ok(home) = env::var("HOME") {
+        let candidate = PathBuf::from(home).join(".local/bin/colab-run");
+        if candidate.is_file() {
+            return candidate;
+        }
+    }
+    PathBuf::from("colab-run")
+}
+
+fn run_offload_target(
+    dir: &Path,
+    label: &str,
+    colab_ok: bool,
+    args: &[String],
+) -> Result<(i32, String, String), ()> {
+    let ot = offload_target_bin()?;
+    let mut cmd = Command::new(&ot);
+    cmd.env("HEAVY_SLOT_DIR", dir).env("HEAVY_SLOT_LABEL", label);
+    if colab_ok {
+        cmd.arg("--colab-ok").env("HEAVY_SLOT_COLAB_OK", "1");
+    } else {
+        cmd.env_remove("HEAVY_SLOT_COLAB_OK");
+    }
+    if !args.is_empty() {
+        cmd.arg("--").args(args);
+    }
+    let out = cmd.output().map_err(|_| ())?;
     let worker = String::from_utf8_lossy(&out.stdout).trim().to_string();
-    Ok((out.status.code().unwrap_or(1), worker))
+    let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+    Ok((out.status.code().unwrap_or(1), worker, stderr))
+}
+
+enum ColabExecOutcome {
+    Finished(i32),
+    Unavailable(String),
+}
+
+fn run_via_colab_auto(args: &[String]) -> ColabExecOutcome {
+    install_signal_forwarding();
+    let bin = colab_run_bin();
+    let mut cmd = Command::new(&bin);
+    cmd.arg("auto").arg("--").args(args);
+    let child = match cmd.spawn() {
+        Ok(c) => c,
+        Err(e) => {
+            return ColabExecOutcome::Unavailable(format!("cannot run {}: {e}", bin.display()));
+        }
+    };
+    let pid = child.id() as i32;
+    CHILD_PID.store(pid, Ordering::Relaxed);
+    let mut status: c_int = 0;
+    let mut rusage: libc::rusage = unsafe { std::mem::zeroed() };
+    loop {
+        let w = unsafe { wait4(pid, &mut status, 0, &mut rusage) };
+        if w == pid {
+            break;
+        }
+        if w < 0 && std::io::Error::last_os_error().raw_os_error() != Some(libc::EINTR) {
+            CHILD_PID.store(0, Ordering::Relaxed);
+            return ColabExecOutcome::Finished(1);
+        }
+    }
+    CHILD_PID.store(0, Ordering::Relaxed);
+    drop(child);
+    let rc = child_exit_rc(status);
+    if rc == EX_COLAB_UNAVAILABLE {
+        return ColabExecOutcome::Unavailable("Colab unavailable".to_string());
+    }
+    ColabExecOutcome::Finished(rc)
 }
 
 fn offload_message(args: &[String], worker: &str) {
@@ -787,6 +912,7 @@ struct JobLogEntry<'a> {
     label: &'a str,
     rc: i32,
     maxrss_mb: Option<u32>,
+    tree_rss_mb: Option<u32>,
     cmd: &'a str,
 }
 
@@ -795,8 +921,12 @@ fn append_job_log(dir: &Path, entry: JobLogEntry<'_>) -> std::io::Result<()> {
         Some(m) => m.to_string(),
         None => "null".to_string(),
     };
+    let tree = match entry.tree_rss_mb {
+        Some(m) => m.to_string(),
+        None => "null".to_string(),
+    };
     let line = format!(
-        "{{\"start\":{start},\"end\":{end},\"waited\":{waited},\"slot\":{slot},\"label\":\"{}\",\"rc\":{rc},\"maxrss_mb\":{mb},\"cmd\":\"{}\"}}\n",
+        "{{\"start\":{start},\"end\":{end},\"waited\":{waited},\"slot\":{slot},\"label\":\"{}\",\"rc\":{rc},\"maxrss_mb\":{mb},\"tree_rss_mb\":{tree},\"cmd\":\"{}\"}}\n",
         json_escape(entry.label),
         json_escape(entry.cmd),
         start = entry.start,
@@ -1042,6 +1172,7 @@ fn cmd_release(args: &[String]) -> i32 {
 }
 
 pub const USAGE: &str = "usage: heavy-slot [--now] -- <command...>   wait for a slot, run the command, exit with its status
+       heavy-slot --colab-ok -- <command...> allow routing to Colab when busy, hot, or on battery
        heavy-slot status                     slots, holders and the queue
        heavy-slot release PID                holder PID gives its slot back; its job keeps running
        heavy-slot workers                    how many parallel workers suit this Mac now (the job also
@@ -1051,6 +1182,8 @@ pub const USAGE: &str = "usage: heavy-slot [--now] -- <command...>   wait for a 
   --now   the owner asked for this job to run here, now, at full speed: no offload, no wait for a
           cool chip or a free slot, normal priority, and focus-guard leaves it alone until it exits.
           His say-so only, one named job at a time (also HEAVY_SLOT_NOW=1).
+  --colab-ok  opt this self-contained job in for Colab routing when the local queue is backed up,
+          this Mac is hot/throttled, or on battery (also HEAVY_SLOT_COLAB_OK=1). Default stays local.
   HEAVY_SLOT_LOCAL=1   the job needs this Mac (.git, local hardware, the installed app): no offload,
           but it still waits its turn and yields to the owner like any other job.
   When this Mac is in use or hot and no worker can start the job, it runs here at background
@@ -1084,16 +1217,21 @@ fn exempt_from_focus_guard(pid: i32, label: &str) -> bool {
 }
 
 pub fn run_job(args: Vec<String>) -> i32 {
-    run_job_with(args, false)
+    run_job_opts(args, false, false)
 }
 
 pub fn run_job_with(args: Vec<String>, now_flag: bool) -> i32 {
+    run_job_opts(args, now_flag, false)
+}
+
+pub fn run_job_opts(args: Vec<String>, now_flag: bool, colab_ok_flag: bool) -> i32 {
     install_release_signal();
     if args.is_empty() {
         eprintln!("{USAGE}");
         return 2;
     }
     let now = now_requested(now_flag);
+    let colab_ok = colab_ok_requested(colab_ok_flag);
 
     let dir = state_dir();
     fs::create_dir_all(&dir).ok();
@@ -1110,14 +1248,32 @@ pub fn run_job_with(args: Vec<String>, now_flag: bool) -> i32 {
     });
 
     let mut gentle_local = false;
+    let colab_allowed = colab_ok || colab_auto_enabled();
     if !now && should_run_offload_check() {
-        match run_offload_target() {
-            Ok((0, worker)) => {
+        match run_offload_target(&dir, &label, colab_ok, &args) {
+            Ok((0, worker, _err)) if worker == "colab" => {
+                if colab_allowed {
+                    match run_via_colab_auto(&args) {
+                        ColabExecOutcome::Finished(rc) => return rc,
+                        ColabExecOutcome::Unavailable(why) => {
+                            eprintln!("heavy-slot: {why}; falling back to local");
+                        }
+                    }
+                }
+            }
+            Ok((0, worker, _err)) if !worker.is_empty() => {
                 offload_message(&args, &worker);
                 return 75;
             }
-            Ok((2, _)) => gentle_local = true,
-            _ => {}
+            Ok((code, _, err)) => {
+                for line in err.lines().filter(|l| !l.trim().is_empty()) {
+                    eprintln!("{line}");
+                }
+                if code == 2 {
+                    gentle_local = true;
+                }
+            }
+            Err(_) => {}
         }
     }
 
@@ -1204,7 +1360,7 @@ pub fn run_job_with(args: Vec<String>, now_flag: bool) -> i32 {
             // `lockf -k` does in the script: the lock lives exactly as long as the holder.
             LOCK_FD.store(lock_file.as_raw_fd(), Ordering::SeqCst);
             let watch = spawn_idle_watch(dir.clone(), i);
-            let (rc, maxrss_mb) = spawn_and_wait(&args, gentle);
+            let (rc, maxrss_mb, tree_rss_mb) = spawn_and_wait(&args, gentle);
             JOB_DONE.store(1, Ordering::SeqCst);
             let _ = watch.join();
             LOCK_FD.store(-1, Ordering::SeqCst);
@@ -1222,6 +1378,7 @@ pub fn run_job_with(args: Vec<String>, now_flag: bool) -> i32 {
                     label: &label,
                     rc,
                     maxrss_mb,
+                    tree_rss_mb,
                     cmd: &cmd_for_log,
                 },
             );
@@ -1234,11 +1391,21 @@ pub fn run_job_with(args: Vec<String>, now_flag: bool) -> i32 {
             queue_register(&dir, my_pid, &label, &args, "processing");
             let start = unix_now();
             let cmd_for_log = format_cmd_for_log(&args);
-            let (rc, maxrss_mb) = spawn_and_wait(&args, false);
+            let (rc, maxrss_mb, tree_rss_mb) = spawn_and_wait(&args, false);
             queue_deregister(&dir);
             let _ = append_job_log(
                 &dir,
-                JobLogEntry { start, end: unix_now(), waited, slot: 0, label: &label, rc, maxrss_mb, cmd: &cmd_for_log },
+                JobLogEntry {
+                    start,
+                    end: unix_now(),
+                    waited,
+                    slot: 0,
+                    label: &label,
+                    rc,
+                    maxrss_mb,
+                    tree_rss_mb,
+                    cmd: &cmd_for_log,
+                },
             );
             return rc;
         }
@@ -1278,7 +1445,7 @@ fn set_external_background(pid: i32, on: bool) -> bool {
 
 /// Spawns the job, forwards SIGINT/SIGTERM to it, and reaps it with wait4 so `ru_maxrss` is the
 /// job's own peak resident size, as `/usr/bin/time -l` reported in the script. Returns (exit code
-/// or 128+signal, peak MB).
+/// or 128+signal, top process peak MB, whole-tree peak MB).
 ///
 /// A gentle job starts at background priority, set from outside. Until 14 Nov 2026 it was launched
 /// as `taskpolicy -b <command>`, which sets the flag from inside the process: nothing outside it
@@ -1286,7 +1453,7 @@ fn set_external_background(pid: i32, on: bool) -> bool {
 /// cores (an ai/122 grid at 5-15% of a core per worker; the only way out was to kill and restart).
 /// Here heavy-slot is demoted from outside for the instant of the spawn, the job inherits that at
 /// birth with no window in which its own children could escape it, and heavy-slot is restored.
-fn spawn_and_wait(args: &[String], gentle: bool) -> (i32, Option<u32>) {
+fn spawn_and_wait(args: &[String], gentle: bool) -> (i32, Option<u32>, Option<u32>) {
     let me = std::process::id() as i32;
     let demoted = gentle && set_external_background(me, true);
     let mut cmd = Command::new(OsStr::new(&args[0]));
@@ -1303,11 +1470,13 @@ fn spawn_and_wait(args: &[String], gentle: bool) -> (i32, Option<u32>) {
         Ok(c) => c,
         Err(e) => {
             eprintln!("heavy-slot: {}: {e}", args[0]);
-            return (127, None);
+            return (127, None, None);
         }
     };
     let pid = child.id() as i32;
     CHILD_PID.store(pid, Ordering::Relaxed);
+    // Runs beside the job, whichever way it ends, and is joined once CHILD_PID is cleared.
+    let rss_watch = spawn_tree_rss_watch(pid);
     let mut status: c_int = 0;
     let mut rusage: libc::rusage = unsafe { std::mem::zeroed() };
     loop {
@@ -1317,10 +1486,12 @@ fn spawn_and_wait(args: &[String], gentle: bool) -> (i32, Option<u32>) {
         }
         if w < 0 && std::io::Error::last_os_error().raw_os_error() != Some(libc::EINTR) {
             CHILD_PID.store(0, Ordering::Relaxed);
-            return (1, None);
+            let _ = rss_watch.join();
+            return (1, None, None);
         }
     }
     CHILD_PID.store(0, Ordering::Relaxed);
+    let tree_rss_mb = rss_watch.join().unwrap_or(None);
     // Already reaped by wait4; dropping the handle neither waits nor kills.
     drop(child);
     let maxrss_mb = if rusage.ru_maxrss > 0 {
@@ -1328,7 +1499,79 @@ fn spawn_and_wait(args: &[String], gentle: bool) -> (i32, Option<u32>) {
     } else {
         None
     };
-    (child_exit_rc(status), maxrss_mb)
+    (child_exit_rc(status), maxrss_mb, tree_rss_mb)
+}
+
+/// Milliseconds between samples of a job tree's memory.
+const TREE_RSS_EVERY_MS: u64 = 2_000;
+
+/// Summed RSS, MB, of `root` and every one of its descendants alive at the sample, from
+/// `ps -axo pid=,ppid=,rss=` (rss is in KB). None when `root` is not in the table: `ps` failed or
+/// the job has already gone.
+///
+/// `wait4`'s `ru_maxrss` is the largest single process. A multiprocessing job with 8 workers at
+/// 2.7 GB each was logged at 2,783 MB while it held about 22 GB resident (11 Dec 2026), and the
+/// next such job was routed as if it were small. Shared pages count once per process that maps
+/// them, so this overstates a little; for deciding whether a job fits on a Mac that is the safe
+/// side to err on.
+pub fn tree_rss_mb(root: i32, ps_out: &str) -> Option<u64> {
+    let rows: Vec<(i32, i32, u64)> = ps_out
+        .lines()
+        .filter_map(|l| {
+            let mut it = l.split_whitespace();
+            Some((
+                it.next()?.parse::<i32>().ok()?,
+                it.next()?.parse::<i32>().ok()?,
+                it.next()?.parse::<u64>().ok()?,
+            ))
+        })
+        .collect();
+    if !rows.iter().any(|(pid, _, _)| *pid == root) {
+        return None;
+    }
+    let mut tree = vec![root];
+    let mut i = 0;
+    while i < tree.len() {
+        let parent = tree[i];
+        for (pid, ppid, _) in &rows {
+            if *ppid == parent && !tree.contains(pid) {
+                tree.push(*pid);
+            }
+        }
+        i += 1;
+    }
+    let kb: u64 = rows
+        .iter()
+        .filter(|(pid, _, _)| tree.contains(pid))
+        .map(|(_, _, rss)| rss)
+        .sum();
+    Some(kb / 1024)
+}
+
+/// Samples the job tree's summed RSS from the moment it starts until heavy-slot has reaped it,
+/// and hands back the peak in MB. The idle watch cannot do this: it gives its slot back and stops
+/// once a job goes quiet, and `--now` jobs never start it.
+fn spawn_tree_rss_watch(child: i32) -> std::thread::JoinHandle<Option<u32>> {
+    std::thread::spawn(move || {
+        let mut peak: Option<u64> = None;
+        while CHILD_PID.load(Ordering::Relaxed) == child {
+            if let Ok(out) = Command::new("/bin/ps")
+                .args(["-axo", "pid=,ppid=,rss="])
+                .stderr(Stdio::null())
+                .output()
+                && let Some(mb) = tree_rss_mb(child, &String::from_utf8_lossy(&out.stdout))
+            {
+                peak = Some(peak.map_or(mb, |p| p.max(mb)));
+            }
+            // Short naps, so the join after a job ends waits at most a moment.
+            let mut waited_ms = 0;
+            while waited_ms < TREE_RSS_EVERY_MS && CHILD_PID.load(Ordering::Relaxed) == child {
+                std::thread::sleep(std::time::Duration::from_millis(100));
+                waited_ms += 100;
+            }
+        }
+        peak.map(|mb| mb as u32)
+    })
 }
 
 pub fn run(argv: Vec<String>) -> i32 {
@@ -1356,10 +1599,15 @@ pub fn run(argv: Vec<String>) -> i32 {
         return 0;
     }
     let mut now = false;
+    let mut colab_ok = false;
     while let Some(a) = args.first().map(String::as_str) {
         match a {
             "--now" => {
                 now = true;
+                args.remove(0);
+            }
+            "--colab-ok" => {
+                colab_ok = true;
                 args.remove(0);
             }
             "--" => {
@@ -1376,7 +1624,7 @@ pub fn run(argv: Vec<String>) -> i32 {
             _ => break,
         }
     }
-    run_job_with(args, now)
+    run_job_opts(args, now, colab_ok)
 }
 
 #[cfg(test)]
@@ -1517,5 +1765,35 @@ mod tests {
     #[test]
     fn cmd_for_log_trailing_space() {
         assert_eq!(format_cmd_for_log(&["a".into(), "b".into()]), "a b ");
+    }
+
+    #[test]
+    fn tree_rss_sums_the_whole_job_tree_once() {
+        // 11 Dec 2026: eight workers at about 2.7 GB each under one parent.
+        // `ps -o pid=,ppid=,rss=` separates its columns with a space; the fixture must too, or a
+        // seven-digit RSS runs into the ppid column.
+        let mut ps = String::from("     1      0      100\n    50      1      200\n   900      1      300\n");
+        ps.push_str(&format!("{:>6} {:>6} {:>8}\n", 500, 1, 2834));
+        for i in 0..8 {
+            ps.push_str(&format!("{:>6} {:>6} {:>8}\n", 600 + i, 500, 2_700_000));
+        }
+        // A grandchild, and a process that merely has a nearby pid.
+        ps.push_str(&format!("{:>6} {:>6} {:>8}\n", 700, 600, 65_536));
+        ps.push_str(&format!("{:>6} {:>6} {:>8}\n", 501, 1, 999_999));
+        let expected: u64 = (2834 + 8 * 2_700_000 + 65_536) / 1024;
+        assert_eq!(tree_rss_mb(500, &ps), Some(expected));
+        // A leaf counts alone; a pid that is not there, or a failed `ps`, counts nothing.
+        assert_eq!(tree_rss_mb(700, &ps), Some(64));
+        assert_eq!(tree_rss_mb(42, &ps), None);
+        assert_eq!(tree_rss_mb(42, ""), None);
+    }
+
+    #[test]
+    fn parse_colab_auto_enabled_respects_kill_switch() {
+        assert!(parse_colab_auto_enabled(""));
+        assert!(parse_colab_auto_enabled("[colab]\nauth = \"adc\"\n"));
+        assert!(parse_colab_auto_enabled("[auto]\nenabled = true\n"));
+        assert!(!parse_colab_auto_enabled("[auto]\nenabled = false # kill switch\n"));
+        assert!(parse_colab_auto_enabled("[other]\nenabled = false\n[auto]\nmax_bundle_mb = 200\n"));
     }
 }

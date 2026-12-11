@@ -1,0 +1,171 @@
+#!/opt/homebrew/opt/python@3.15/bin/python3.15
+"""offload-target — decide whether a heavy job should stay local, use a LAN worker, or use Colab.
+
+Exit codes:
+  0  offload recommended; stdout prints the target host name or "colab"
+  1  stay local (normal priority)
+  2  stay local at background priority (in use or hot, and no worker free)
+
+Default stays local: non-opted jobs never route to Colab. Pass --colab-ok or
+set HEAVY_SLOT_COLAB_OK=1 to allow routing to Colab when the local queue has
+>= N waiting, or this Mac is hot/throttled, or on battery, or the job is expected
+to run long. An auto-eligible job also goes to Colab whatever this Mac is doing
+when it is big enough (predicted from heavy-slot's history: [routing] size_bias_min
+or size_bias_rss_mb), the Colab credit pool is under pace (colab-run pace), or a warm
+pool session is free (colab-run pool): then even a short job starts there in seconds.
+Its predicted size and signature are on every row of routing-decisions.jsonl.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+from pathlib import Path
+import sys
+
+ROOT = Path(__file__).resolve().parent.parent
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from fleet.colab import ColabConfig  # noqa: E402
+from fleet.colab_eligible import classify  # noqa: E402
+from fleet.colab_guard import check_colab_availability, live_usage_probe  # noqa: E402
+from fleet.colab_routing import (  # noqa: E402
+    append_routing_decision,
+    probe_and_decide,
+    resolve_decision_log_path,
+)
+
+
+def main(argv: list[str] | None = None) -> int:
+    raw_argv = list(sys.argv[1:] if argv is None else argv)
+    cmd_tail: list[str] = []
+    if "--" in raw_argv:
+        idx = raw_argv.index("--")
+        raw_argv, cmd_tail = raw_argv[:idx], raw_argv[idx + 1 :]
+
+    ap = argparse.ArgumentParser(prog="offload-target")
+    ap.add_argument("--why", action="store_true", help="Print a one-line routing reason to stderr")
+    ap.add_argument(
+        "--colab-ok",
+        action="store_true",
+        help="Allow routing to Colab when queued/hot/throttled/on battery/long (also HEAVY_SLOT_COLAB_OK=1)",
+    )
+    ap.add_argument(
+        "--queue-threshold",
+        type=int,
+        default=None,
+        help="Override waiting-job threshold N for Colab routing",
+    )
+    ap.add_argument(
+        "--est-min",
+        type=float,
+        default=None,
+        help="Expected duration in minutes (overrides HEAVY_SLOT_EST_MIN)",
+    )
+    ap.add_argument(
+        "--est-min-threshold",
+        type=float,
+        default=None,
+        help="Override expected-duration threshold N minutes for Colab routing",
+    )
+    ap.add_argument("--dir", dest="cwd", type=Path, default=None, help="Working directory for eligibility check")
+    ap.add_argument("--config", type=Path, default=None, help="Path to colab.toml")
+    ap.add_argument("--json", action="store_true", help="Print routing decision as JSON")
+    ap.add_argument("--no-log", action="store_true", help="Skip appending to routing-decisions.jsonl")
+    ap.add_argument("--dry-run", action="store_true", help="Alias for --why --no-log")
+    args = ap.parse_args(raw_argv)
+    if args.dry_run:
+        args.why = True
+        args.no_log = True
+
+    cfg = ColabConfig.load(args.config)
+    explicit_colab_ok = bool(args.colab_ok) or (os.environ.get("HEAVY_SLOT_COLAB_OK") == "1")
+    auto_eligible = False
+    elig_reason: str | None = None
+    # Logged on every decision as ``auto_reason``: the classify verdict for this command, or
+    # why nothing was classified. Until this, an ineligible row could not be told apart from a
+    # call that never named a command (11 Dec 2026: most "busy but not eligible" rows had no
+    # reason at all).
+    auto_reason: str
+
+    if explicit_colab_ok:
+        colab_ok = True
+        auto_reason = "explicit opt-in (--colab-ok or HEAVY_SLOT_COLAB_OK=1); command not classified"
+    elif not cfg.auto_enabled:
+        colab_ok = False
+        auto_reason = "auto Colab routing disabled in colab.toml ([auto] enabled = false)"
+    elif not cmd_tail:
+        colab_ok = False
+        auto_reason = "no command passed to offload-target; nothing to classify"
+    else:
+        cwd = (args.cwd or Path.cwd()).resolve()
+        elig = classify(cmd_tail, cwd, os.environ, config=cfg)
+        auto_eligible = elig.eligible
+        elig_reason = elig.reason
+        auto_reason = elig.reason
+        colab_ok = elig.eligible
+
+    decision, inputs, rcfg = probe_and_decide(
+        colab_ok=colab_ok,
+        cfg=cfg,
+        queue_threshold=args.queue_threshold,
+        est_min=args.est_min,
+        est_min_threshold=args.est_min_threshold,
+        auto_eligible=auto_eligible,
+        eligibility_reason=elig_reason,
+        auto_reason=auto_reason,
+        colab_availability_fn=check_colab_availability,
+        command=cmd_tail or None,
+        usage_fn=live_usage_probe,
+    )
+
+    if not args.no_log:
+        log_path = resolve_decision_log_path(args.config)
+        append_routing_decision(log_path, decision, inputs, rcfg)
+
+    if args.json:
+        print(
+            json.dumps(
+                {
+                    "target": decision.target,
+                    "exit_code": decision.exit_code,
+                    "reason": decision.reason,
+                    "triggers": list(decision.triggers),
+                    "colab_ok": inputs.colab_ok,
+                    "auto_eligible": inputs.auto_eligible,
+                    "auto_reason": inputs.auto_reason,
+                    "eligibility_reason": inputs.eligibility_reason,
+                    "queue_waiting": inputs.queue_waiting,
+                    "queue_threshold": rcfg.queue_threshold,
+                    "est_min": inputs.est_min,
+                    "est_min_threshold": rcfg.est_min_threshold,
+                    "signature": inputs.signature,
+                    "predicted_min": inputs.predicted_min,
+                    "predicted_rss_mb": inputs.predicted_rss_mb,
+                    "size_bias": decision.size_bias,
+                    "pace_state": inputs.pace_state,
+                    "pool_free": inputs.pool_free,
+                    "colab_available": inputs.colab_available,
+                    "colab_unavailable_reason": inputs.colab_unavailable_reason,
+                },
+                indent=2,
+            )
+        )
+        return decision.exit_code
+
+    if args.why:
+        print(f"offload-target: {decision.reason}", file=sys.stderr)
+    elif not inputs.colab_available and inputs.colab_unavailable_reason:
+        print(
+            f"offload-target: Colab unavailable ({inputs.colab_unavailable_reason}); running {decision.target}",
+            file=sys.stderr,
+        )
+    out_val = decision.stdout_value()
+    if out_val:
+        print(out_val)
+    return decision.exit_code
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

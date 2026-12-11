@@ -1558,6 +1558,142 @@ class ProbeJobsResilience(unittest.TestCase):
         }])}}
         self.assertEqual(by_key(evaluate(snap, config(), NOW_S))["job:primary:agy-control-api"].status, "pass")
 
+    def test_compute_queue_probe_and_evaluation(self):
+        from fleet.morning import probe
+
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            self.assertIsNone(probe._heavy_queue(home=home, now=NOW_S))
+            hs = home / ".local/state/heavy-slot"
+            qdir = hs / "queue"
+            qdir.mkdir(parents=True)
+            entries = [
+                # Outside 24 h window — ignored
+                {"start": NOW_S - 90000, "end": NOW_S - 89000, "waited": 9999, "label": "old"},
+                # Inside 24 h window: 5000 s + 2500 s = 7500 s (125 min > 120 min)
+                {"start": NOW_S - 7200, "end": NOW_S - 3600, "waited": 5000, "label": "job1"},
+                {"start": NOW_S - 3000, "end": NOW_S - 1800, "waited": 2500, "label": "job2"},
+                {"start": NOW_S - 600, "end": NOW_S - 300, "waited": 0, "label": "job3"},
+            ]
+            (hs / "jobs.jsonl").write_text("\n".join(json.dumps(e) for e in entries) + "\n")
+            # 2 alive waiting, 1 dead waiting, 1 alive processing
+            (qdir / "101.json").write_text(json.dumps({"pid": 101, "state": "waiting"}))
+            (qdir / "102.json").write_text(json.dumps({"pid": 102, "state": "waiting"}))
+            (qdir / "103.json").write_text(json.dumps({"pid": 103, "state": "waiting"}))
+            (qdir / "104.json").write_text(json.dumps({"pid": 104, "state": "processing"}))
+
+            reading = probe._heavy_queue(home=home, now=NOW_S, pid_alive=lambda pid: pid in (101, 102, 104))
+            self.assertEqual(reading["waited_s_24h"], 7500.0)
+            self.assertEqual(reading["jobs_24h"], 3)
+            self.assertEqual(reading["waited_jobs_24h"], 2)
+            self.assertEqual(reading["max_waited_s_24h"], 5000.0)
+            self.assertEqual(reading["live_waiting"], 2)
+
+        # Wait > 120 min triggers warn
+        snap_wait = {"hosts": {"primary": {**host(), "heavy_queue": reading}}}
+        row = by_key(evaluate(snap_wait, config(), NOW_S))["compute:primary:queue"]
+        self.assertEqual(row.status, "warn")
+        self.assertEqual(row.area, "compute")
+        self.assertIn("2 waiting", row.datum)
+
+        # Under both thresholds -> pass
+        calm = {"waited_s_24h": 7200.0, "jobs_24h": 4, "waited_jobs_24h": 2, "max_waited_s_24h": 3600.0, "live_waiting": 5}
+        row_ok = by_key(evaluate({"hosts": {"primary": {**host(), "heavy_queue": calm}}}, config(), NOW_S))["compute:primary:queue"]
+        self.assertEqual(row_ok.status, "pass")
+
+        # Live waiting > 5 alone triggers warn even with 0 wait history
+        busy = {"waited_s_24h": 0.0, "jobs_24h": 0, "waited_jobs_24h": 0, "max_waited_s_24h": 0.0, "live_waiting": 6}
+        row_busy = by_key(evaluate({"hosts": {"primary": {**host(), "heavy_queue": busy}}}, config(), NOW_S))["compute:primary:queue"]
+        self.assertEqual(row_busy.status, "warn")
+        self.assertEqual(row_busy.datum, "6 waiting")
+
+    def test_compute_colab_parse_hourly_cache_and_evaluation(self):
+        from fleet.morning import collect as morning_collect
+
+        sample_out = (
+            "Current balance: 2421.61 compute units\n"
+            "Usage rate: 0.24/hr\n"
+            "Active assignments: 3\n\n"
+            '{"event": "start", "session": "demo"}\n'
+        )
+        parsed = morning_collect._parse_colab_usage(sample_out)
+        self.assertEqual(parsed, {"balance_cu": 2421.61, "rate_per_hr": 0.24, "active_assignments": 3})
+
+        json_out = json.dumps({
+            "balance_cu": 1950.5,
+            "rate_per_hr": 0.16,
+            "active_assignments": 2,
+            "floor_cu": 600.0,
+            "spendable_cu": 1350.5,
+        })
+        self.assertEqual(
+            morning_collect._parse_colab_usage(json_out),
+            {"balance_cu": 1950.5, "rate_per_hr": 0.16, "active_assignments": 2},
+        )
+        self.assertEqual(load_config()["compute"]["colab_usage_cmd"], ["colab-run", "usage", "--json"])
+
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            script = home / "Projects/demo/colab_job.py"
+            script.parent.mkdir(parents=True)
+            script.write_text("# stub\n")
+            cfg = config()
+            cfg["compute"] = {
+                "colab_usage_cmd": ["python3", "~/Projects/demo/colab_job.py", "usage"],
+                "colab_cache_s": 3600,
+                "colab_stale_h": 6,
+                "colab_low_cu": 600,
+            }
+            calls = []
+
+            def fake_run(cmd, **_kwargs):
+                calls.append(cmd)
+                return SimpleNamespace(returncode=0, stdout=sample_out, stderr="")
+
+            # First call executes command and writes cache
+            first = morning_collect._colab_local(home, cfg, NOW_S, fake_run)
+            self.assertEqual(len(calls), 1)
+            self.assertEqual(first["balance_cu"], 2421.61)
+            self.assertEqual(first["rate_per_hr"], 0.24)
+            self.assertEqual(first["checked_at"], NOW_S)
+
+            # Call 30 min later hits cache without re-running command
+            second = morning_collect._colab_local(home, cfg, NOW_S + 1800, fake_run)
+            self.assertEqual(len(calls), 1)
+            self.assertEqual(second["balance_cu"], 2421.61)
+
+            # Call after 1 h refreshes
+            third = morning_collect._colab_local(home, cfg, NOW_S + 3601, fake_run)
+            self.assertEqual(len(calls), 2)
+            self.assertEqual(third["checked_at"], NOW_S + 3601)
+
+            # Transient error preserves last cached reading with error note
+            def failing_run(cmd, **_kwargs):
+                calls.append(cmd)
+                return SimpleNamespace(returncode=1, stdout="", stderr="network down")
+
+            fourth = morning_collect._colab_local(home, cfg, NOW_S + 7300, failing_run)
+            self.assertEqual(fourth["balance_cu"], 2421.61)
+            self.assertIn("network down", fourth["error"])
+
+        # Evaluate healthy, low, stale, and unread states
+        ok_row = by_key(evaluate({"colab": first}, config(), NOW_S + 60))["compute:colab"]
+        self.assertEqual(ok_row.status, "pass")
+        self.assertEqual(ok_row.value, "2421.6 CU")
+        self.assertEqual(ok_row.datum, "0.24/hr")
+
+        low_row = by_key(evaluate({"colab": {**first, "balance_cu": 500.0}}, config(), NOW_S + 60))["compute:colab"]
+        self.assertEqual(low_row.status, "warn")
+        self.assertEqual(low_row.value, "500.0 CU")
+
+        stale_row = by_key(evaluate({"colab": first}, config(), NOW_S + 7 * 3600))["compute:colab"]
+        self.assertEqual(stale_row.status, "warn")
+        self.assertEqual(stale_row.value, "stale")
+
+        unread_row = by_key(evaluate({"colab": {"checked_at": NOW_S, "error": "auth expired"}}, config(), NOW_S))["compute:colab"]
+        self.assertEqual(unread_row.status, "warn")
+        self.assertEqual(unread_row.value, "unread")
+
 
 if __name__ == "__main__":
     unittest.main()

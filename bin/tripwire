@@ -1225,12 +1225,41 @@ def raise_incident(config, found, now, host, do_summon=True, drill=False, hold_a
     else:
         record["agent"] = summon(config, incident, host, now, found, record, hold_anyway=hold_anyway,
                                  **{k: v for k, v in hooks.items() if k in ("spawn", "kill")})
+    record["quiet"] = change_recorded(host, found)
     write_record(incident, record)
     names = "; ".join(f"{c['wire']}: {c['what']}" + (f" {c['after']}" if c["wire"] == SELF else "")
                       for c in found[:3]) + (" …" if len(found) > 3 else "")
-    notify(config, f"{host}: {len(found)} change(s) [{names}]. {record['agent']}. {incident}",
-           **{k: v for k, v in hooks.items() if k == "runner"})
+    text = f"{host}: {len(found)} change(s) [{names}]. {record['agent']}. {incident}"
+    if record["quiet"]:
+        quiet_digest(text, now)
+    else:
+        notify(config, text, **{k: v for k, v in hooks.items() if k == "runner"})
     return incident
+
+
+def change_recorded(host, found):
+    """True when every change carries an agent's full change record (tripwire-investigate's deterministic
+    check). Such changes still get an incident and a NEEDS REVIEW, but no pop-up: they go to the daily digest.
+    Owner, 30 Nov 2026: "if you flood me with 'what about this' type things then I just start approving
+    everything so it's pointless"."""
+    try:
+        import importlib.machinery, importlib.util
+        loader = importlib.machinery.SourceFileLoader("tripwire_investigate", str(INVESTIGATOR))
+        spec = importlib.util.spec_from_loader("tripwire_investigate", loader)
+        module = importlib.util.module_from_spec(spec)
+        loader.exec_module(module)
+        return module.change_record_verdict({"host": host, "changes": list(found)}) is not None
+    except Exception:
+        return False
+
+
+def quiet_digest(text, now=None):
+    """One line per quiet incident; the morning report shows the day's count and the lines."""
+    try:
+        with open(STATE / "digest.jsonl", "a") as fh:
+            fh.write(json.dumps({"t": int(now or time.time()), "text": text[:500]}) + "\n")
+    except OSError:
+        pass
 
 
 def read_verdicts(config, kill=os.kill, **hooks):
@@ -1276,7 +1305,10 @@ def read_verdicts(config, kill=os.kill, **hooks):
             if files:
                 detail += f". {files} file(s) stay put back."
         if word != seen and (not benign or word != first):
-            notify(config, f"{host_name(config)}: {first}.{detail} — {report}", **hooks)
+            if record.get("quiet") and first == reports.NEEDS_REVIEW and not held:
+                quiet_digest(f"{host_name(config)}: {first}.{detail} — {report}")
+            else:
+                notify(config, f"{host_name(config)}: {first}.{detail} — {report}", **hooks)
         if (record.get("restore_failed") and record.get("restore_attempts", 0) >= MAX_RESTORE_ATTEMPTS
                 and not record.get("restore_notified")):
             notify(config, f"{host_name(config)}: restoration still failed for {incident.name}; "

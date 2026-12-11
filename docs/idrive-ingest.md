@@ -205,3 +205,18 @@ One lock serializes ticks; phase state is persisted before changing mounts so re
 the same plan. Priority runs complete before bulk resumes. Existing uploaded paths remain in
 the account, and completed files are available to the client's incremental backup logic.
 Archive Cleanup is never part of this cycle.
+
+## Known limits
+
+- **Host mount replacement stales the VM's view (4 Dec 2026).** The lima VM exports the host's
+  `/Volumes` read-only over virtiofs. Any host-side mount replacement under `/Volumes` while the
+  VM is up — drive replug, image re-attach, array move — leaves the VM serving the dead pre-change
+  mount trees: scans on the replaced volumes report considered 0 / present 0 and the run ends
+  `Failure` with 0 failed (seen after a re-enumeration remounted one volume and a second volume was
+  re-attached underneath a VM booted before both). Fix: `limactl stop/start idrive-ingest`. The
+  tick's cadence and retry ledger keep the affected scope's place; a run killed by the restart
+  keeps its place too (receipt-less ends are retried, and after three the scope rests 24 h).
+  Before stopping the VM, check `last_start.at` and `running` in `status.json` against the clock
+  so a run started seconds earlier is not killed ~2 min in. Verify: the next run on a
+  replaced-volume scope reports considered > 0 (the `idrive-share-watch-*` watcher pattern in
+  `~/.local/state/agent-tick/` mails this verdict).

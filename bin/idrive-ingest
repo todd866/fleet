@@ -43,6 +43,7 @@ it to login-backup.tar once a day so a lost VM is not a lost login. Never start 
 the same IDrive device: two containers with one login collide.
 """
 import argparse
+import datetime
 import hashlib
 import fcntl
 import copy
@@ -54,6 +55,11 @@ import shlex
 import subprocess
 import sys
 import time
+
+try:
+    from zoneinfo import ZoneInfo
+except ImportError:
+    ZoneInfo = None
 
 HOME = pathlib.Path.home()
 CONFIG = pathlib.Path(os.environ.get("IDRIVE_INGEST_CONFIG", HOME / ".config/fleet/idrive-ingest.json"))
@@ -183,6 +189,120 @@ def count_gap(on_disk, considered):
     return round((on_disk - considered) / on_disk, 4)
 
 
+def _count(value):
+    """An int from a log or status field, or None. Bool is not a count."""
+    if isinstance(value, bool) or value is None:
+        return None
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def wide_gap(on_disk, considered):
+    """True when files on disk the client did not consider exceed max(1000, 1% of considered)."""
+    on_disk, considered = _count(on_disk), _count(considered)
+    if not on_disk or considered is None:
+        return False
+    return (on_disk - considered) > max(1000, considered * 0.01)
+
+
+def considered_fell(previous, considered):
+    """True when this run considered less than 70% of the previous successful count."""
+    previous, considered = _count(previous), _count(considered)
+    if not previous or considered is None:
+        return False
+    return considered < previous * 0.7
+
+
+def source_baseline(previous):
+    """Considered-count of the last credited success, per source.
+
+    The coverage audit stores this as `source_considered`. Status written before that key
+    uses `last_success.considered` for each source `held` credits at that success's epoch.
+    """
+    previous = previous or {}
+    audit = previous.get("coverage") or {}
+    stored = audit.get("source_considered")
+    if isinstance(stored, dict):
+        out = {}
+        for name, value in stored.items():
+            n = _count(value)
+            if n is not None:
+                out[str(name)] = n
+        return out
+    success = previous.get("last_success") or {}
+    considered = _count(success.get("considered"))
+    epoch = _count(success.get("epoch"))
+    if considered is None and epoch is not None and _count(audit.get("counted_for")) == epoch:
+        considered = _count(audit.get("considered"))
+    if considered is None or epoch is None:
+        return {}
+    out = {}
+    for name, at in (previous.get("held") or {}).items():
+        if _count(at) == epoch:
+            out[str(name)] = considered
+    return out
+
+
+def coverage_problems(audit, success, last_start, baseline):
+    """Problems for which this success must not credit its sources, and those source names.
+
+    The gap is files under /backup the client did not consider. It is too wide past
+    max(1000, 1% of considered). A source is also named when this run considered more
+    than 30% fewer files than the previous successful run that included it.
+    """
+    problems, blocked = [], []
+    if not success:
+        return problems, blocked
+    sources = list((last_start or {}).get("sources") or [])
+    considered = success.get("considered")
+    audit = audit or {}
+    if (_count(audit.get("counted_for")) == _count(success.get("epoch"))
+            and wide_gap(audit.get("files_on_disk"), considered)):
+        on_disk, got = _count(audit.get("files_on_disk")), _count(considered)
+        missing = on_disk - got
+        limit = max(1000, got * 0.01)
+        problems.append(f"coverage gap {missing} files exceeds {limit:g} "
+                        f"(on disk {on_disk}, considered {got})")
+        blocked.extend(sources)
+    for name in sources:
+        prev = (baseline or {}).get(name)
+        if considered_fell(prev, considered):
+            problems.append(f"{name}: considered fell from {_count(prev)} to {_count(considered)}")
+            if name not in blocked:
+                blocked.append(name)
+    return problems, blocked
+
+
+def remember_considered(baseline, held, success, last_start, blocked):
+    """Baseline considered-count per source, updated only for sources this success credited."""
+    out = dict(baseline or {})
+    if not success or success.get("failed") != 0:
+        return out
+    epoch = _count(success.get("epoch"))
+    considered = _count(success.get("considered"))
+    at = _count((last_start or {}).get("at"))
+    if epoch is None or considered is None or not at or at - 120 > epoch:
+        return out
+    blocked = set(blocked or ())
+    for name in (last_start or {}).get("sources") or []:
+        if name in blocked:
+            continue
+        if _count((held or {}).get(name)) == epoch:
+            out[name] = considered
+    return out
+
+
+def mount_comma_problem(src):
+    """`--mount` splits on commas, so a comma in a path cannot be mounted safely."""
+    path = str((src or {}).get("path") or "")
+    target = f"/backup/{(src or {}).get('name')}"
+    if "," in path or "," in target:
+        return f"{src.get('name')}: path has a comma, cannot mount ({path})"
+    return None
+
+
 _UNMOUNTABLE = re.compile(r'error mounting "tmpfs" to rootfs at "/backup/([^"]+)"')
 
 
@@ -204,16 +324,28 @@ def drop_masks(sources, skip):
     return sources
 
 
-def container_args(cfg, sources):
-    """`docker run` arguments for the client container with these (active) sources."""
+def container_args(cfg, sources, problems=None):
+    """`docker run` arguments for the client container with these (active) sources.
+
+    Sources use `--mount type=bind,...,readonly` so a path the VM does not share fails the
+    create, instead of `-v`, which creates an empty directory. A comma in a path is rejected
+    (mount syntax splits on commas) and left out of the spec. tmpfs masks are unchanged.
+    """
     args = ["docker", "run", "-d", "--name", NAME, "--hostname", NAME, "--restart", "unless-stopped",
             "-v", f"idrive-config:{CLIENT}/idriveIt", "-v", "idrive-cron:/var/spool/cron/crontabs"]
+    usable = []
     for src in sources:
+        problem = mount_comma_problem(src)
+        if problem:
+            if problems is not None:
+                problems.append(problem)
+            continue
         target = f"/backup/{src['name']}"
-        args += ["-v", f"{src['path']}:{target}:ro"]
+        args += ["--mount", f"type=bind,src={src['path']},dst={target},readonly"]
         for mask in src["masks"]:
             args += ["--mount", f"type=tmpfs,destination={target}/{mask},tmpfs-size=1m"]
-    spec = spec_hash(cfg, sources)
+        usable.append(src)
+    spec = spec_hash(cfg, usable)
     args += ["--label", f"fleet.idrive-ingest.spec={spec}", cfg["image"]]
     return args, spec
 
@@ -293,14 +425,18 @@ def parse_workers(text):
     return {"sent_bytes": done, "total_bytes": total, "percent": round(100.0 * done / total, 2)}
 
 
-def holds(held, success, last_start):
+def holds(held, success, last_start, skip=()):
     """Source name -> epoch of the newest successful run that included it: what IDrive holds.
     Read by other jobs (home-mirror's off-site row for placement). A success counts for the
-    sources of the start this tool made for it, never for sources added later."""
+    sources of the start this tool made for it, never for sources added later. A source in
+    `skip` is not credited: the coverage gap is too wide, or the files considered collapsed."""
     held = dict(held or {})
+    skip = set(skip or ())
     at = int(last_start.get("at") or 0)
     if success and success.get("failed") == 0 and at and at - 120 <= success["epoch"]:
         for name in last_start.get("sources") or []:
+            if name in skip:
+                continue
             held[name] = max(int(held.get(name) or 0), success["epoch"])
     return held
 
@@ -399,7 +535,13 @@ def ensure_vm(cfg, dry, actions, problems, idle):
             run(cfg, ["limactl", "stop", cfg["vm"]], timeout=300)
             flags = ["--tty=false", "--mount-only=" + ",".join(wanted)]
             rc, _o, err = run(cfg, ["limactl", "edit", cfg["vm"], *flags], timeout=300)
-            actions.append("remounted VM" if rc == 0 else f"VM remount failed: {err.strip()[-200:]}")
+            if rc == 0:
+                actions.append("remounted VM")
+            else:
+                # An action alone leaves the tick exit 0. The VM was stopped before the edit.
+                msg = f"VM remount failed: {err.strip()[-200:]}"
+                actions.append(msg)
+                problems.append(msg)
             status, mounts = vm_status(cfg)
     if status == "missing":
         problems.append(f"VM {cfg['vm']} missing (see docs/idrive-ingest.md to create it)")
@@ -426,6 +568,88 @@ def busy(cfg):
     return check
 
 
+def desired_bandwidth_mbit(cfg, now=None):
+    """Target eth0 egress rate (Mbit/s) from optional `bandwidth` config, or None."""
+    bw = cfg.get("bandwidth")
+    if not isinstance(bw, dict):
+        return None
+    day_mbit = int(bw.get("day_mbit") or 0)
+    night_mbit = int(bw.get("night_mbit") or day_mbit)
+    if day_mbit <= 0 and night_mbit <= 0:
+        return None
+    day_start = int(bw.get("day_start_h", 7)) % 24
+    night_start = int(bw.get("night_start_h", 23)) % 24
+    ts = time.time() if now is None else float(now)
+    tz_name = bw.get("tz") or "Australia/Perth"
+    if ZoneInfo is not None:
+        try:
+            dt = datetime.datetime.fromtimestamp(ts, ZoneInfo(tz_name))
+        except Exception:
+            dt = datetime.datetime.fromtimestamp(ts)
+    else:
+        dt = datetime.datetime.fromtimestamp(ts)
+    hour = dt.hour
+    if day_start < night_start:
+        is_day = day_start <= hour < night_start
+    else:
+        is_day = hour >= day_start or hour < night_start
+    return day_mbit if is_day else night_mbit
+
+
+def ensure_shaping(cfg, dry, actions, problems, now=None):
+    """Keep Lima VM eth0 shaped via CAKE (or TBF fallback) when `bandwidth` is configured."""
+    target = desired_bandwidth_mbit(cfg, now=now)
+    if target is None:
+        return None
+    rc, out, err = run(cfg, ["limactl", "shell", cfg["vm"], "--", "tc", "qdisc", "show", "dev", "eth0"], timeout=30)
+    if rc != 0:
+        problems.append(f"tc inspect failed: {(err or out).strip()[-200:]}")
+        return None
+    if re.search(rf"\bqdisc cake\b.*\bbandwidth {target}Mbit\b", out) or re.search(rf"\bqdisc tbf\b.*\brate {target}Mbit\b", out):
+        return target
+    if dry:
+        actions.append(f"would shape eth0 to {target}mbit")
+        return target
+    cmd = (
+        f"sudo tc qdisc replace dev eth0 root cake bandwidth {target}mbit besteffort nat || "
+        f"sudo tc qdisc replace dev eth0 root tbf rate {target}mbit burst 64kbit latency 50ms"
+    )
+    rc, _o, err = run(cfg, ["limactl", "shell", cfg["vm"], "--", "sh", "-c", cmd], timeout=30)
+    if rc == 0:
+        actions.append(f"shaped eth0 to {target}mbit")
+        return target
+    problems.append(f"tc shape failed: {err.strip()[-200:]}")
+    return None
+
+
+def recreate_container(cfg, active, actions, problems, unmountable):
+    """Create the container. A mask the VM cannot mount is set aside and the create is retried;
+    `unmountable` keeps only masks that failed this attempt. Any other failure stops the VM.
+    Returns (rc, args, spec)."""
+    args, spec = container_args(cfg, active, problems)
+    while True:
+        run(cfg, ["docker", "rm", "-f", NAME], timeout=120)
+        rc, _o, err = run(cfg, args, timeout=300)
+        if rc == 0:
+            actions.append("recreated container")
+            return rc, args, spec
+        actions.append(f"container create failed: {err.strip()[-300:]}")
+        bad = unmountable_mask(err)
+        if not bad or bad in unmountable or len(unmountable) >= 32:
+            # Not a mask the VM cannot open. After the 18 Nov 2026 reboot the VM's share of a slow
+            # USB drive hung, the container stuck in "Created", and every tick failed this way for
+            # 6 hours; on 21 Nov a plain create timeout (rc 1 after 300s on a cold VM) did the same.
+            # No backup is running, so stop the VM; the next tick starts it fresh and recreates.
+            run(cfg, ["limactl", "stop", "-f", cfg["vm"]], timeout=300)
+            actions.append("stopped VM to clear a stuck container")
+            return rc, args, spec
+        unmountable.append(bad)
+        unmountable.sort()
+        actions.append(f"set aside unmountable mask {bad}")
+        drop_masks(active, {bad})
+        args, spec = container_args(cfg, active, problems)
+
+
 def tick(cfg, dry=False):
     now = int(time.time())
     STATE.mkdir(parents=True, exist_ok=True)
@@ -437,14 +661,33 @@ def tick(cfg, dry=False):
     actions, problems = [], []
     running_before = bool(previous.get("running"))
     vm_ok = ensure_vm(cfg, dry, actions, problems, idle=not running_before)
+    bw_mbit = ensure_shaping(cfg, dry, actions, problems) if vm_ok else None
     sources = plan(cfg, busy=busy(cfg))
-    active = [s for s in sources if not s["missing"] and not s["waiting"]]
-    unmountable = sorted(set(previous.get("unmountable_masks") or []))
-    drop_masks(active, set(unmountable))
-    args, spec = container_args(cfg, active)
+    for src in sources:
+        if src.get("missing"):
+            problems.append(f"{src['name']} missing or unopenable: {src['path']}")
+    active = []
+    for src in sources:
+        if src["missing"] or src["waiting"]:
+            continue
+        msg = mount_comma_problem(src)
+        if msg:
+            problems.append(msg)
+            continue
+        active.append(src)
     is_running, have_spec = container(cfg) if vm_ok else (None, None)
     age = backup_age(cfg) if is_running else None
     running = age is not None
+    # Carried masks are expired and tried again whenever no backup is running. A mask is kept
+    # only when this tick's create still cannot mount it. Stopping the container mid-run would
+    # end the backup, so a tick that finds one in progress keeps the previous set-aside list.
+    carried = sorted({str(m) for m in (previous.get("unmountable_masks") or []) if m})
+    if running:
+        unmountable = carried
+        drop_masks(active, set(unmountable))
+    else:
+        unmountable = []
+    args, spec = container_args(cfg, active, problems)
     mounted = previous.get("mounted") or []
     urgent = [s["name"] for s in active if s["name"] not in mounted and
               any(c.get("priority") and safe_name(c.get("name") or "") == s["name"] for c in cfg["sources"])]
@@ -459,22 +702,7 @@ def tick(cfg, dry=False):
         if dry:
             actions.append("would recreate container")
         else:
-            run(cfg, ["docker", "rm", "-f", NAME], timeout=120)
-            rc, _o, err = run(cfg, args, timeout=300)
-            actions.append("recreated container" if rc == 0 else f"container create failed: {err.strip()[-300:]}")
-            bad = unmountable_mask(err) if rc != 0 else None
-            if bad and bad not in unmountable:
-                # One mask the VM cannot open: no stuck VM, so set it aside; the next tick recreates.
-                unmountable = sorted(set(unmountable) | {bad})
-                actions.append(f"set aside unmountable mask {bad}")
-            elif rc != 0:
-                # The old container could not be removed or the create timed out: after the 18 Nov 2026
-                # reboot the VM's share of a slow USB drive hung, the container stuck in "Created", and
-                # every tick failed this way for 6 hours; on 21 Nov a plain create timeout (rc 1 after
-                # 300s on a cold VM) did the same. No backup is running in either case, so stop the VM;
-                # the next tick starts it fresh and recreates.
-                run(cfg, ["limactl", "stop", "-f", cfg["vm"]], timeout=300)
-                actions.append("stopped VM to clear a stuck container")
+            rc, args, spec = recreate_container(cfg, active, actions, problems, unmountable)
             is_running, have_spec = container(cfg)
             if rc == 0:
                 mounted = [s["name"] for s in active]
@@ -506,7 +734,7 @@ def tick(cfg, dry=False):
     success = next((ok for ok in (accepted(r, patterns) for r in history) if ok), None)
     started_at = previous.get("started_at")
     last_start = previous.get("last_start") or {}
-    held = holds(previous.get("held"), success, last_start)
+    credit_start = last_start
     if running:
         started_at = now - age
         _rc, size, _e = exec_(cfg, f"stat -c %s {LOGFILE} 2>/dev/null")
@@ -543,10 +771,28 @@ def tick(cfg, dry=False):
     if (is_running and not running and success and not dry
             and audit.get("counted_for") != success["epoch"]):
         # Once per successful run: does the client consider every file the sources hold?
-        rc, out, _e = exec_(cfg, "find /backup -type f 2>/dev/null | wc -l", 7200)
+        # Files the client is told to exclude (its own exclude list, mirrored in the config as
+        # `client_excludes`, e.g. ".lake/") are not a coverage gap, so the count skips them too.
+        skip = "".join(f" -not -path {shlex.quote('*/' + x.strip('/') + '/*')}"
+                       for x in cfg.get("client_excludes") or [] if x and "'" not in x)
+        rc, out, _e = exec_(cfg, f"find /backup -type f{skip} 2>/dev/null | wc -l", 7200)
         if rc == 0 and out.strip().isdigit():
             audit.update(files_on_disk=int(out), counted_for=success["epoch"],
-                         gap=count_gap(int(out), success.get("considered")))
+                         gap=count_gap(int(out), success.get("considered")),
+                         considered=success.get("considered"))
+    # failed==0 alone must not credit a source. The previous considered count lives in the
+    # coverage audit (`source_considered`), or on the last credited success in status.
+    baseline = source_baseline(previous)
+    gap_problems, blocked = coverage_problems(audit, success, credit_start, baseline)
+    problems.extend(gap_problems)
+    base_held = dict(previous.get("held") or {})
+    if success and blocked:
+        epoch = _count(success.get("epoch"))
+        for name in blocked:
+            if _count(base_held.get(name)) == epoch:
+                base_held.pop(name, None)
+    held = holds(base_held, success, credit_start, skip=blocked)
+    audit["source_considered"] = remember_considered(baseline, held, success, credit_start, blocked)
     progress = None
     if running:
         _rc, tail, _e = exec_(cfg, f"tail -c 4000 {LOGFILE} 2>/dev/null")
@@ -584,6 +830,8 @@ def tick(cfg, dry=False):
         "problems": problems,
         "unmountable_masks": unmountable,
     }
+    if bw_mbit is not None:
+        status["bandwidth_mbit"] = bw_mbit
     if not dry:
         tmp = status_path.with_suffix(".json.tmp")
         tmp.write_text(json.dumps(status, indent=1) + "\n")
@@ -750,7 +998,11 @@ def cycle(cfg, dry=False):
     except (OSError, ValueError):
         cfg['_priority_requests'] = {}
     # Observe the current phase without starting another run or altering mounts.
-    phase_cfg = ledger.get('phase_config') or cfg
+    phase_cfg = dict(ledger.get('phase_config') or cfg)
+    if 'bandwidth' in cfg:
+        phase_cfg['bandwidth'] = cfg['bandwidth']
+    else:
+        phase_cfg.pop('bandwidth', None)
     observed = tick(phase_cfg, dry=True)
     start = observed.get('last_start') or {}
     success = observed.get('last_success') or {}

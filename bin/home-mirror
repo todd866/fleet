@@ -32,6 +32,12 @@ after it still go, so what cannot be replaced is copied even while the full home
 set, does not fit. Its record is `personal` in status.json, with one entry per set in `sets`; the
 top-level fields stay the full pass's. A Mac with no placement.toml has no personal pass.
 
+Every free figure is the destination's, measured as macOS can hand it out: what `df` reports plus the
+purgeable content the hub deletes on demand (the figure System Settings > Storage shows). A destination
+with that much room is not "waiting for space". The second half comes from this repository's
+`avail-important` on the hub (tools/avail-important/); where it is not installed, `df`'s figure is used
+as before.
+
 A laptop's home holds keys and personal files, so on a removable drive the copy belongs inside an
 encrypted disk image: set "hub_prepare": "~/.local/bin/home-mirror hub-attach", point `dest` into
 the image's volume and `free_path` at the drive that holds it. On the hub, `home-mirror
@@ -63,7 +69,9 @@ WILD = re.compile(r"([*?\[\]\\])")
 # and this script also runs under macOS's own older python3, so the reader is run by whichever
 # interpreter has it.
 PROBE = pathlib.Path(__file__).resolve().parents[1] / "fleet/morning/probe.py"
-READ_DATASETS = ("import json, runpy, sys; probe = runpy.run_path(sys.argv[1]); "
+READ_DATASETS = ("import json, pathlib, runpy, sys; "
+                 "sys.path.insert(0, str(pathlib.Path(sys.argv[1]).resolve().parents[2])); "
+                 "probe = runpy.run_path(sys.argv[1]); "
                  "print(json.dumps(probe['_placement_datasets'](sys.argv[2]) if probe['tomllib'] else None))")
 PYTHONS = ("/opt/homebrew/opt/python@3.15/bin/python3.15", "/opt/homebrew/bin/python3", "/usr/local/bin/python3")
 
@@ -77,6 +85,7 @@ def load_config(path=CONFIG):
     cfg.setdefault("skip_dataless", [])
     cfg.setdefault("first_pass_free_gb", 0)
     cfg.setdefault("slice_s", 1800)
+    cfg.setdefault("slice_yield_after", 2)
     cfg["exclude"] = [e["pattern"] if isinstance(e, dict) else e for e in cfg["exclude"]]
     for key in ("hub", "dest"):
         if not cfg.get(key):
@@ -318,19 +327,38 @@ def cached_capacity(cfg, free, now):
     return None
 
 
+# Runs on the hub as `/bin/sh -c SCRIPT home-mirror PATH`: leaves PATH's volume free space, in KiB, in `plain`
+# as `df` reports it and in `avail` as macOS can hand it out: the same plus the purgeable content it deletes
+# on demand. The second comes from this repository's `avail-important` on the hub (tools/avail-important/);
+# where it is not there the two figures are the same, and an answer below `df`'s is never believed.
+CAPACITY_SH = """plain=$(df -Pk "$1" | awk 'NR==2 {print $4}')
+plain=${plain:-0}
+avail=$plain
+for helper in "$HOME/.local/bin/avail-important" "$HOME/Projects/fleet/bin/avail-important"; do
+  if [ -x "$helper" ]; then
+    bytes=$("$helper" "$1" 2>/dev/null | tail -n 1)
+    case "$bytes" in ''|*[!0-9]*) ;; *) [ "$bytes" -lt $((plain * 1024)) ] || avail=$((bytes / 1024)) ;; esac
+    break
+  fi
+done
+"""
+
+
 def remote_free_gb(cfg, run=subprocess.run):
-    # `free_path`: where free space is really measured. Inside a sparse disk image the image's own
-    # size shows as free; the drive that holds the image is what fills up.
+    """Free GB at the destination as macOS can hand it out there: `df`'s figure plus what the hub purges on
+    demand. `free_path` is where free space is really measured: inside a sparse disk image the image's own
+    size shows as free; the drive that holds the image is what fills up."""
     parent = cfg.get("free_path") or os.path.dirname(cfg["dest"].rstrip("/")) or "/"
     try:
         done = run(["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", cfg["hub"],
-                    f"/bin/df -k {sh(parent)} | tail -1"], capture_output=True, text=True, timeout=60)
+                    f"/bin/sh -c {sh(CAPACITY_SH + 'echo \"$plain $avail\"')} home-mirror {sh(parent)}"],
+                   capture_output=True, text=True, timeout=60)
     except (OSError, subprocess.SubprocessError):
         return None
     parts = done.stdout.split()
-    if done.returncode != 0 or len(parts) < 4 or not parts[3].isdigit():
+    if done.returncode != 0 or len(parts) < 2 or not parts[1].isdigit():
         return None
-    return int(parts[3]) * 1024 / 1e9
+    return int(parts[1]) * 1024 / 1e9
 
 
 def sh(text):
@@ -347,11 +375,12 @@ def rsync_args(cfg, exclude_file, stamp, dry=False, verify=False, sources=None):
     if cfg.get("required_free_gb") and not dry:
         floor = int(float(cfg["required_free_gb"]) * 1e9 / 1024)
         check_path = cfg.get("free_path") or os.path.dirname(dest)
-        script = (f"available=$(df -Pk {sh(check_path)} | awk 'NR==2 {{print $4}}'); "
-                  f"[ \"${{available:-0}}\" -ge {floor} ] || {{ echo 'destination reserve changed' >&2; exit 75; }}; "
-                  f'exec {REMOTE_RSYNC} "$@"')
+        # The same two figures as remote_free_gb, read again inside the disk slot, right before the copy.
+        script = (CAPACITY_SH
+                  + f'[ "${{avail:-0}}" -ge {floor} ] || {{ echo \'destination reserve changed\' >&2; exit 75; }}; '
+                  + f'shift; exec {REMOTE_RSYNC} "$@"')
         remote = (f"$HOME/.local/bin/disk-slot --label home-mirror --wait 7200 {sh(os.path.dirname(dest))} -- "
-                  f"/bin/sh -c {sh(script)} home-mirror")
+                  f"/bin/sh -c {sh(script)} home-mirror {sh(check_path)}")
     keep = dataless_filter(exclude_file)
     args = [RSYNC, "-aHX", "--delete", "--delete-excluded", "--partial", "--stats",
             "--backup", f"--backup-dir={dest}-versions/{stamp}",
@@ -562,8 +591,10 @@ def copy_pass(cfg, rec, save, now, dry, shared, sources=None, promised=0.0):
     if done.returncode in (0, 24) and not dry:
         rec.update(state="ok", last_success_epoch=int(time.time()))
         rec.setdefault("first_success_epoch", rec["last_success_epoch"])
+        rec.pop("slice_hits", None)
     elif not dry and done.returncode == 75 and "Slice used (" in text:
         rec["state"] = "slice used, continues"
+        rec["slice_hits"] = int(rec.get("slice_hits") or 0) + 1
     elif not dry and done.returncode == 75 and "Deferred:" in text:
         rec["state"] = STOPPED   # the laptop came into use, lost mains or went metered: not a failure
     elif not dry and re.search(r"disk-slot:.*(?:is busy|not started)", text):
@@ -573,6 +604,23 @@ def copy_pass(cfg, rec, save, now, dry, shared, sources=None, promised=0.0):
     else:
         rec["state"] = "dry run" if dry else f"failed: rsync exit {done.returncode} (see {log.relative_to(STATE)})"
     return rec
+
+
+def order_personal_todo(todo, cfg):
+    """Order due personal sets so a multi-slice set cannot starve smaller sets behind it.
+    A set gets up to `slice_yield_after` consecutive slices (default 2) before rotating behind
+    due sets in earlier fairness buckets; ties keep placement.toml's priority and file order."""
+    yield_after = int(cfg.get("slice_yield_after", 2) or 0)
+    if yield_after <= 0:
+        return list(todo)
+
+    def bucket(rec):
+        hits = int(rec.get("slice_hits") or 0)
+        if hits == 0 and rec.get("state") == "slice used, continues":
+            hits = 1
+        return hits // yield_after
+
+    return sorted(todo, key=bucket)
 
 
 def personal_walk(cfg, personal, todo, free, save, now, dry, force, shared):
@@ -645,7 +693,7 @@ def passes(cfg, status, sets, previous, save, now, force, dry, full):
         done = rec.get("last_success_epoch")
         return force or not done or now - int(done) >= float(cfg["every_h"]) * 3600
 
-    todo = [s for s in sets if due(s)]
+    todo = order_personal_todo([s for s in sets if due(s)], cfg)
     for s in sets:
         s["state"] = s.get("state") or "not run yet" if s in todo else "ok"
     do_personal, do_full = bool(todo), full and due(previous)

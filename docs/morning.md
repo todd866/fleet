@@ -332,7 +332,13 @@ receipts. If its only connected computer is offline, report observation as
 unavailable; never turn the previous green reading into a new success.
 A local notification cannot reach an absent owner on another device.
 
-The local probe always measures internal physical free bytes at collection time
-(`shutil.disk_usage`, no purgeable estimate). If that read fails, old health data
-cannot replace it with a green value. External disk trends still come from
-diskmap; their `last_seen` values must be respected by consumers.
+The local probe always measures the internal disk's free space at collection
+time, two ways: `free_bytes` as `df` reports it (`os.statvfs`), and
+`free_important_bytes` as macOS reports "available for important usage" (`df`'s
+figure plus the purgeable content it deletes on demand; `fleet/diskfree.py` and
+`bin/avail-important`). The disk row is judged on the second figure and, when
+the two are more than 5 GB apart, shows both: value `68 GB`, datum
+`17 GB without purgeable`. Where the helper is not built the two are the same.
+If the read fails, old health data cannot replace it with a green value.
+External disk trends still come from diskmap; their `last_seen` values must be
+respected by consumers.

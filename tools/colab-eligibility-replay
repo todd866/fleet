@@ -1,0 +1,317 @@
+#!/opt/homebrew/opt/python@3.15/bin/python3.15
+"""colab-eligibility-replay — why a busy Mac kept jobs that Colab could have taken.
+
+Reads the routing-decision log, groups the rows where this Mac was busy or queued, Colab was
+available and the job was not eligible, and counts them by reason. Then classifies probe
+commands with this checkout and, with ``--before REF``, with the classifier at another git
+revision, so a change to the eligibility rules can be shown before and after.
+
+It starts no Colab session and writes nothing. It reads the log and calls ``classify``,
+which looks at paths and file sizes only.
+
+Usage (with ``python3`` in front when the file is not executable):
+  python3 tools/colab-eligibility-replay                      # log report only
+  python3 tools/colab-eligibility-replay --tail 5000 --raw    # exact reason strings, not families
+  python3 tools/colab-eligibility-replay --labelled           # rows a caller labelled (heavy-slot jobs)
+  python3 tools/colab-eligibility-replay --before main \\
+      --probe '~/Projects/app::lake build' \\
+      --probe '~/.local/state/job::uv run --with numpy python run.py'
+
+A probe is ``DIR::COMMAND``; the command is split like a shell would. ``--probes FILE`` reads
+the same from a JSON list of ``{"dir": ..., "cmd": [...]}``. ``--anon`` numbers the probes,
+counts the hosts instead of naming them and gives each probe's reason as a family rather than
+as text that quotes paths, for pasting somewhere public.
+"""
+from __future__ import annotations
+
+import argparse
+from collections import Counter
+import io
+import json
+import os
+from pathlib import Path
+import re
+import shlex
+import subprocess
+import sys
+import tarfile
+import tempfile
+from typing import Any
+
+ROOT = Path(__file__).resolve().parent.parent
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from fleet.colab import ColabConfig  # noqa: E402
+from fleet.colab_eligible import classify  # noqa: E402
+from fleet.colab_routing import resolve_decision_log_path  # noqa: E402
+
+# The classifier and what it imports, at another revision.
+BEFORE_FILES = ("fleet/__init__.py", "fleet/colab.py", "fleet/colab_guard.py", "fleet/colab_eligible.py")
+
+# Run with ``python -I``: nothing from the working directory or PYTHONPATH is imported, and
+# the extracted revision is put on the path explicitly (argv[2]).
+BEFORE_CODE = r"""
+import json, os, sys
+from pathlib import Path
+sys.path.insert(0, sys.argv[2])
+from fleet.colab import ColabConfig
+from fleet.colab_eligible import classify
+job = json.loads(sys.argv[1])
+result = classify(job["cmd"], Path(job["dir"]).expanduser(), os.environ, config=ColabConfig.load())
+print(json.dumps({"eligible": result.eligible, "reason": result.reason}))
+"""
+
+NOT_LOGGED = "not logged (the row predates auto_reason)"
+
+# Checked in order; the first pattern that matches names the family.
+REASON_FAMILIES: tuple[tuple[str, str], ...] = (
+    (r"^eligible", "eligible"),
+    (r"^no command passed", "no command was passed to offload-target, so nothing was classified"),
+    (r"explicit opt-in", "explicit opt-in; the command was not classified"),
+    (r"virtual-environment interpreter", "local virtual environment's interpreter, which Colab does not have"),
+    (r"denied root|protected directory|home directory", "protected root, or one named in deny_roots"),
+    (r"worktree root .* flagged by private-data rule", "repository name matched a private-data keyword"),
+    (r"confidential-manuscript", "confidential-manuscript path (peer_review) in what would be uploaded"),
+    (r"private-data rule", "private-data rule on a file in what would be uploaded"),
+    (r"holds a secret file", "secret-named file in the job directory"),
+    (r"MB cap", "bundle over the size cap"),
+    (r"not inside a git worktree", "outside a git worktree and not a job directory under ~/.local/state"),
+    (r"deny_tools", "tool listed in [auto] deny_tools"),
+    (r"macOS-only", "macOS-only tool"),
+    (r"network/publishing|network command", "network or publishing command"),
+    (r"database", "database or container command"),
+    (r"outside worktree|points outside the", "argument names a local path outside the job's directory"),
+    (r"forbidden path", "argument or variable names a protected root (/Volumes, Desktop, Documents, Library)"),
+    (r"iCloud", "iCloud path"),
+    (r"\.colab-deny", ".colab-deny marker"),
+    (r"forces local|--now|REMOTE_RUN|inside Colab", "forced local by a flag or variable"),
+    (r"disabled in colab.toml", "kill switch off in colab.toml"),
+    (
+        r"allow list|only 'uv run'|only npm|only pnpm|not a standalone|no eligible compute"
+        r"|could not safely parse|shell execution without|npx missing|is not eligible|empty (shell|command)",
+        "tool not in the eligible allow list",
+    ),
+    (r"cwd does not exist|not a directory", "working directory missing"),
+)
+
+
+def _tilde(path: str) -> str:
+    home = str(Path.home())
+    return "~" + path[len(home) :] if path.startswith(home + "/") else path
+
+
+def reason_family(reason: str | None) -> str:
+    if not reason:
+        return NOT_LOGGED
+    for pattern, family in REASON_FAMILIES:
+        if re.search(pattern, reason):
+            return family
+    return "other"
+
+
+def row_reason(row: dict[str, Any]) -> str | None:
+    return row.get("auto_reason") or row.get("eligibility_reason") or None
+
+
+def is_busy_or_queued(row: dict[str, Any]) -> bool:
+    queued = (row.get("queue_waiting") or 0) >= (row.get("queue_threshold") or 2)
+    return bool(row.get("triggers")) or queued
+
+
+def colab_available(row: dict[str, Any]) -> bool:
+    return row.get("colab_available") is not False
+
+
+def read_log_tail(log_path: Path, tail: int) -> list[dict[str, Any]]:
+    if not log_path.is_file():
+        return []
+    lines = log_path.read_text(encoding="utf-8", errors="replace").splitlines()[-tail:]
+    rows: list[dict[str, Any]] = []
+    for line in lines:
+        try:
+            row = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(row, dict):
+            rows.append(row)
+    return rows
+
+
+def log_report(rows: list[dict[str, Any]]) -> dict[str, Any]:
+    held = [
+        row
+        for row in rows
+        if not row.get("colab_ok") and colab_available(row) and is_busy_or_queued(row)
+    ]
+    families: Counter[str] = Counter(reason_family(row_reason(row)) for row in held)
+    raw: Counter[str] = Counter(row_reason(row) or NOT_LOGGED for row in held)
+    return {
+        "rows": len(rows),
+        "first_at": rows[0].get("at") if rows else None,
+        "last_at": rows[-1].get("at") if rows else None,
+        "hosts": dict(Counter(row.get("host") for row in rows)),
+        "routed_to_colab": sum(1 for row in rows if row.get("target") == "colab"),
+        "busy_queued_not_eligible": len(held),
+        "busy_queued_not_eligible_labelled": sum(1 for row in held if row.get("label")),
+        "by_reason": dict(families.most_common()),
+        "by_raw_reason": dict(raw.most_common()),
+    }
+
+
+def extract_before(ref: str, dest: Path) -> None:
+    """Put the classifier at git revision ``ref`` under ``dest`` (this repository, read-only)."""
+    archive = subprocess.run(
+        ["git", "archive", ref, *BEFORE_FILES],
+        cwd=str(ROOT),
+        capture_output=True,
+        check=False,
+    )
+    if archive.returncode != 0:
+        raise SystemExit(
+            f"colab-eligibility-replay: cannot read {ref!r} in {ROOT}: "
+            f"{archive.stderr.decode(errors='replace').strip()}"
+        )
+    with tarfile.open(fileobj=io.BytesIO(archive.stdout)) as tf:
+        tf.extractall(dest, filter="data")
+
+
+def classify_before(before_dir: Path, job: dict[str, Any]) -> dict[str, Any]:
+    proc = subprocess.run(
+        [sys.executable, "-I", "-c", BEFORE_CODE, json.dumps(job), str(before_dir)],
+        env={k: v for k, v in os.environ.items() if k != "PYTHONPATH"},
+        capture_output=True,
+        text=True,
+        check=False,
+        cwd=str(before_dir),
+        timeout=300,
+    )
+    if proc.returncode != 0:
+        return {"eligible": None, "reason": f"classifier at that revision failed: {proc.stderr.strip()[-300:]}"}
+    try:
+        return json.loads(proc.stdout)
+    except json.JSONDecodeError:
+        return {"eligible": None, "reason": f"unparseable output from that revision: {proc.stdout[-200:]}"}
+
+
+def classify_here(job: dict[str, Any]) -> dict[str, Any]:
+    cfg = ColabConfig.load()
+    result = classify(job["cmd"], Path(job["dir"]).expanduser(), os.environ, config=cfg)
+    return {"eligible": result.eligible, "reason": result.reason}
+
+
+def parse_probe(spec: str) -> dict[str, Any]:
+    if "::" not in spec:
+        raise SystemExit(f"colab-eligibility-replay: a probe is DIR::COMMAND, got {spec!r}")
+    directory, command = spec.split("::", 1)
+    return {"dir": directory, "cmd": shlex.split(command)}
+
+
+def read_probes(path: Path) -> list[dict[str, Any]]:
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        raise SystemExit(f"colab-eligibility-replay: cannot read probes from {path}: {exc}") from exc
+    if not isinstance(data, list) or not all(isinstance(item, dict) and "dir" in item and "cmd" in item for item in data):
+        raise SystemExit("colab-eligibility-replay: a probes file is a JSON list of {dir, cmd}")
+    return data
+
+
+def render_report(report: dict[str, Any], raw: bool, anon: bool = False) -> str:
+    if anon:
+        hosts = f"{len(report['hosts'])} host(s)"
+    else:
+        hosts = ", ".join(
+            f"{host}={count}" for host, count in sorted(report["hosts"].items(), key=lambda kv: str(kv[0]))
+        )
+    out = [
+        f"rows: {report['rows']}  ({report['first_at']} .. {report['last_at']}; hosts: {hosts})",
+        f"routed to colab: {report['routed_to_colab']}",
+        (
+            f"busy or queued, colab_available, not eligible: {report['busy_queued_not_eligible']} "
+            f"(of which labelled by the caller: {report['busy_queued_not_eligible_labelled']})"
+        ),
+        "by reason:",
+    ]
+    counts = report["by_raw_reason"] if raw else report["by_reason"]
+    total = max(1, report["busy_queued_not_eligible"])
+    for reason, count in counts.items():
+        out.append(f"  {count:6d}  {100 * count / total:5.1f}%  {reason}")
+    return "\n".join(out)
+
+
+def render_probes(results: list[dict[str, Any]], anon: bool) -> str:
+    out = ["probe commands (classify only; no Colab session):"]
+    for index, item in enumerate(results, start=1):
+        where = f"(probe {index})" if anon else _tilde(item["dir"])
+        verdicts = []
+        for key, label in (("before", "before"), ("after", "after ")):
+            verdict = item.get(key)
+            if verdict is None:
+                continue
+            if verdict.get("eligible") is None:
+                state = "ERROR"
+            else:
+                state = "eligible" if verdict["eligible"] else "ineligible"
+            # Reasons quote paths and repository names; an anonymised report gives the family.
+            reason = reason_family(verdict.get("reason")) if anon else verdict.get("reason", "")
+            verdicts.append(f"{label}: {state}: {reason}")
+        out.append(f"  {where} :: {' '.join(shlex.quote(part) for part in item['cmd'])}")
+        for line in verdicts:
+            out.append(f"      {line}")
+    return "\n".join(out)
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(prog="colab-eligibility-replay", description=__doc__.split("\n\n")[0])
+    ap.add_argument("--log", type=Path, default=None, help="Routing-decisions JSONL (default: the configured log)")
+    ap.add_argument("--tail", type=int, default=3000, help="Rows to read from the end of the log (default 3000)")
+    ap.add_argument("--raw", action="store_true", help="Count exact reason strings instead of families")
+    ap.add_argument(
+        "--labelled",
+        action="store_true",
+        help="Count only rows the caller labelled: heavy-slot sets one on every call, probes do not",
+    )
+    ap.add_argument("--probe", action="append", default=[], metavar="DIR::COMMAND", help="Classify this command here")
+    ap.add_argument("--probes", type=Path, default=None, help="JSON file of {dir, cmd} probes")
+    ap.add_argument("--before", default=None, metavar="REF", help="Also classify each probe with the classifier at this git revision")
+    ap.add_argument("--anon", action="store_true", help="Number the probes instead of printing their directories")
+    ap.add_argument("--json", action="store_true", help="Print the report as JSON")
+    args = ap.parse_args(argv)
+
+    report: dict[str, Any] = {"log": _tilde(str(args.log or resolve_decision_log_path()))}
+    rows = read_log_tail(args.log or resolve_decision_log_path(), max(0, args.tail))
+    if args.labelled:
+        rows = [row for row in rows if row.get("label")]
+    report.update(log_report(rows))
+
+    probes = [parse_probe(spec) for spec in args.probe]
+    if args.probes:
+        probes.extend(read_probes(args.probes))
+    results: list[dict[str, Any]] = []
+    for job in probes:
+        item = {"dir": job["dir"], "cmd": list(job["cmd"])}
+        item["after"] = classify_here(job)
+        results.append(item)
+
+    if args.before and probes:
+        with tempfile.TemporaryDirectory(prefix="colab-eligibility-replay-") as tmp:
+            before_dir = Path(tmp) / "before"
+            extract_before(args.before, before_dir)
+            for job, item in zip(probes, results):
+                item["before"] = classify_before(before_dir, job)
+    report["before"] = args.before
+    report["probes"] = results
+
+    if args.json:
+        print(json.dumps(report, indent=2))
+        return 0
+    print(f"log: {report['log']} (last {len(rows)} rows)")
+    print(render_report(report, args.raw, args.anon))
+    if probes:
+        print(render_probes(results, args.anon))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -615,3 +615,165 @@ fn a_waiter_that_is_signalled_leaves_the_queue() {
         let _ = fs::remove_dir_all(&dir);
     }
 }
+
+fn fake_offload_target(dir: &PathBuf, script_body: &str) -> PathBuf {
+    let path = dir.join("fake-offload-target");
+    fs::write(&path, format!("#!/bin/sh\n{script_body}\n")).unwrap();
+    let mut perm = fs::metadata(&path).unwrap().permissions();
+    std::os::unix::fs::PermissionsExt::set_mode(&mut perm, 0o755);
+    fs::set_permissions(&path, perm).unwrap();
+    path
+}
+
+#[test]
+fn colab_auto_executes_colab_run_passes_exit_code_and_falls_back_when_unavailable() {
+    let dir = temp_state_dir();
+    let calls_file = dir.join("offload.calls");
+    let colab_calls = dir.join("colab.calls");
+
+    let fake_colab = dir.join("fake-colab-run");
+    fs::write(
+        &fake_colab,
+        format!(
+            "#!/bin/sh\necho \"$*\" >> {}\nif [ \"$3\" = \"fail42\" ]; then echo \"remote boom\"; exit 42; fi\nif [ \"$3\" = \"unavail\" ]; then echo \"colab-run: daily budget exhausted\" >&2; exit 76; fi\necho \"streamed from colab\"\nexit 0\n",
+            colab_calls.display()
+        ),
+    )
+    .unwrap();
+    let mut perm = fs::metadata(&fake_colab).unwrap().permissions();
+    std::os::unix::fs::PermissionsExt::set_mode(&mut perm, 0o755);
+    fs::set_permissions(&fake_colab, perm).unwrap();
+
+    // Fake offload-target: echoes args and returns "colab" when asked, or "worker-a" for lan test.
+    let ot_colab = fake_offload_target(
+        &dir,
+        &format!(
+            "echo \"args=$* env=${{HEAVY_SLOT_COLAB_OK:-unset}}\" >> {}\necho colab; exit 0",
+            calls_file.display()
+        ),
+    );
+
+    // 1. Auto enabled (default, no --colab-ok): runs via `colab-run auto -- <cmd>`, streams stdout, returns exit 0.
+    let cfg_enabled = dir.join("colab-on.toml");
+    fs::write(&cfg_enabled, "[auto]\nenabled = true\n").unwrap();
+    let out1 = Command::new(bin())
+        .env("HEAVY_SLOT_DIR", &dir)
+        .env("OFFLOAD_TARGET", &ot_colab)
+        .env("COLAB_RUN", &fake_colab)
+        .env("COLAB_RUN_CONFIG", &cfg_enabled)
+        .env_remove("HEAVY_SLOT_LOCAL")
+        .env_remove("HEAVY_SLOT_COLAB_OK")
+        .env_remove("REMOTE_RUN")
+        .env_remove("XPC_SERVICE_NAME")
+        .args(["--", "python3", "sweep.py"])
+        .output()
+        .unwrap();
+    assert_eq!(out1.status.code(), Some(0), "{}", String::from_utf8_lossy(&out1.stderr));
+    assert!(String::from_utf8_lossy(&out1.stdout).contains("streamed from colab"));
+
+    // 2. Non-zero exit code from Colab job passes straight through.
+    let out2 = Command::new(bin())
+        .env("HEAVY_SLOT_DIR", &dir)
+        .env("OFFLOAD_TARGET", &ot_colab)
+        .env("COLAB_RUN", &fake_colab)
+        .env("COLAB_RUN_CONFIG", &cfg_enabled)
+        .env_remove("HEAVY_SLOT_LOCAL")
+        .env_remove("HEAVY_SLOT_COLAB_OK")
+        .env_remove("REMOTE_RUN")
+        .env_remove("XPC_SERVICE_NAME")
+        .args(["--", "fail42"])
+        .output()
+        .unwrap();
+    assert_eq!(out2.status.code(), Some(42));
+    assert!(String::from_utf8_lossy(&out2.stdout).contains("remote boom"));
+
+    // 3. When colab-run auto reports unavailable (exit 76), heavy-slot falls back to running locally with a one-line reason.
+    let marker = dir.join("ran-local");
+    let local_script = dir.join("unavail");
+    fs::write(&local_script, format!("#!/bin/sh\ntouch {}\nexit 0\n", marker.display())).unwrap();
+    let mut lperm = fs::metadata(&local_script).unwrap().permissions();
+    std::os::unix::fs::PermissionsExt::set_mode(&mut lperm, 0o755);
+    fs::set_permissions(&local_script, lperm).unwrap();
+    let path_env = format!("{}:{}", dir.display(), std::env::var("PATH").unwrap_or_default());
+    let out3 = Command::new(bin())
+        .env("HEAVY_SLOT_DIR", &dir)
+        .env("OFFLOAD_TARGET", &ot_colab)
+        .env("COLAB_RUN", &fake_colab)
+        .env("COLAB_RUN_CONFIG", &cfg_enabled)
+        .env("PATH", &path_env)
+        .env_remove("HEAVY_SLOT_LOCAL")
+        .env_remove("HEAVY_SLOT_COLAB_OK")
+        .env_remove("REMOTE_RUN")
+        .env_remove("XPC_SERVICE_NAME")
+        .args(["--", "unavail"])
+        .output()
+        .unwrap();
+    assert_eq!(out3.status.code(), Some(0), "{}", String::from_utf8_lossy(&out3.stderr));
+    assert!(marker.exists(), "should have fallen back to running locally");
+    let err3 = String::from_utf8_lossy(&out3.stderr);
+    assert!(err3.contains("falling back to local"), "{err3}");
+
+    // 4. Kill switch ([auto] enabled = false) without --colab-ok: stays local even if offload-target prints "colab".
+    let cfg_off = dir.join("colab-off.toml");
+    fs::write(&cfg_off, "[auto]\nenabled = false\n").unwrap();
+    let out4 = Command::new(bin())
+        .env("HEAVY_SLOT_DIR", &dir)
+        .env("OFFLOAD_TARGET", &ot_colab)
+        .env("COLAB_RUN", &fake_colab)
+        .env("COLAB_RUN_CONFIG", &cfg_off)
+        .env_remove("HEAVY_SLOT_LOCAL")
+        .env_remove("HEAVY_SLOT_COLAB_OK")
+        .env_remove("REMOTE_RUN")
+        .env_remove("XPC_SERVICE_NAME")
+        .args(["--", "/usr/bin/true"])
+        .output()
+        .unwrap();
+    assert_eq!(out4.status.code(), Some(0));
+    assert!(!String::from_utf8_lossy(&out4.stdout).contains("streamed from colab"));
+
+    // 5. Explicit --colab-ok still works even when [auto] enabled = false.
+    let out5 = Command::new(bin())
+        .env("HEAVY_SLOT_DIR", &dir)
+        .env("OFFLOAD_TARGET", &ot_colab)
+        .env("COLAB_RUN", &fake_colab)
+        .env("COLAB_RUN_CONFIG", &cfg_off)
+        .env_remove("HEAVY_SLOT_LOCAL")
+        .env_remove("HEAVY_SLOT_COLAB_OK")
+        .env_remove("REMOTE_RUN")
+        .env_remove("XPC_SERVICE_NAME")
+        .args(["--colab-ok", "--", "python3", "sweep.py"])
+        .output()
+        .unwrap();
+    assert_eq!(out5.status.code(), Some(0));
+    assert!(String::from_utf8_lossy(&out5.stdout).contains("streamed from colab"));
+
+    // 6. LAN worker still prints remote-run hint and exits 75.
+    let ot_lan = dir.join("fake-offload-lan");
+    fs::write(&ot_lan, "#!/bin/sh\necho worker-a\nexit 0\n").unwrap();
+    let mut wperm = fs::metadata(&ot_lan).unwrap().permissions();
+    std::os::unix::fs::PermissionsExt::set_mode(&mut wperm, 0o755);
+    fs::set_permissions(&ot_lan, wperm).unwrap();
+    let out6 = Command::new(bin())
+        .env("HEAVY_SLOT_DIR", &dir)
+        .env("OFFLOAD_TARGET", &ot_lan)
+        .env("COLAB_RUN_CONFIG", &cfg_enabled)
+        .env_remove("HEAVY_SLOT_LOCAL")
+        .env_remove("HEAVY_SLOT_COLAB_OK")
+        .env_remove("REMOTE_RUN")
+        .env_remove("XPC_SERVICE_NAME")
+        .args(["--", "python3", "sweep.py"])
+        .output()
+        .unwrap();
+    assert_eq!(out6.status.code(), Some(75));
+    let err6 = String::from_utf8_lossy(&out6.stderr);
+    assert!(err6.contains("remote-run -- python3 sweep.py"), "{err6}");
+
+    let ccalls = fs::read_to_string(&colab_calls).unwrap();
+    assert!(ccalls.contains("auto -- python3 sweep.py"), "{ccalls}");
+    assert!(ccalls.contains("auto -- fail42"), "{ccalls}");
+    let ocalls = fs::read_to_string(&calls_file).unwrap();
+    assert!(ocalls.contains("-- python3 sweep.py"), "{ocalls}");
+    assert!(ocalls.contains("--colab-ok -- python3 sweep.py"), "{ocalls}");
+
+    let _ = fs::remove_dir_all(&dir);
+}

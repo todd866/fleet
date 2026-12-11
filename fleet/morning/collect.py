@@ -9,6 +9,7 @@ import json
 import math
 import os
 import re
+import shlex
 import shutil
 import subprocess
 import time
@@ -39,6 +40,9 @@ def collect(config, *, here, now, state=None, run=None, home=None, gather=None, 
     merged["cloud"] = _cloud(home, merged.get("hosts") or {}, here)
     merged["coverage"] = _coverage(home, {})
     merged["capacity"] = _capacity(home, config, now, run)
+    colab = _colab(merged.get("hosts") or {}, home, config, now, run)
+    if colab is not None:
+        merged["colab"] = colab
     merged["board"] = _board(home, run)
     merged["agentkit"] = _agentkit(run)
     merged["security_evidence"] = _security_evidence(merged.get("hosts") or {}, home, config)
@@ -101,6 +105,9 @@ def collect_local(config, *, here, now, home, run=None, gather=None):
     probes = _surface_probes_local(home, config, now)
     if probes is not None:
         reading["surface_probes"] = probes
+    colab = _colab_local(home, config, now, run)
+    if colab is not None:
+        reading["colab"] = colab
     return {
         "version": 1,
         "host": here,
@@ -416,7 +423,7 @@ def _host_snapshot(name, raw, registry_host, config, health, now, registered=Non
             idrive = int(latest["observed_mtime"])
     if "idrive" in raw or name in (backups.get("idrive_hosts") or []) or idrive is not None or _has_kind(health_host, "idrive"):
         row["idrive"] = raw.get("idrive") if "idrive" in raw else (None if idrive is None else {"last_epoch": idrive})
-    for key in ("idrive_ingest", "server_health", "lulu_audit", "data_map", "signatures", "home_mirror", "offload_queue", "free_space_guard", "mac_setup", "placement", "unclaimed", "cloud", "diskmap_access", "gdrive_backup", "vpn_gateway"):
+    for key in ("idrive_ingest", "server_health", "lulu_audit", "data_map", "signatures", "home_mirror", "ai_transcripts", "ai_transcripts_web", "offload_queue", "free_space_guard", "mac_setup", "placement", "unclaimed", "cloud", "diskmap_access", "gdrive_backup", "vpn_gateway"):
         if isinstance(raw.get(key), dict) and raw[key]:
             row[key] = raw[key]
     if isinstance(raw.get("placement_datasets"), list) and raw["placement_datasets"]:
@@ -456,6 +463,8 @@ def _host_snapshot(name, raw, registry_host, config, health, now, registered=Non
         row["samples"] = raw["samples"]
     if raw.get("heavy"):
         row["heavy"] = raw["heavy"]
+    if isinstance(raw.get("heavy_queue"), dict) and raw["heavy_queue"]:
+        row["heavy_queue"] = raw["heavy_queue"]
     if raw.get("mail") is not None:
         row["mail"] = raw["mail"]
     return row
@@ -542,6 +551,166 @@ def _capacity(home, config, now, run):
     if paused:
         out["paused"] = sorted(paused)
     return out
+
+
+_COLAB_BALANCE = re.compile(r"Current balance:\s*([0-9]+(?:\.[0-9]+)?)", re.IGNORECASE)
+_COLAB_RATE = re.compile(r"Usage rate:\s*([0-9]+(?:\.[0-9]+)?)\s*/\s*hr", re.IGNORECASE)
+_COLAB_ACTIVE = re.compile(r"Active assignments:\s*(\d+)", re.IGNORECASE)
+
+
+def _parse_colab_usage(text):
+    """Parse balance (CU), burn rate (CU/hr), and active assignments from JSON or text colab usage output."""
+    raw = (text or "").strip()
+    if raw.startswith("{"):
+        try:
+            doc = json.loads(raw)
+        except ValueError:
+            doc = None
+        if isinstance(doc, dict) and doc.get("balance_cu") is not None and not isinstance(doc.get("balance_cu"), bool):
+            try:
+                bal = round(float(doc["balance_cu"]), 2)
+            except (TypeError, ValueError):
+                bal = None
+            if bal is not None:
+                rate_val = doc.get("rate_per_hour", doc.get("rate_per_hr"))
+                active_val = doc.get("active_assignments")
+                rate = (
+                    round(float(rate_val), 2)
+                    if isinstance(rate_val, (int, float)) and not isinstance(rate_val, bool)
+                    else None
+                )
+                active = (
+                    int(active_val)
+                    if isinstance(active_val, int) and not isinstance(active_val, bool)
+                    else None
+                )
+                return {
+                    "balance_cu": bal,
+                    "rate_per_hr": rate,
+                    "active_assignments": active,
+                }
+    bal_m = _COLAB_BALANCE.search(text or "")
+    if not bal_m:
+        return None
+    rate_m = _COLAB_RATE.search(text or "")
+    active_m = _COLAB_ACTIVE.search(text or "")
+    return {
+        "balance_cu": round(float(bal_m.group(1)), 2),
+        "rate_per_hr": round(float(rate_m.group(1)), 2) if rate_m else None,
+        "active_assignments": int(active_m.group(1)) if active_m else None,
+    }
+
+
+def _resolve_colab_cmd(raw_cmd, home):
+    """Resolve `~/` arguments and executable path; return None if unconfigured or script absent."""
+    if isinstance(raw_cmd, str):
+        parts = shlex.split(raw_cmd)
+    elif isinstance(raw_cmd, list):
+        parts = [str(p) for p in raw_cmd if str(p).strip()]
+    else:
+        return None
+    if not parts:
+        return None
+    exe = parts[0]
+    if exe.startswith("~/"):
+        cand = Path(home) / exe[2:]
+        if not cand.is_file():
+            return None
+        exe = str(cand)
+    elif exe.startswith("/"):
+        if not Path(exe).is_file():
+            return None
+    elif "/" not in exe:
+        local_cand = Path(home) / ".local" / "bin" / exe
+        found = str(local_cand) if local_cand.is_file() else shutil.which(exe)
+        if not found:
+            for prefix in ("/opt/homebrew/bin", "/usr/local/bin"):
+                cand = Path(prefix) / exe
+                if cand.is_file():
+                    found = str(cand)
+                    break
+        if not found:
+            return None
+        exe = found
+    resolved = [exe]
+    for arg in parts[1:]:
+        if arg.startswith("~/"):
+            full = Path(home) / arg[2:]
+            if not full.exists():
+                return None
+            resolved.append(str(full))
+        else:
+            if arg.startswith("/") and not Path(arg).exists():
+                return None
+            resolved.append(arg)
+    return resolved
+
+
+def _colab_local(home, config, now, run):
+    """Read Colab CU balance & rate, cached on disk so the command runs at most once per cache window."""
+    cfg = (config or {}).get("compute") or {}
+    cmd = _resolve_colab_cmd(cfg.get("colab_usage_cmd"), home)
+    if not cmd:
+        return None
+    cache_s = max(60, int(cfg.get("colab_cache_s", 3600) or 3600))
+    cache_path = Path(home) / ".local" / "state" / "fleet" / "colab-usage.json"
+    cached = _read_json(cache_path)
+    if isinstance(cached, dict) and cached.get("balance_cu") is not None:
+        checked = cached.get("checked_at")
+        if isinstance(checked, (int, float)) and not isinstance(checked, bool):
+            age = int(now) - int(checked)
+            if 0 <= age < cache_s:
+                return dict(cached)
+    error = None
+    try:
+        result = run(cmd, capture_output=True, text=True, timeout=25)
+    except subprocess.TimeoutExpired:
+        error = "colab usage timed out"
+    except OSError as exc:
+        error = f"colab usage failed: {exc}"
+    else:
+        if result.returncode == 0:
+            parsed = _parse_colab_usage(result.stdout or "")
+            if parsed is not None:
+                doc = {**parsed, "checked_at": int(now)}
+                try:
+                    cache_path.parent.mkdir(parents=True, exist_ok=True)
+                    tmp = cache_path.with_suffix(".tmp")
+                    tmp.write_text(json.dumps(doc, indent=2) + "\n")
+                    os.replace(tmp, cache_path)
+                except OSError:
+                    pass
+                return doc
+            error = "could not parse colab usage output"
+        else:
+            err_line = ((result.stderr or result.stdout or "").strip().splitlines() or [""])[0][:120]
+            error = f"colab usage exited {result.returncode}" + (f": {err_line}" if err_line else "")
+    if isinstance(cached, dict) and cached.get("balance_cu") is not None:
+        return {**cached, "error": error}
+    return {"checked_at": int(now), "error": error}
+
+
+def _colab(hosts, home, config, now, run):
+    """Newest Colab reading from this Mac or any pushed host snapshot."""
+    candidates = []
+    local = _colab_local(home, config, now, run)
+    if isinstance(local, dict):
+        candidates.append(local)
+    for host in (hosts or {}).values():
+        if isinstance(host, dict) and isinstance(host.get("colab"), dict):
+            candidates.append(host["colab"])
+    if not candidates:
+        return None
+
+    def rank(doc):
+        has_bal = 1 if doc.get("balance_cu") is not None else 0
+        try:
+            ts = int(doc.get("checked_at") or 0)
+        except (TypeError, ValueError):
+            ts = 0
+        return (has_bal, ts)
+
+    return max(candidates, key=rank)
 
 
 def _board(home, run):

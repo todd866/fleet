@@ -5,7 +5,8 @@ Read from ~/.config/fleet/site.json (FLEET_SITE overrides the path). Every key i
 defaults are generic, so the code carries no host or project names of its own.
 
   {"hub": "home-hub", "primary": "laptop", "job_label_prefixes": ["com.example"],
-   "drives_project": "~/Projects/drives", "mail_to": "laptop:fleet"}
+   "drives_project": "~/Projects/drives", "mail_to": "laptop:fleet",
+   "agent_bin_purge_label": "com.example.agent-bin-purge"}
 """
 import json
 import os
@@ -17,6 +18,7 @@ DEFAULTS = {
     "job_label_prefixes": ["example"],
     "drives_project": "~/Projects/drives",
     "mail_to": "primary:fleet",
+    "agent_bin_purge_label": "com.example.agent-bin-purge",
 }
 
 

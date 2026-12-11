@@ -71,14 +71,47 @@ class EvidenceTests(unittest.TestCase):
 
     def test_physical_internal_space_replaces_cached_free(self):
         summary = {'locations': [{'name': 'internal', 'free_bytes': 999e9, 'last_seen': 1}]}
-        with patch.object(probe, '_json', return_value=summary), patch.object(probe.shutil, 'disk_usage', return_value=SimpleNamespace(free=12e9)):
+        with patch.object(probe, '_json', return_value=summary), \
+             patch.object(probe.diskfree, 'free_bytes', return_value=(12e9, 68e9)) as free:
             rows = probe._disks()
-        self.assertEqual(rows[0]['free_bytes'], 12e9)
+        free.assert_called_once_with(probe.HOME)
+        # Both figures: what df reports, and what macOS can hand out (the rest is purgeable on demand).
+        self.assertEqual((rows[0]['free_bytes'], rows[0]['free_important_bytes']), (12e9, 68e9))
         self.assertGreaterEqual(rows[0]['last_seen'], self.now)
 
+    def test_the_internal_mount_carries_both_free_figures_into_its_disk_row(self):
+        internal = {'name': 'internal', 'uuid': 'INT', 'free_bytes': 17e9, 'free_important_bytes': 68e9,
+                    'internal': True}
+        row = probe.disks_from_mounts({}, [internal], self.now)[0]
+        self.assertEqual((row['free_bytes'], row['free_important_bytes']), (17e9, 68e9))
+        # The same when the boot volume is one of a registered drive's volumes; a drive without the
+        # second figure (an external one) gets no key.
+        drives = {'drives': [
+            {'name': 'boot', 'volumes': {'a': {'uuid': 'INT', 'shared_container': True}}},
+            {'name': 'usb', 'volumes': {'b': {'uuid': 'USB'}}}]}
+        usb = {'name': 'Archive', 'uuid': 'USB', 'free_bytes': 900e9, 'internal': False}
+        rows = {row['name']: row for row in probe.disks_from_mounts(drives, [internal, usb], self.now)}
+        self.assertEqual(rows['boot']['free_important_bytes'], 68e9)
+        self.assertNotIn('free_important_bytes', rows['usb'])
+
+    def test_a_removable_volume_is_never_asked_for_purgeable_room(self):
+        with patch.object(probe.diskfree, 'free_bytes', return_value=(17e9, 68e9)) as free, \
+             patch.object(probe.shutil, 'disk_usage', return_value=SimpleNamespace(free=300e9, total=1e12)), \
+             patch.object(probe, '_diskutil', return_value={'VolumeUUID': 'USB'}):
+            usb = probe._mount_row(Path('/Volumes/Example USB'), 'Example USB', internal=False)
+            boot = probe._mount_row(Path('/'), 'internal', internal=True)
+        free.assert_called_once_with(Path('/'))
+        self.assertEqual((usb['free_bytes'], 'free_important_bytes' in usb), (300e9, False))
+        self.assertEqual((boot['free_bytes'], boot['free_important_bytes'], boot['total_bytes']), (17e9, 68e9, 1e12))
+
     def test_unreadable_live_disk_does_not_use_cached_green(self):
-        with patch.object(probe, '_json', return_value={'locations': [{'name': 'internal', 'free_bytes': 999e9}]}), patch.object(probe.shutil, 'disk_usage', side_effect=OSError):
+        # The live read is diskfree's statvfs. When it fails nothing is asked of avail-important either, so this
+        # reads the same on a Mac where that helper is built and on one where it is not.
+        with patch.object(probe, '_json', return_value={'locations': [{'name': 'internal', 'free_bytes': 999e9}]}), \
+             patch.object(probe.diskfree, 'plain_free_bytes', side_effect=OSError), \
+             patch.object(probe.diskfree, 'important_free_bytes') as important:
             self.assertEqual(probe._disks(), [])
+        important.assert_not_called()
 
     def test_failed_live_disk_probe_cannot_fall_back_to_health_cache(self):
         health = {"hosts": {"primary": {"diskmap": {"locations": [{"name": "internal", "free_bytes": 999e9}]}}}}

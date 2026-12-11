@@ -1,0 +1,105 @@
+# Copy to ~/.config/fleet/colab.toml and adjust for your site.
+# Nothing site-specific lives in fleet code; all knobs here have safe defaults.
+
+[colab]
+# Leave empty to auto-detect ~/.local/bin/colab or `colab` on PATH.
+colab_bin = ""
+auth = "adc"
+state_dir = "~/.local/state/colab-runs"
+drive_mount = "/content/drive"
+drive_root = "MyDrive/colab-runs"
+max_restarts = 2
+poll_interval_s = 30
+heartbeat_interval_s = 300
+
+[budget]
+# Refuse to start or route to Colab once today's (UTC) spend reaches this cap.
+daily_budget_cu = 100.0
+# Keep this reserve of compute units untouched. It is the mid-cycle guard: over the last 7 days
+# before a refill it ramps down linearly to end_of_cycle_floor_cu, so the pool can run nearly dry.
+balance_floor_cu = 600.0
+# What should be left when the refill comes. `colab-run pace` aims to spend everything above it.
+end_of_cycle_floor_cu = 50.0
+# Day of the month (1-28, UTC) the grant refills. Leave unset until you know it: the date is then
+# assumed to be 30 days after the first balance reading, and every `colab-run pace` output says
+# "refill date assumed". A refill seen in the balance log (a rise of 500 CU or more) overrides
+# this: the next one is projected one calendar month after it.
+# refill_day = 3
+# Maximum concurrent active Colab sessions allowed before falling back to local.
+max_active_sessions = 3
+# What a CPU runtime costs, CU/hour, used to estimate a job before the ledger holds enough of
+# its runs; after that the ledger's own median is used.
+cu_per_hour_cpu = 0.5
+# Estimates of GPU cost, CU/hour, for the hours `colab-run pace` prints once PUSH has lasted 48 h.
+# They only convert a shortfall to hours; a GPU is never added to a job automatically.
+cu_per_hour_gpu = { L4 = 4.8, A100 = 12.0 }
+# Explicit opt-in GPU types allowed via --gpu; default runtime is always CPU.
+allowed_gpus = ["T4", "L4", "G4", "A100", "H100"]
+# The monthly compute-unit grant of your plan. `colab-run pace --pool-row` gives what is left
+# of it as a percentage for a token-pool pacer ([pool] pace_hook). Leave unset if you do not
+# run one.
+# grant_cu = 2000
+
+[pool]
+# A warm Colab session, so a short job (a Lean build above all) starts in seconds instead of
+# paying the bootstrap each time. `colab-run pool up|status|down`.
+# Sessions `pool up` keeps by default. At most 2, and never every Colab session slot: one
+# stays free for one-off jobs.
+max_size = 2
+# Colab deletes a runtime when it is idle and caps its life (12 hours in its FAQ). A session
+# this old is recycled between jobs; nothing keeps an idle one busy against Colab's timeout.
+max_age_min = 720
+# While the credit pool is under EASE (colab-run pace), a session with no job for this many
+# minutes is stopped and the pool scales to 0.
+ease_idle_min = 30
+# Pool sessions are high-memory CPU runtimes.
+high_mem = true
+# Where the toolchain cache lives in Google Drive. An archive is built on Colab the first
+# time a session needs it and restored after that, in minutes.
+drive_cache_dir = "MyDrive/colab-runs/pool-cache"
+# Absolute paths of the repositories whose pinned toolchains the cache holds: elan with the
+# Lean toolchain, Mathlib's built .lake, rust and a uv cache, keyed by each repository's
+# lean-toolchain, lake-manifest.json, rust-toolchain and uv.lock. A changed pin builds a new
+# archive. Put your own repository here; a job need not be in one of them to use the pool.
+cache_repos = ["~/Projects/your-lean-repo"]
+# If you run a pacer for your AI token pools, its path. `colab-run pace` then prints its Colab
+# row (`colab-run pace --pool-row`). Optional.
+pace_hook = "~/.local/state/your-pacer/pace.py"
+
+[routing]
+# Route eligible / --colab-ok jobs to Colab when local heavy-slot queue has >= N waiting
+# (or the Mac is hot/throttled, on battery, or HEAVY_SLOT_EST_MIN exceeds est_min_threshold).
+queue_threshold = 2
+hot_chip_c = 60.0
+est_min_threshold = 10.0
+# Size bias: an auto-eligible job also goes to Colab whatever this Mac is doing when the job's
+# predicted duration (minutes) or predicted peak memory (MB) reaches these. Predictions are the
+# median of past runs of the same command in heavy-slot's jobs.jsonl; with no history, the
+# caller's HEAVY_SLOT_EST_MIN, else unknown and no size bias. It applies only while the balance
+# above the floor covers the job's estimated CU size_bias_cu_margin times over.
+size_bias_min = 20.0
+size_bias_rss_mb = 6000.0
+size_bias_cu_margin = 2.0
+# With every Colab session slot taken, a size-biased job waits this long for a slot when running
+# it here would take the Mac past mem_guard_frac of its memory; otherwise it runs here at
+# background priority at once.
+size_bias_slot_wait_min = 30
+mem_guard_frac = 0.85
+# Optional JSONL log for routing decisions.
+decision_log = "~/.local/state/fleet/routing-decisions.jsonl"
+
+[auto]
+# Set enabled = false as a global kill switch to require explicit --colab-ok again.
+enabled = true
+# Extra executable names treated as Colab-eligible compute tools.
+extra_tools = []
+# Tool names forced local even if normally eligible.
+deny_tools = []
+# Refuse auto-bundling worktrees larger than this cap (in MB).
+max_bundle_mb = 500
+
+[upload]
+# Extra filename/path globs or root directories to refuse in addition to the
+# built-in private-data, health/learner, and credential deny rules.
+deny_patterns = []
+deny_roots = []

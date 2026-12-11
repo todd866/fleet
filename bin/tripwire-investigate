@@ -164,6 +164,141 @@ def text_review(engine, record, seconds):
     return report, "complete"
 
 
+REGISTRY = Path.home() / ".local/state/mac-sync/registry/jobs.tsv"
+PROJECTS = Path.home() / "Projects"
+# Interpreters a registered job may name, exactly. Anything else (including a script as its own program) is
+# left to the reviewers.
+INTERPRETERS = re.compile(r"^(/usr/bin/python3|/opt/homebrew/bin/python3(\.\d+)?|/opt/homebrew/bin/node"
+                          r"|/opt/homebrew/Cellar/node(@\d+)?/[0-9._]+/bin/node|/bin/zsh|/bin/bash)$")
+# Keys a plain agent service may carry; Program, EnvironmentVariables, WorkingDirectory and the rest are not.
+PLIST_KEYS = {"Label", "ProgramArguments", "RunAtLoad", "KeepAlive", "StandardOutPath", "StandardErrorPath",
+              "StartInterval", "ProcessType", "ThrottleInterval"}
+
+
+def _registry(host):
+    """label -> project for jobs the registry places on this host (or on all)."""
+    rows = {}
+    try:
+        for line in REGISTRY.read_text().splitlines():
+            if line.startswith("#"):
+                continue
+            cols = line.split("\t")
+            if len(cols) >= 4 and cols[0] and "RETIRED" not in cols[2]:
+                hosts = {h.strip() for h in cols[1].split(",")}
+                if "all" in hosts or host in hosts:
+                    rows[cols[0]] = cols[3]
+    except OSError:
+        pass
+    return rows
+
+
+def _tracked_clean(path: Path):
+    """The file is committed in its git repo and the whole worktree is clean, untracked files included (an
+    interpreter can load code from beside the script)."""
+    repo = subprocess.run(["git", "-C", str(path.parent), "rev-parse", "--show-toplevel"],
+                          capture_output=True, text=True)
+    if repo.returncode:
+        return False
+    top = repo.stdout.strip()
+    tracked = subprocess.run(["git", "-C", top, "ls-files", "--error-unmatch", str(path)], capture_output=True)
+    dirty = subprocess.run(["git", "-C", top, "status", "--porcelain", "--untracked-files=all"],
+                           capture_output=True, text=True)
+    return tracked.returncode == 0 and dirty.returncode == 0 and not dirty.stdout.strip()
+
+
+def _launchd_pids():
+    out = subprocess.run(["launchctl", "list"], capture_output=True, text=True).stdout
+    pids = {}
+    for line in out.splitlines()[1:]:
+        cols = line.split("\t")
+        if len(cols) == 3 and cols[0].isdigit():
+            pids[cols[0]] = cols[2]
+    return pids
+
+
+def change_record_verdict(record):
+    """BENIGN without any model when every change carries the trail an agent leaves for a requested change:
+    a launchd job the fleet registry places on this host, whose program is committed with no uncommitted edit,
+    and listeners owned by such jobs that bind to loopback, a private address or all interfaces of a host
+    behind NAT (never a specific public address). Anything else returns None and goes to the reviewers.
+    Owner, 30 Nov 2026: a registered, committed service he had asked for was held as SUSPICIOUS because the
+    reviewer could not see the registry or the commit."""
+    changes = record.get("changes") or []
+    if not changes or record.get("drill") is True:
+        return None
+    host = str(record.get("host") or "")
+    registry = _registry(host)
+    if not registry:
+        return None
+    notes, pids = [], None
+    for change in changes:
+        wire, what = change.get("wire"), str(change.get("what") or "")
+        if wire == "launchd":
+            plist = Path(what)
+            if plist.suffix != ".plist" or not plist.is_file():
+                return None
+            label = plist.stem
+            project = registry.get(label)
+            if not project:
+                return None
+            try:
+                import plistlib
+                job = plistlib.loads(plist.read_bytes())
+            except Exception:
+                return None
+            if not isinstance(job, dict) or job.get("Label") != label or set(job) - PLIST_KEYS:
+                return None
+            args = job.get("ProgramArguments") or []
+            if len(args) < 2 or not all(isinstance(a, str) for a in args) or not INTERPRETERS.match(args[0]):
+                return None
+            # Exactly one script, inside the registered project; the rest are plain operands (no flags such as
+            # -c or -e, no other absolute paths outside the project or its state).
+            repo_root = (PROJECTS / project).resolve()
+            script = Path(args[1])
+            # No symlink anywhere on the way: what is checked is exactly what runs.
+            if not script.is_absolute() or any(p.is_symlink() for p in [script, *script.parents]):
+                return None
+            if not script.resolve().is_relative_to(repo_root):
+                return None
+            for extra in args[2:]:
+                if extra.startswith("-") and not re.fullmatch(r"--[a-z][a-z0-9-]*", extra):
+                    return None
+                if extra in ("-c", "-e", "--eval", "--command") or extra.startswith(("-c", "-e")):
+                    return None
+            scripts = [script]
+            if not script.is_file() or not _tracked_clean(script):
+                return None
+            notes.append(f"launchd job {label}: in the fleet registry for {host} (project {project}); its program "
+                         f"{', '.join(s.name for s in scripts)} is committed with no uncommitted change")
+        elif wire == "listeners":
+            port = re.search(r" on ([0-9]{1,5})$", what)
+            if not port:
+                return None
+            lsof = subprocess.run(["lsof", "-nP", f"-iTCP:{port.group(1)}", "-sTCP:LISTEN", "-Fpn"],
+                                  capture_output=True, text=True).stdout.split("\n")
+            owners = {l[1:] for l in lsof if l.startswith("p")}
+            names = [l[1:] for l in lsof if l.startswith("n")]
+            if len(owners) != 1 or not names:
+                return None
+            pid = owners.pop()
+            for name in names:
+                addr = name.rsplit(":", 1)[0].strip("[]")
+                if not (addr in ("*", "127.0.0.1", "::1", "localhost") or addr.startswith(("10.", "192.168."))
+                        or re.match(r"172\.(1[6-9]|2[0-9]|3[01])\.", addr)):
+                    return None
+            pids = pids if pids is not None else _launchd_pids()
+            label = pids.get(pid)
+            if not label or label not in registry:
+                return None
+            notes.append(f"listener on port {port.group(1)} belongs to registered job {label} and binds only "
+                         f"to {', '.join(sorted(set(n.rsplit(':', 1)[0] for n in names)))}")
+        else:
+            return None
+    return ("VERDICT: NEEDS REVIEW\nEvery change carries an agent's change record (checked on this host, no model), "
+            "so it is released to run; the registry and git are agent-writable, so this is not proof the owner "
+            "asked for it. Please look over:\n- " + "\n- ".join(notes))
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--fallback", action="store_true")
@@ -177,7 +312,12 @@ def main():
     except (ValueError, KeyError, TypeError):
         parser.error("the evidence comes on stdin from `tripwire review`, as one JSON object")
     drill = remote_evidence(record)[1]
-    context = "\nThis incident was raised through the local tripwire test CLI and contains only its synthetic test change." if drill else ""
+    recorded = change_record_verdict(record)
+    if recorded:
+        json.dump({"report": recorded, "engine": "change-record", "outcomes": {"change-record": "complete"}}, sys.stdout)
+        sys.stdout.write("\n")
+        return 0
+    context ="\nThis incident was raised through the local tripwire test CLI and contains only its synthetic test change." if drill else ""
     if len(evidence) <= 32000:
         prompt = PROMPT + context + "\n\nRecorded observations (JSON):\n" + evidence
     else:

@@ -83,7 +83,8 @@ class Container(unittest.TestCase):
         sources = [{"name": "Media Mirror", "path": "/V/Media Mirror", "masks": ["Old.sparsebundle"],
                     "waiting": None, "missing": False}]
         args, spec = M.container_args(cfg(), sources)
-        self.assertIn("/V/Media Mirror:/backup/Media Mirror:ro", args)
+        self.assertIn("type=bind,src=/V/Media Mirror,dst=/backup/Media Mirror,readonly", args)
+        self.assertNotIn("/V/Media Mirror:/backup/Media Mirror:ro", args)
         self.assertIn("type=tmpfs,destination=/backup/Media Mirror/Old.sparsebundle,tmpfs-size=1m", args)
         self.assertIn(f"fleet.idrive-ingest.spec={spec}", args)
         self.assertEqual(args[-1], "img:1")
@@ -151,6 +152,12 @@ class Held(unittest.TestCase):
         later = {"at": 9000, "sources": ["A", "B", "New"]}
         self.assertEqual(M.holds({"A": 1004}, {"epoch": 1004, "failed": 0}, later), {"A": 1004},
                          "an older success says nothing about a source added since")
+
+    def test_a_skipped_source_is_not_credited(self):
+        start = {"at": 1000, "sources": ["A", "B"]}
+        success = {"epoch": 1004, "failed": 0}
+        self.assertEqual(M.holds({}, success, start, skip=["B"]), {"A": 1004})
+        self.assertEqual(M.holds({"B": 4}, success, start, skip=["A", "B"]), {"B": 4})
 
 
 class Due(unittest.TestCase):
@@ -326,7 +333,8 @@ class PriorityCycle(unittest.TestCase):
         self.assertEqual(source['path'],'/Volumes/Archive/laptop')
         self.assertEqual(source['masks'],['cache'])
         args,_=M.container_args(scoped,[source])
-        self.assertIn('/Volumes/Archive/laptop:/backup/Archive/laptop:ro',args)
+        self.assertIn('type=bind,src=/Volumes/Archive/laptop,dst=/backup/Archive/laptop,readonly',args)
+        self.assertNotIn('/Volumes/Archive/laptop:/backup/Archive/laptop:ro',args)
 
     def test_priority_never_selects_outside_or_masked_data(self):
         base=cfg(sources=[{'name':'A','path':'/data','mask':['skip']}])
@@ -475,3 +483,265 @@ class CycleTransitions(unittest.TestCase):
                 result=M.cycle(base)
             self.assertNotIn('bulk',result['cycle']['receipts'])
             self.assertIsNone(result['last_full_success_epoch'])
+
+
+class BandwidthShaping(unittest.TestCase):
+    def test_desired_bandwidth_mbit_day_night_and_unset(self):
+        import datetime
+        from zoneinfo import ZoneInfo
+        tz = ZoneInfo("Australia/Perth")
+        self.assertIsNone(M.desired_bandwidth_mbit(cfg()))
+        c = cfg(bandwidth={"day_mbit": 14, "night_mbit": 24, "day_start_h": 7, "night_start_h": 23, "tz": "Australia/Perth"})
+        self.assertEqual(M.desired_bandwidth_mbit(c, datetime.datetime(2026, 11, 30, 10, 0, tzinfo=tz).timestamp()), 14)
+        self.assertEqual(M.desired_bandwidth_mbit(c, datetime.datetime(2026, 11, 30, 23, 30, tzinfo=tz).timestamp()), 24)
+        self.assertEqual(M.desired_bandwidth_mbit(c, datetime.datetime(2026, 11, 30, 2, 0, tzinfo=tz).timestamp()), 24)
+        self.assertEqual(M.desired_bandwidth_mbit(c, datetime.datetime(2026, 11, 30, 7, 0, tzinfo=tz).timestamp()), 14)
+
+    def test_ensure_shaping_noop_dry_and_apply(self):
+        import datetime
+        from unittest.mock import patch
+        from zoneinfo import ZoneInfo
+        tz = ZoneInfo("Australia/Perth")
+        day_ts = datetime.datetime(2026, 11, 30, 11, 0, tzinfo=tz).timestamp()
+        c = cfg(bandwidth={"day_mbit": 14, "night_mbit": 24})
+        actions, problems = [], []
+        with patch.object(M, "run", return_value=(0, "qdisc cake 8001: root refcnt 2 bandwidth 14Mbit besteffort nat\n", "")) as mock_run:
+            self.assertEqual(M.ensure_shaping(c, False, actions, problems, now=day_ts), 14)
+        self.assertEqual(mock_run.call_count, 1)
+        self.assertEqual((actions, problems), ([], []))
+
+        actions, problems = [], []
+        with patch.object(M, "run", return_value=(0, "qdisc pfifo_fast 0: root refcnt 2\n", "")) as mock_run:
+            self.assertEqual(M.ensure_shaping(c, True, actions, problems, now=day_ts), 14)
+        self.assertEqual(mock_run.call_count, 1)
+        self.assertEqual(actions, ["would shape eth0 to 14mbit"])
+
+        actions, problems = [], []
+        with patch.object(M, "run", side_effect=[
+            (0, "qdisc pfifo_fast 0: root refcnt 2\n", ""),
+            (0, "", ""),
+        ]) as mock_run:
+            self.assertEqual(M.ensure_shaping(c, False, actions, problems, now=day_ts), 14)
+        self.assertEqual(mock_run.call_count, 2)
+        self.assertEqual(actions, ["shaped eth0 to 14mbit"])
+        self.assertEqual(problems, [])
+
+    def test_cycle_applies_live_bandwidth_to_saved_phase_config(self):
+        import tempfile, json
+        from unittest.mock import patch
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp); (root / "data/laptop").mkdir(parents=True); state = root / "state"; state.mkdir()
+            base = cfg(sources=[{"name": "A", "path": str(root / "data")}],
+                       priority_batches=[{"name": "laptop", "paths": [str(root / "data/laptop")]}],
+                       bandwidth={"day_mbit": 14, "night_mbit": 24})
+            stale_phase = cfg(sources=[{"name": "A", "path": str(root / "data")}],
+                              priority_batches=[{"name": "laptop", "paths": [str(root / "data/laptop")]}])
+            (state / "cycle.json").write_text(json.dumps({"phase": "laptop", "phase_config": stale_phase, "receipts": {}}))
+            seen = []
+            def fake_tick(c, dry=False):
+                seen.append(c.get("bandwidth"))
+                return {"running": True, "last_start": {}, "last_success": {}, "spec": "x", "problems": []}
+            with patch.object(M, "STATE", state), patch.object(M, "tick", side_effect=fake_tick):
+                M.cycle(base, dry=True)
+            self.assertEqual(seen, [{"day_mbit": 14, "night_mbit": 24}])
+
+
+class CoverageCredit(unittest.TestCase):
+    """A success with failed==0 must not credit a source when the audit gap is wide or the
+    client considered far fewer files than the previous successful run of that source."""
+
+    def test_gap_limit_is_the_larger_of_1000_and_one_percent(self):
+        self.assertFalse(M.wide_gap(101000, 100000))       # exactly 1000, the floor
+        self.assertTrue(M.wide_gap(101001, 100000))
+        self.assertFalse(M.wide_gap(202000, 200000))       # exactly 1%
+        self.assertTrue(M.wide_gap(202001, 200000))
+        self.assertFalse(M.wide_gap(1100, 100))            # under the 1000 floor
+        self.assertTrue(M.wide_gap(1101, 100))
+        self.assertFalse(M.wide_gap(5000, 5000))
+        self.assertFalse(M.wide_gap(0, 5))
+        self.assertFalse(M.wide_gap(100, None))
+
+    def test_considered_fell_is_more_than_thirty_percent(self):
+        self.assertFalse(M.considered_fell(1000, 700))
+        self.assertTrue(M.considered_fell(1000, 699))
+        self.assertFalse(M.considered_fell(1000, 1000))
+        self.assertFalse(M.considered_fell(None, 10))
+        self.assertFalse(M.considered_fell(1000, None))
+
+    def test_baseline_comes_from_the_audit_or_the_last_credited_success(self):
+        previous = {"held": {"A": 1004, "B": 50}, "last_success": {"epoch": 1004, "considered": 80},
+                    "coverage": {}}
+        self.assertEqual(M.source_baseline(previous), {"A": 80})
+        previous["coverage"] = {"source_considered": {"A": 80, "B": 10}}
+        self.assertEqual(M.source_baseline(previous), {"A": 80, "B": 10})
+
+    def test_a_wide_gap_or_a_collapse_blocks_credit(self):
+        success = {"epoch": 1004, "failed": 0, "considered": 100000}
+        start = {"at": 1000, "sources": ["A", "B"]}
+        problems, blocked = M.coverage_problems(
+            {"files_on_disk": 101001, "counted_for": 1004}, success, start, {"A": 100000, "B": 100000})
+        self.assertTrue(any("coverage gap" in p for p in problems))
+        self.assertEqual(M.holds({"A": 5}, success, start, skip=blocked), {"A": 5})
+        problems, blocked = M.coverage_problems(
+            {"files_on_disk": 5000, "counted_for": 1004},
+            {"epoch": 1004, "failed": 0, "considered": 5000}, start, {"A": 10000})
+        self.assertTrue(any("A:" in p and "fell" in p for p in problems))
+        self.assertNotIn("B", blocked)
+        self.assertIn("A", blocked)
+        self.assertEqual(M.holds({}, {"epoch": 1004, "failed": 0, "considered": 5000}, start, skip=blocked),
+                         {"B": 1004})
+
+
+class MountSyntax(unittest.TestCase):
+    def test_a_comma_in_the_source_path_is_a_problem_and_is_not_mounted(self):
+        problems = []
+        args, spec = M.container_args(cfg(), [{"name": "A", "path": "/V/A,B", "masks": []}], problems)
+        self.assertTrue(any("comma" in p for p in problems))
+        self.assertFalse(any(isinstance(a, str) and a.startswith("type=bind") for a in args))
+        self.assertEqual(spec, M.spec_hash(cfg(), []))
+
+    def test_tmpfs_masks_stay_tmpfs(self):
+        args, _spec = M.container_args(cfg(), [{"name": "A", "path": "/V/A", "masks": ["cache"]}])
+        self.assertIn("type=tmpfs,destination=/backup/A/cache,tmpfs-size=1m", args)
+        self.assertIn("type=bind,src=/V/A,dst=/backup/A,readonly", args)
+
+
+class VmRemount(unittest.TestCase):
+    def test_a_failed_remount_is_a_problem(self):
+        from unittest.mock import patch
+        actions, problems = [], []
+        calls = {"n": 0}
+
+        def fake_status(_cfg):
+            calls["n"] += 1
+            return ("Stopped", ["/old"]) if calls["n"] == 1 else ("Running", ["/old"])
+
+        def fake_run(_cfg, args, timeout=120, stdin=None):
+            if args[:2] == ["limactl", "edit"]:
+                return 1, "", "edit refused"
+            return 0, "", ""
+
+        with patch.object(M, "run", side_effect=fake_run), patch.object(M, "vm_status", side_effect=fake_status):
+            ok = M.ensure_vm(cfg(), False, actions, problems, idle=True)
+        self.assertTrue(ok)
+        self.assertTrue(any(p.startswith("VM remount failed") for p in problems))
+        self.assertTrue(any(a.startswith("VM remount failed") for a in actions))
+
+    def test_a_successful_remount_is_only_an_action(self):
+        from unittest.mock import patch
+        actions, problems = [], []
+
+        def fake_status(_cfg):
+            fake_status.n += 1
+            return ("Stopped", ["/old"]) if fake_status.n == 1 else ("Running", ["/Volumes", str(Path.home())])
+        fake_status.n = 0
+
+        with patch.object(M, "run", return_value=(0, "", "")), patch.object(M, "vm_status", side_effect=fake_status):
+            ok = M.ensure_vm(cfg(), False, actions, problems, idle=True)
+        self.assertTrue(ok)
+        self.assertEqual(problems, [])
+        self.assertIn("remounted VM", actions)
+
+
+class TickSecurity(unittest.TestCase):
+    """tick must surface these as problems: the exit code is 1 iff problems is non-empty,
+    and holds() must not credit a source the audit cannot stand behind."""
+
+    NOW = 1_800_000_000
+
+    def run_tick(self, base, previous, sources, *, container=None, runs=None, exec_=None, run=None,
+                 ensure_vm=True):
+        import json, tempfile
+        from unittest.mock import patch
+        with tempfile.TemporaryDirectory() as tmp:
+            state = Path(tmp)
+            (state / "status.json").write_text(json.dumps(previous))
+            spec = M.spec_hash(base, [s for s in sources if not s.get("missing") and not s.get("waiting")])
+            with patch.object(M, "STATE", state), \
+                    patch.object(M, "ensure_vm", return_value=ensure_vm), \
+                    patch.object(M, "plan", return_value=sources), \
+                    patch.object(M, "storage", return_value=None), \
+                    patch.object(M.time, "time", return_value=self.NOW), \
+                    patch.object(M, "backup_age", return_value=None), \
+                    patch.object(M, "runs", return_value=runs if runs is not None else []), \
+                    patch.object(M, "exec_", side_effect=exec_ or (lambda *a, **k: (0, "0\n", ""))), \
+                    patch.object(M, "container", side_effect=container) if callable(container) else \
+                    patch.object(M, "container", return_value=container or (True, spec)), \
+                    patch.object(M, "run", side_effect=run or (lambda *a, **k: (0, "", ""))):
+                return M.tick(base)
+
+    def test_a_missing_source_is_named_and_left_out(self):
+        sources = [{"name": "Gone", "path": "/no/such", "masks": [], "waiting": None, "missing": True},
+                   {"name": "Later", "path": "/later", "masks": [], "waiting": "after stamp", "missing": False}]
+        status = self.run_tick(cfg(), {"login_backup_at": self.NOW}, sources, ensure_vm=False,
+                               container=(False, None))
+        self.assertTrue(any("Gone" in p and "unopenable" in p for p in status["problems"]))
+        self.assertFalse(any("Later" in p for p in status["problems"]))
+        self.assertNotIn("Gone", status.get("mounted") or [])
+
+    def test_a_wide_gap_is_a_problem_and_is_not_held(self):
+        sources = [{"name": "A", "path": "/data/a", "masks": [], "waiting": None, "missing": False}]
+        spec = M.spec_hash(cfg(), sources)
+        success = {"epoch": self.NOW - 40, "status": "Success", "failed": 0, "considered": 100000}
+        previous = {"login_backup_at": self.NOW, "held": {"A": 100},
+                    "last_start": {"at": self.NOW - 50, "spec": spec, "sources": ["A"]},
+                    "coverage": {"source_considered": {"A": 100000}}}
+        def exec_(_cfg, script, timeout=60):
+            if "find /backup" in script:
+                return 0, "200000\n", ""
+            return 0, "", ""
+        status = self.run_tick(cfg(), previous, sources, runs=[success], exec_=exec_,
+                               container=(True, spec))
+        self.assertTrue(any("coverage gap" in p for p in status["problems"]))
+        self.assertEqual(status["held"].get("A"), 100)
+
+    def test_a_collapse_in_considered_is_a_problem_and_is_not_held(self):
+        sources = [{"name": "A", "path": "/data/a", "masks": [], "waiting": None, "missing": False}]
+        spec = M.spec_hash(cfg(), sources)
+        success = {"epoch": self.NOW - 40, "status": "Success", "failed": 0, "considered": 5000}
+        previous = {"login_backup_at": self.NOW, "held": {"A": 100},
+                    "last_start": {"at": self.NOW - 50, "spec": spec, "sources": ["A"]},
+                    "last_success": {"epoch": 100, "considered": 10000, "failed": 0},
+                    "coverage": {"counted_for": 100, "files_on_disk": 10000, "considered": 10000}}
+        def exec_(_cfg, script, timeout=60):
+            if "find /backup" in script:
+                return 0, "5000\n", ""
+            return 0, "", ""
+        status = self.run_tick(cfg(), previous, sources, runs=[success], exec_=exec_,
+                               container=(True, spec))
+        self.assertTrue(any("A:" in p and "fell" in p for p in status["problems"]))
+        self.assertEqual(status["held"].get("A"), 100)
+
+    def test_a_carried_mask_is_retried_and_kept_only_while_it_fails(self):
+        src = {"name": "home", "path": "/home/u", "masks": [".Trash"], "waiting": None, "missing": False}
+        base = cfg()
+        old_spec = M.spec_hash(base, [dict(src, masks=[])])
+        previous = {"unmountable_masks": ["home/.Trash"], "login_backup_at": self.NOW, "running": False}
+        calls = []
+
+        def fake_run(_cfg, args, timeout=120, stdin=None):
+            calls.append(list(args))
+            if len(args) > 1 and args[1] == "run" and any("tmpfs" in str(a) and ".Trash" in str(a) for a in args):
+                return 1, "", UnmountableMask.ERR
+            return 0, "", ""
+
+        seen = {"n": 0}
+
+        def fake_container(_cfg):
+            seen["n"] += 1
+            return (False, old_spec) if seen["n"] == 1 else (True, old_spec)
+
+        status = self.run_tick(base, previous, [src], container=fake_container, run=fake_run, runs=[])
+        mounted = [a for a in calls if len(a) > 1 and a[1] == "run"]
+        self.assertTrue(mounted, "the carried mask was not tried again")
+        self.assertTrue(any(".Trash" in str(a) for a in mounted[0]))
+        self.assertFalse(any(a[:3] == ["limactl", "stop", "-f"] for a in calls))
+        self.assertEqual(status["unmountable_masks"], ["home/.Trash"])
+
+        calls.clear()
+        seen["n"] = 0
+        fresh = {"name": "home", "path": "/home/u", "masks": [".Trash"], "waiting": None, "missing": False}
+        status = self.run_tick(base, previous, [fresh], container=fake_container,
+                               run=lambda *a, **k: calls.append(list(a[1])) or (0, "", ""), runs=[])
+        self.assertEqual(status["unmountable_masks"], [])
+        self.assertTrue(any(".Trash" in str(a) for a in calls if "run" in a[:2]))

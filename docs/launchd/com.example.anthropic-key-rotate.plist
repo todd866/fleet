@@ -1,0 +1,25 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key><string>com.example.anthropic-key-rotate</string>
+  <key>ProcessType</key><string>Background</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/bin/zsh</string>
+    <string>REPLACE_HOME/.local/bin/utc-daily</string>
+    <string>--label</string><string>com.example.anthropic-key-rotate</string>
+    <string>--at</string><string>01:10</string>
+    <string>--retry</string>
+    <string>--</string>
+    <string>REPLACE_NODE</string>
+    <string>REPLACE_HOME/Projects/fleet/bin/anthropic-key-rotate</string>
+  </array>
+  <key>EnvironmentVariables</key>
+  <dict><key>PATH</key><string>REPLACE_NODE_BIN:REPLACE_HOME/.local/bin:/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin</string></dict>
+  <key>RunAtLoad</key><false/>
+  <key>StartInterval</key><integer>300</integer>
+  <key>StandardOutPath</key><string>REPLACE_HOME/.local/state/anthropic-key-rotate/launchd.out</string>
+  <key>StandardErrorPath</key><string>REPLACE_HOME/.local/state/anthropic-key-rotate/launchd.err</string>
+</dict>
+</plist>

@@ -14,7 +14,7 @@ RANK = {"pass": 0, "warn": 1, "fail": 2}
 # A sleeping laptop is info once its snapshot is older than 3 h. Warn only after 48 h.
 SNAPSHOT_INFO_S = 3 * 3600
 SNAPSHOT_WARN_S = 48 * 3600
-ORDER = ("host", "disk", "backup", "sync", "update", "job", "thermal", "capacity", "agent", "project", "check", "security", "place", "cloud", "kit", "upstream")
+ORDER = ("host", "disk", "backup", "sync", "update", "job", "thermal", "compute", "capacity", "agent", "project", "check", "security", "place", "cloud", "kit", "upstream")
 REGISTERED = re.compile(r"^[0-9a-f]{64}$")
 # macOS volumes that live in the boot disk's container: the internal disk again, not another one.
 SYSTEM_VOLUMES = frozenset((
@@ -22,6 +22,8 @@ SYSTEM_VOLUMES = frozenset((
 ))
 # SIGTERM as launchd reports it (-15), as wrapper binaries forward it (15), and as a shell reports a child it ended (143).
 TERM_EXITS = ("-15", "15", "143")
+# A disk row says "N GB without purgeable" when the plain figure is this many GB under the one it is judged on.
+PURGEABLE_NOTE_GB = 5
 
 
 @dataclass(frozen=True)
@@ -51,11 +53,14 @@ def evaluate(snapshot, config, now):
         rows.extend(_sync(name, host))
         rows.extend(_updates(name, host))
         rows.extend(_diskmap_access(name, host.get("diskmap_access")))
+        rows.extend(_agent_bin(name, host, now))
         rows.extend(_jobs(name, host, config, now, tz, registry, prefixes))
         rows.extend(_queue(name, host, now, tz))
+        rows.extend(_compute_queue(name, host, config, now))
         rows.extend(_thermal(name, host, config, now))
         rows.extend(_mail(name, host, config, now))
         rows.extend(_vpn_gateway(name, host.get("vpn_gateway")))
+    rows.extend(_colab(snapshot.get("colab"), config, now))
     rows.extend(_capacity(snapshot.get("capacity"), config, now, tz))
     rows.extend(_ai_usage(snapshot.get("ai_usage"), now))
     rows.extend(_agents(snapshot.get("board"), now))
@@ -204,7 +209,13 @@ def _disk_reading(name, disk, config, targets=None):
         warn_line = _floor(disk_cfg, name, drive)
         fail_line = warn_line * ratio
         lines = f"floor {_num(warn_line)} GB"
-    free = None if disk.get("free_bytes") is None else disk["free_bytes"] / 1e9
+    # Judged on what macOS can hand out (`free_important_bytes`: free plus what it purges on demand). A
+    # reading without it, from an older probe or a drive that is not the boot volume, is judged as before.
+    plain = None if disk.get("free_bytes") is None else disk["free_bytes"] / 1e9
+    important = disk.get("free_important_bytes")
+    free = plain if important is None else float(important) / 1e9
+    # Only a real difference is worth a word: a few GB between the two moves all the time.
+    purgeable = None if plain is None or free - plain <= PURGEABLE_NOTE_GB else plain
     trend = None if disk.get("trend_h24") is None else disk["trend_h24"] / 1e9
     free_status = "pass"
     if free is None:
@@ -231,11 +242,16 @@ def _disk_reading(name, disk, config, targets=None):
             datum = f"target {_num(warn_line)} GB"
         else:
             datum = f"floor {_num(fail_line if target else warn_line)} GB"
+    elif purgeable is not None and trend_status == "pass":
+        datum = f"{_gb(purgeable)} without purgeable"
     elif trend_text is not None:
         datum = trend_text
     else:
         datum = "no trend"
-    detail = f"free {value}; {lines}; {trend_text or 'no trend'}"
+    detail = f"free {value}"
+    if purgeable is not None:
+        detail += f" ({_gb(purgeable)} without purgeable)"
+    detail += f"; {lines}; {trend_text or 'no trend'}"
     if disk.get("alert"):
         detail = f"{detail}; {disk['alert']}"
     return _row(f"disk:{name}:{drive}", status, "disk", f"{name} {drive}", value, datum, detail)
@@ -278,6 +294,10 @@ def _backups(name, host, config, now):
         rows.append(_mac_setup(name, host["mac_setup"], now))
     if host.get("home_mirror") is not None:
         rows.extend(_home_mirror(name, host["home_mirror"], cfg, now))
+    if isinstance(host.get("ai_transcripts"), dict):
+        rows.append(_ai_transcripts(name, host["ai_transcripts"], now))
+    if isinstance(host.get("ai_transcripts_web"), dict):
+        rows.extend(_ai_transcripts_web(name, host["ai_transcripts_web"], now))
     if "drive_mirror_epoch" in host:
         rows.append(_stamp(
             f"backup:{name}:drive-mirror", f"{name} drive-mirror", host.get("drive_mirror_epoch"),
@@ -305,6 +325,32 @@ def _backups(name, host, config, now):
         detail = f"pending upload {pending}; {datum}; stall { _num(stall) } h"
         rows.append(_row(f"backup:{name}:icloud", status, "backup", f"{name} icloud", value, datum, detail))
     return rows
+
+
+def _agent_bin(name, host, now):
+    """One row per Mac: data agents retired (held 7 days in .agent-bin, cleared by launchd) and the owner's
+    Bin. Agents must never fill ~/.Trash (shared with iCloud; only the owner empties it), so a big Bin warns."""
+    if "agent_bin" not in host:
+        return []
+    s = host.get("agent_bin")
+    if not s:
+        label = site.SITE["agent_bin_purge_label"]
+        return [_row(f"disk:{name}:agent-bin", "warn", "disk", f"{name} agent bin", "none", "not installed",
+                     f"agent-bin has never run here: install bin/agent-bin and {label}")]
+    held, trash = int(s.get("held_bytes") or 0), int(s.get("trash_bytes") or 0)
+    last = s.get("last_purge_epoch")
+    age_h = None if not last else (now - int(last)) / 3600
+    status, problems = "pass", []
+    if trash > 5e9:
+        status = "warn"
+        problems.append(f"the owner's Bin holds {trash / 1e9:.1f} GB: an agent used `trash` for its own data; move it with agent-bin")
+    if age_h is not None and age_h > 48:
+        status = "warn"
+        problems.append(f"no purge for {_hours(age_h)}: check {site.SITE['agent_bin_purge_label']}")
+    value = f"{held / 1e9:.1f} GB"
+    datum = f"Bin {trash / 1e9:.1f} GB" if trash >= 1e8 else ("purged " + _hours(age_h) if age_h is not None else "never purged")
+    detail = "; ".join(problems) or f"{s.get('items', 0)} item(s) held {s.get('keep_days', 7)} days; owner's Bin {trash / 1e9:.1f} GB"
+    return [_row(f"disk:{name}:agent-bin", status, "disk", f"{name} agent bin", value, datum, detail)]
 
 
 def _sync(name, host):
@@ -595,6 +641,92 @@ def _queue(name, host, now, tz):
         )
         rows.append(_row(f"queue:{name}:{ident}", "fail", "job", f"{name} queue", "blocked", datum, detail))
     return rows
+
+
+def _compute_queue(name, host, config, now):
+    """24 h cumulative heavy-slot wait and live waiting depth on this Mac.
+
+    Warns when 24 h cumulative wait exceeds queue_wait_warn_min (default 120 min) or
+    live waiting exceeds queue_live_warn (default 5).
+    """
+    del now
+    hq = host.get("heavy_queue")
+    if not isinstance(hq, dict) or not hq:
+        return []
+    cfg = (config or {}).get("compute") or {}
+    allowed_hosts = [str(h).strip() for h in (cfg.get("queue_hosts") or []) if str(h).strip()]
+    if allowed_hosts and name not in allowed_hosts:
+        return []
+    try:
+        waited_s = max(0.0, float(hq.get("waited_s_24h") or 0))
+    except (TypeError, ValueError):
+        waited_s = 0.0
+    try:
+        live_waiting = max(0, int(hq.get("live_waiting") or 0))
+    except (TypeError, ValueError):
+        live_waiting = 0
+    jobs = _int(hq.get("jobs_24h"))
+    waited_jobs = _int(hq.get("waited_jobs_24h"))
+    try:
+        max_min = max(0.0, float(hq.get("max_waited_s_24h") or 0)) / 60.0
+    except (TypeError, ValueError):
+        max_min = 0.0
+    waited_min = waited_s / 60.0
+    warn_min = float(cfg.get("queue_wait_warn_min", 120))
+    warn_live = int(cfg.get("queue_live_warn", 5))
+    status = "warn" if (waited_min > warn_min or live_waiting > warn_live) else "pass"
+    value = _hours(waited_min / 60.0) if waited_min >= 60 else f"{int(round(waited_min))}m"
+    datum = f"{live_waiting} waiting"
+    detail = (
+        f"24h heavy-slot wait {waited_min:.0f} min ({waited_jobs}/{jobs} jobs, max {max_min:.0f}m); "
+        f"{live_waiting} live waiting (warn > {_num(warn_min)} min or > {warn_live} waiting)"
+    )
+    return [_row(f"compute:{name}:queue", status, "compute", f"{name} queue", value, datum, detail)]
+
+
+def _colab(colab, config, now):
+    """Included Colab compute unit balance and hourly burn rate alongside capacity rows."""
+    if not isinstance(colab, dict) or not colab:
+        return []
+    cfg = (config or {}).get("compute") or {}
+    stale_h = float(cfg.get("colab_stale_h", 6))
+    low_cu = float(cfg.get("colab_low_cu", 600))
+    balance = colab.get("balance_cu")
+    rate = colab.get("rate_per_hr")
+    active = colab.get("active_assignments")
+    checked = colab.get("checked_at")
+    error = str(colab.get("error") or "").strip()
+    if balance is None or isinstance(balance, bool):
+        return [_row("compute:colab", "warn", "compute", "colab", "unread", "usage", error or "colab usage unread")]
+    try:
+        balance = float(balance)
+    except (TypeError, ValueError):
+        return [_row("compute:colab", "warn", "compute", "colab", "unread", "usage", error or "colab usage unreadable")]
+    age_h = None
+    if isinstance(checked, (int, float)) and not isinstance(checked, bool):
+        age_h = (now - int(checked)) / 3600.0
+    stale = age_h is None or age_h > stale_h or age_h < -0.5
+    rate_str = (
+        f"{float(rate):.2f}/hr"
+        if isinstance(rate, (int, float)) and not isinstance(rate, bool)
+        else "idle"
+    )
+    bal_str = f"{balance:.1f} CU"
+    parts = [f"balance {balance:.2f} CU", f"rate {rate_str}"]
+    if isinstance(active, int) and not isinstance(active, bool):
+        parts.append(f"{active} active")
+    if low_cu > 0:
+        parts.append(f"floor {_num(low_cu)} CU")
+    if age_h is not None:
+        parts.append(f"checked {_hours(max(age_h, 0))} ago")
+    if error:
+        parts.append(f"last refresh failed: {error}")
+    detail = "; ".join(parts)
+    if stale:
+        return [_row("compute:colab", "warn", "compute", "colab", "stale", bal_str, detail)]
+    if low_cu > 0 and balance < low_cu:
+        return [_row("compute:colab", "warn", "compute", "colab", bal_str, rate_str, detail)]
+    return [_row("compute:colab", "pass", "compute", "colab", bal_str, rate_str, detail)]
 
 
 def _mail(name, host, config, now):
@@ -1635,6 +1767,65 @@ def _idrive_ingest(name, status, cfg, now):
         if status_word == "fail" and now - int(since) < seed_fail_h:
             status_word = "warn"   # a long run is under way; the stale success is not the last word
     return _row(key, status_word, "backup", label, row.value, row.datum, detail + used)
+
+
+def _ai_transcripts(name, status, now):
+    """This Mac's agent transcripts in the hub's append-only archive (bin/ai-transcripts, hourly).
+    The agents prune their own folders (Claude Code after 30 days), so a copy that stops is history
+    being lost: amber at 3 hours without a good copy, red at a day; a metered-link skip or a busy hub
+    disk is amber until then."""
+    key, label, state = f"backup:{name}:ai-transcripts", f"{name} AI transcripts", str(status.get("state") or "")
+    last = status.get("last_ok")
+    try:
+        age = None if not last else (now - datetime.strptime(last, "%Y-%m-%dT%H:%M:%SZ")
+                                     .replace(tzinfo=timezone.utc).timestamp()) / 3600
+    except (TypeError, ValueError):
+        age = None
+    if age is None:
+        return _row(key, "warn" if state.startswith(("deferred", "skipped")) else "fail", "backup", label,
+                    "none", "no good copy yet", state or "no run recorded")
+    word = "fail" if age >= 24 else "warn" if age >= 3 else "pass"
+    detail = f"last good copy {_hours(round(age, 1))} ago; {status.get('archive_total') or '?'} archived"
+    if not state.startswith("ok"):
+        detail += f"; last run: {state}"
+    return _row(key, word, "backup", label, _hours(round(age, 1)), "since good copy", detail)
+
+
+def _ai_transcripts_web(name, web, now):
+    """Web chat history (ChatGPT, claude.ai) leaves its service only as an emailed export whose link
+    expires in a day, so no job can finish it alone: `ai-transcripts web-request` asks, an agent files
+    the zip with `web-ingest`. Amber when the last archived export is over 35 days old or a requested
+    one has waited over a day for its link; red past 60 days."""
+    def age(stamp):
+        try:
+            return (now - datetime.strptime(stamp, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc).timestamp()) / 86400
+        except (TypeError, ValueError):
+            return None
+    rows = []
+    for svc, rec in sorted(web.items()):
+        if not isinstance(rec, dict):
+            continue
+        got, asked = age(rec.get("ingested")), age(rec.get("requested"))
+        # The service refused the automated request until the account holder confirms it is him.
+        blocked = age(rec.get("needs_owner"))
+        blocked = blocked if blocked is not None and (asked is None or blocked < asked) \
+            and (got is None or blocked < got) else None
+        key, label = f"backup:{name}:ai-web-{svc}", f"{name} {svc} chats"
+        waiting = asked is not None and (got is None or asked < got) and asked > 1
+        word = "fail" if got is None and asked is None or (got is not None and got > 60) else \
+               "warn" if got is None or got > 35 or waiting else "pass"
+        value = "none" if got is None else f"{round(got)} d"
+        detail = (f"last export archived {value} ago" if got is not None else "no export archived yet")
+        if blocked is not None:
+            word = "fail" if got is not None and got > 60 else "warn"
+            detail += (f"; {svc} wants the account holder to confirm identity before exporting: export it once "
+                       f"in the browser, an agent files the emailed zip with `ai-transcripts web-ingest {svc} ZIP`")
+        elif waiting:
+            detail += f"; requested {round(asked, 1)} d ago, link waiting in mail: `ai-transcripts web-ingest {svc} ZIP`"
+        elif got is None or got > 35:
+            detail += f"; run `ai-transcripts web-request {svc}`, then file the emailed zip with web-ingest"
+        rows.append(_row(key, word, "backup", label, value, "since export", detail))
+    return rows
 
 
 def _home_mirror(name, status, cfg, now):

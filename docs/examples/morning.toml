@@ -63,6 +63,15 @@ near_empty_pct = 10
 near_empty_jobs = 5
 stale_h = 3
 
+[compute]
+queue_wait_warn_min = 120
+queue_live_warn = 5
+# Defaults to `colab-run usage --json` when colab-run is installed; also accepts text output
+# containing "Current balance: <N> compute units" and "Usage rate: <R>/hr".
+# colab_usage_cmd = ["colab-run", "usage", "--json"]
+colab_cache_s = 3600
+colab_low_cu = 600
+
 [agents]
 stale_claim_h = 6
 unread_mail_h = 12

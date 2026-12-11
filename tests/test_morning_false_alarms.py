@@ -123,6 +123,39 @@ class DiskTargets(unittest.TestCase):
         self.assertIn("target 250 GB; floor 125 GB", self.row("primary", 200).detail)
         self.assertEqual(self.row("primary", 260).status, "pass")
 
+    def important(self, name, plain_gb, important_gb):
+        """The internal disk with both readings: what df shows, and what macOS can hand out on demand."""
+        disk = {"name": "internal", "free_bytes": plain_gb * 1e9, "free_important_bytes": important_gb * 1e9,
+                "trend_h24": 0}
+        snap = {"disk_targets": self.TARGETS, "hosts": {name: host(disks=[disk])}}
+        return rows(snap)[f"disk:{name}:internal"]
+
+    def test_a_disk_is_judged_on_what_macos_can_hand_out(self):
+        # 17 GB by df, 68 GB for important usage: room, not a floor breach, and both figures shown.
+        row = self.important("hub", 17, 68)
+        self.assertEqual((row.status, row.value, row.datum), ("pass", "68 GB", "17 GB without purgeable"))
+        self.assertTrue(row.detail.startswith("free 68 GB (17 GB without purgeable); target 60 GB; floor 40 GB; "),
+                        row.detail)
+
+    def test_without_the_second_figure_the_plain_one_is_judged_as_before(self):
+        self.assertEqual(self.row("hub", 17).status, "fail")
+
+    def test_a_few_gb_between_the_two_figures_is_not_worth_a_word(self):
+        row = self.important("hub", 58, 63)
+        self.assertEqual((row.status, row.value, row.datum), ("pass", "63 GB", "24h 0 GB"))
+        self.assertNotIn("purgeable", row.detail)
+
+    def test_short_even_counting_purgeable_room_names_the_line(self):
+        row = self.important("hub", 17, 30)
+        self.assertEqual((row.status, row.value, row.datum), ("fail", "30 GB", "floor 40 GB"))
+        self.assertIn("free 30 GB (17 GB without purgeable)", row.detail)
+
+    def test_a_falling_disk_keeps_its_trend_in_the_datum(self):
+        disk = {"name": "internal", "free_bytes": 17e9, "free_important_bytes": 68e9, "trend_h24": -30e9}
+        row = rows({"disk_targets": self.TARGETS, "hosts": {"hub": host(disks=[disk])}})["disk:hub:internal"]
+        self.assertEqual((row.status, row.datum), ("warn", "24h -30 GB"))
+        self.assertIn("(17 GB without purgeable)", row.detail)
+
     def test_a_mac_without_a_row_keeps_the_example_default(self):
         self.assertEqual(self.row("shared", 41).status, "pass")
         self.assertEqual(self.row("shared", 30).status, "warn")

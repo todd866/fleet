@@ -11,11 +11,20 @@ import plistlib
 import re
 import shutil
 import subprocess
+import sys
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
 import xml.parsers.expat
+
+try:
+    from fleet import diskfree
+except ImportError:  # pragma: no cover - standalone runpy/script invocation outside repo root
+    _repo = str(pathlib.Path(__file__).resolve().parents[2])
+    if _repo not in sys.path:
+        sys.path.insert(0, _repo)
+    from fleet import diskfree
 
 try:
     import tomllib
@@ -75,6 +84,7 @@ def _gather():
         "hdd_backup_epoch": _newest(HOME / ".local/state/hdd-backup", "last-success*"),
         "samples": _jsonl(HOME / ".local/state/machine-analytics" / f"{datetime.date.today().isoformat()}.jsonl", 400),
         "heavy": _jsonl(HOME / ".local/state/heavy-slot/jobs.jsonl", 200),
+        "heavy_queue": _heavy_queue(),
         "jobs": _jobs(),
         "mail": _mail(),
         "syncthing": _syncthing(),
@@ -97,12 +107,17 @@ def _gather():
         "data_map": _json(HOME / ".local/state/fleet/data-map/status.json"),
         # A laptop's copy of its home on the hub (home-mirror), where this Mac pushes one.
         "home_mirror": _json(HOME / ".local/state/home-mirror/status.json"),
+        # This Mac's AI agent transcripts copied into the hub's archive (bin/ai-transcripts, hourly).
+        "ai_transcripts": _json(HOME / ".local/state/ai-transcripts/status.json"),
+        "ai_transcripts_web": _json(HOME / ".local/state/ai-transcripts/web.json"),
         "offload_queue": _json(HOME / str(_site().get("offload_status_path") or ".local/state/offload/status.json")),
         # free-space-guard's last run on this Mac (storage/free-space-guard).
         "free_space_guard": _json(HOME / ".local/state/fleet/free-space-guard/status.json"),
         # mac-setup's last pass on this Mac: drift from the reference Mac's setup (bin/mac-setup).
         "mac_setup": _json(HOME / ".local/state/fleet/mac-setup/status.json"),
         "icloud": _icloud(),
+        # Agent-retired data held for 7 days, and the owner's Bin it must stay out of (bin/agent-bin).
+        "agent_bin": _json(HOME / ".local/state/fleet/agent-bin/status.json"),
         # Full Disk Access and the trees diskmap leaves unmeasured without it (diskmap summary).
         "diskmap_access": _diskmap_access(),
         "cool_c": _cool_target(),
@@ -123,14 +138,15 @@ def _disks():
         # with this probe's timestamp as current boot-volume free space.
         internal = next((row for row in rows if row["name"] == "internal"), None)
         try:
-            free = shutil.disk_usage(HOME).free
+            # `free` as df reports it, and `free_important` as macOS does: the same plus what it purges on demand.
+            free, important = diskfree.free_bytes(HOME)
         except OSError:
             rows = [row for row in rows if row["name"] != "internal"]
         else:
             if internal is None:
                 internal = {"name": "internal", "volume_uuids": [], "trend_h24": None, "alert": None}
                 rows.append(internal)
-            internal.update(free_bytes=free, mounted=True, last_seen=int(time.time()))
+            internal.update(free_bytes=free, free_important_bytes=important, mounted=True, last_seen=int(time.time()))
         return rows
     mounts = _mounted_volumes()
     drives = _json(_drives_path()) or {}
@@ -222,17 +238,11 @@ def disks_from_mounts(drives_doc, mounts, now):
                 matched.append((vol, mount))
         if not matched:
             continue
-        if drive["shared"]:
-            free = max(int(mount.get("free_bytes") or 0) for _, mount in matched)
-        else:
-            free = 0
-            for vol, mount in matched:
-                if vol["bundle"]:
-                    continue
-                free += int(mount.get("free_bytes") or 0)
+        important = _pooled_free(drive, matched, "free_important_bytes")
         rows.append({
             "name": drive["name"],
-            "free_bytes": free,
+            "free_bytes": _pooled_free(drive, matched, "free_bytes"),
+            **({"free_important_bytes": important} if any("free_important_bytes" in mount for _, mount in matched) else {}),
             "trend_h24": None,
             "alert": None,
             "mounted": True,
@@ -249,6 +259,7 @@ def disks_from_mounts(drives_doc, mounts, now):
         rows.append({
             "name": name,
             "free_bytes": mount.get("free_bytes"),
+            **({"free_important_bytes": mount["free_important_bytes"]} if "free_important_bytes" in mount else {}),
             "trend_h24": None,
             "alert": None,
             "mounted": True,
@@ -256,6 +267,13 @@ def disks_from_mounts(drives_doc, mounts, now):
             "last_seen": int(now),
         })
     return rows
+
+
+def _pooled_free(drive, matched, key):
+    """One free figure for a drive from its volumes' `key` readings (missing readings count as 0)."""
+    if drive["shared"]:
+        return max(int(mount.get(key) or 0) for _, mount in matched)
+    return sum(int(mount.get(key) or 0) for vol, mount in matched if not vol["bundle"])
 
 
 def _mounted_volumes():
@@ -295,19 +313,28 @@ def _is_readonly_disk_image(info):
 
 def _mount_row(path, name, internal):
     try:
-        usage = shutil.disk_usage(path)
+        if internal:
+            # Purgeable space is the boot volume's, so only that volume is asked for the second figure.
+            free, important = diskfree.free_bytes(path)
+            total = shutil.disk_usage(path).total
+        else:
+            usage = shutil.disk_usage(path)
+            free, total = usage.free, usage.total
     except OSError:
         return None
     info = _diskutil(path)
     if not internal and _is_readonly_disk_image(info):
         return None
-    return {
+    row = {
         "name": name,
         "uuid": info.get("VolumeUUID") or "",
-        "free_bytes": usage.free,
-        "total_bytes": usage.total,
+        "free_bytes": free,
+        "total_bytes": total,
         "internal": internal,
     }
+    if internal:
+        row["free_important_bytes"] = important
+    return row
 
 
 def _diskutil(path):
@@ -706,6 +733,71 @@ def _cool_target():
     except (OSError, IndexError, ValueError):
         return None
     return value if value > 0 else None
+
+
+def _heavy_queue(home=None, now=None, pid_alive=None):
+    """24 h cumulative heavy-slot wait from jobs.jsonl plus live waiting count from queue/*.json."""
+    if home is not None:
+        folder = pathlib.Path(home) / ".local/state/heavy-slot"
+    else:
+        folder = pathlib.Path(os.environ.get("HEAVY_SLOT_DIR") or (HOME / ".local/state/heavy-slot"))
+    jobs_path = folder / "jobs.jsonl"
+    queue_dir = folder / "queue"
+    if not jobs_path.is_file() and not queue_dir.is_dir():
+        return None
+    now_ts = int(now if now is not None else time.time())
+    cutoff = now_ts - 86400
+    ceiling = now_ts + 300
+    waited_s = 0.0
+    jobs_24h = 0
+    waited_jobs_24h = 0
+    max_waited_s = 0.0
+    if jobs_path.is_file():
+        for row in _jsonl(jobs_path, 5000):
+            if not isinstance(row, dict):
+                continue
+            ts = row.get("end")
+            if ts is None:
+                ts = row.get("start")
+            if isinstance(ts, bool) or not isinstance(ts, (int, float)):
+                continue
+            if ts < cutoff or ts > ceiling:
+                continue
+            raw_wait = row.get("waited")
+            try:
+                waited = max(0.0, float(raw_wait or 0))
+            except (TypeError, ValueError):
+                waited = 0.0
+            jobs_24h += 1
+            waited_s += waited
+            if waited > 0:
+                waited_jobs_24h += 1
+            if waited > max_waited_s:
+                max_waited_s = waited
+    alive = pid_alive or _pid_alive
+    live_waiting = 0
+    if queue_dir.is_dir():
+        try:
+            entries = sorted(queue_dir.glob("*.json"))
+        except OSError:
+            entries = []
+        for entry in entries:
+            item = _json(entry)
+            if not isinstance(item, dict) or item.get("state") != "waiting":
+                continue
+            pid = item.get("pid")
+            if isinstance(pid, bool) or not isinstance(pid, int) or pid <= 0:
+                continue
+            if alive(pid):
+                live_waiting += 1
+    return {
+        "waited_s_24h": round(waited_s, 1),
+        "jobs_24h": jobs_24h,
+        "waited_jobs_24h": waited_jobs_24h,
+        "max_waited_s_24h": round(max_waited_s, 1),
+        "live_waiting": live_waiting,
+        "observed_at": now_ts,
+    }
 
 
 def _queue():

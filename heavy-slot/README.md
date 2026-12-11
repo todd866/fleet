@@ -12,6 +12,7 @@ Install from this repo: `cargo install --path heavy-slot` (binary name `heavy-sl
 | `heavy-slot -- COMMAND …` | Wait for a slot, run `COMMAND` with its arguments, exit with the command’s status. |
 | `heavy-slot COMMAND …` | Same as above; the `--` separator is optional. |
 | `heavy-slot --now -- COMMAND …` | The owner asked for this job to run here, now, at full speed (see below). |
+| `heavy-slot --colab-ok -- COMMAND …` | Explicitly opt this job in for Colab routing even if `[auto] enabled = false` in `colab.toml` (also `HEAVY_SLOT_COLAB_OK=1`). With `[auto] enabled = true` (default), eligible jobs route to Colab automatically and execute via `colab-run auto -- COMMAND …`. |
 | `heavy-slot workers` | Print how many parallel workers suit this Mac now (reason on stderr). |
 | `heavy-slot help` | Print usage. An unknown option is a usage error (exit 2), not a command to run. |
 | `heavy-slot release PID` | Ask holder `PID` (as shown by `status`) to give its slot back now; its job keeps running. Exit 0 once the slot is free, 1 if `PID` holds no slot or is not this binary. |
@@ -71,6 +72,10 @@ free its slot: under launchd, the job's process group dies with it (5 Nov 2026, 
 | `HEAVY_SLOT_LABEL` | Basename of current working directory | Shown in `status` and `jobs.jsonl`. |
 | `HEAVY_SLOT_LOCAL` | unset | If `1`, skip the offload check (run here even when `offload-target` would send work away). |
 | `HEAVY_SLOT_NOW` | unset | If `1`, same as `--now`. |
+| `HEAVY_SLOT_COLAB_OK` | unset | If `1`, same as `--colab-ok` (explicit opt-in for Colab routing). |
+| `HEAVY_SLOT_EST_MIN` | unset | Expected job duration in minutes; exceeding `[routing] est_min_threshold` triggers Colab routing for eligible jobs. |
+| `OFFLOAD_TARGET` | `~/.local/bin/offload-target` | Override path to `offload-target` binary (used in tests or staged checkouts). |
+| `COLAB_RUN` | `~/.local/bin/colab-run` | Override path to `colab-run` binary when executing Colab-routed jobs via `colab-run auto`. |
 | `HEAVY_SLOT_WORKERS` | set for the job | Parallel workers that suit this Mac now; a value set by the caller is kept. |
 | `FOCUS_GUARD` | `~/.local/bin/focus-guard` | The program `--now` asks for an exemption (tests point it at a stand-in). |
 | `HEAVY_SLOT_IDLE_SECS` | `600` | A running job under 1% CPU for this long gives its slot back (`0` disables). |
@@ -96,10 +101,12 @@ All paths are under `HEAVY_SLOT_DIR` unless overridden.
 ### `jobs.jsonl` line shape
 
 ```json
-{"start":UNIX,"end":UNIX,"waited":SECONDS,"slot":N,"label":"…","rc":INT,"maxrss_mb":INT|null,"cmd":"… "}
+{"start":UNIX,"end":UNIX,"waited":SECONDS,"slot":N,"label":"…","rc":INT,"maxrss_mb":INT|null,"tree_rss_mb":INT|null,"cmd":"… "}
 ```
 
-`cmd` is the command line plus a trailing space, truncated to 300 bytes. `maxrss_mb` is the child process peak RSS from `wait4` (may differ slightly from the bash version’s `/usr/bin/time -l` measurement).
+`cmd` is the command line plus a trailing space, truncated to 300 bytes. `maxrss_mb` is the child process peak RSS from `wait4` (may differ slightly from the bash version’s `/usr/bin/time -l` measurement). `tree_rss_mb` (from 11 Dec 2026) is the peak summed RSS of the whole process tree, sampled with `ps` every 2 s from the job's start until it is reaped: `maxrss_mb` counts the top process alone, so a job with eight workers at 2.7 GB each read 2,783 MB while it held about 22 GB. It is `null` for a job too short to sample, and absent from lines written before it existed.
+
+`offload-target` reads this file to predict a job's size: the same command signature's median `end - start` and `tree_rss_mb` (else `maxrss_mb`) decide whether the job is big enough for Colab whatever the Mac is doing (`docs/colab-lane.md`).
 
 ## Exit codes
 
