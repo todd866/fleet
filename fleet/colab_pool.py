@@ -44,6 +44,7 @@ from pathlib import Path
 import re
 import subprocess
 import sys
+import tarfile
 import time
 import uuid
 from typing import Any, Callable, Mapping, Sequence, TextIO
@@ -53,10 +54,17 @@ from fleet.colab import (
     ColabCLI,
     ColabConfig,
     ColabError,
+    CmdResult,
+    JobSpec,
     UsageInfo,
     cli_detail,
     redact_url_queries,
     _atomic_write_json,
+    _fetch_job_locked,
+    _job_lock,
+    _job_template,
+    list_jobs,
+    load_manifest,
     append_ledger,
     load_ledger,
     parse_sessions_output,
@@ -72,6 +80,7 @@ START_S = 120  # Runtime assignment; boot plus cache restore measured ~96 s (11 
 CACHE_RESTORE_S = 600
 CACHE_BUILD_S = 3600  # A first Lean cache build can take 50 minutes.
 TICK_ARCHIVE_S = 120  # Shared by every stop-time archive in a tick.
+TICK_FETCH_S = 120  # Shared by all finished submissions in a tick.
 WATCH_SLICE_S = 900
 REMOTE_ROOT = "/content/pool"
 POOL_DIRNAME = "pool"
@@ -144,6 +153,13 @@ def _lock_path(cfg: ColabConfig, session_id: str) -> Path:
     return pool_dir(cfg) / "locks" / f"{session_id}.lock"
 
 
+def _lease_owner(path: Path) -> str:
+    try:
+        return path.read_text(encoding="utf-8").strip()
+    except FileNotFoundError:
+        return ""
+
+
 def _try_lock(file: TextIO) -> bool:
     try:
         fcntl.flock(file, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -169,19 +185,24 @@ def _lock_free(cfg: ColabConfig, session_id: str) -> bool:
     path = _lock_path(cfg, session_id)
     try:
         raw = path.read_text(encoding="utf-8")
-    except OSError:
+    except FileNotFoundError:
         return True
+    except OSError:
+        return False
+    if not raw.strip():
+        # claim_session has created the file and may still be writing its owner.
+        try:
+            if time.time() - path.stat().st_mtime < 5:
+                return False
+        except FileNotFoundError:
+            return True
+    if raw.startswith("submit "):
+        return False  # A submission outlives the local process that launched it.
     try:
         pid = int(raw.split()[0])
     except (IndexError, ValueError):
         pid = None
-    if _pid_alive(pid):
-        return False
-    try:
-        os.unlink(path)
-    except OSError:
-        pass
-    return True
+    return not _pid_alive(pid)
 
 
 # --- the cache ---
@@ -447,6 +468,8 @@ def heartbeat(
             _stop_session(cfg, cli, session_id, rec, usage, "reclaimed by Colab", reclaimed=True)
             notes.append(f"{session_id} was reclaimed by Colab and is closed in the ledger")
             continue
+        if not _lock_free(cfg, session_id):
+            continue
         if age >= cfg.pool_max_age_min:
             reason = f"recycled at {age:.0f} min (limit {cfg.pool_max_age_min:.0f})"
             stopped = _stop_session(cfg, cli, session_id, rec, usage, reason, archive_deadline=archive_deadline)
@@ -486,6 +509,7 @@ class Claim:
     rec: dict[str, Any]
     state: dict[str, Any]
     lock: Path
+    owner: str
 
     def save(self, cfg: ColabConfig) -> None:
         # A tick may have provisioned another slot while this job was running.
@@ -517,27 +541,44 @@ def free_session(cfg: ColabConfig, *, now: dt.datetime | None = None) -> dict[st
 def claim_session(cfg: ColabConfig, state: Mapping[str, Any] | None = None, *, now: dt.datetime | None = None) -> Claim | None:
     """Take a free session for one job, or None when none is free."""
     now = now or _utcnow()
-    state = dict(state) if state is not None else load_state(cfg)
-    for session_id, rec in sorted(state["sessions"].items()):
-        if rec.get("state") != "up" or _minutes(rec.get("created_at"), now) >= cfg.pool_max_age_min:
-            continue
-        lock = _lock_path(cfg, session_id)
-        try:
-            lock.parent.mkdir(parents=True, exist_ok=True)
-            fd = os.open(lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o644)
-        except FileExistsError:
-            continue
-        except OSError:
+    directory = pool_dir(cfg)
+    directory.mkdir(parents=True, exist_ok=True)
+    with (directory / "tick.lock").open("a") as guard:
+        if not _try_lock(guard):
             return None
-        with os.fdopen(fd, "w", encoding="utf-8") as fh:
-            fh.write(f"{os.getpid()} {now.isoformat(timespec='seconds')}\n")
-        return Claim(session_id, rec, state, lock)
-    return None
+        state = dict(state) if state is not None else load_state(cfg)
+        for session_id, rec in sorted(state["sessions"].items()):
+            if rec.get("state") != "up" or _minutes(rec.get("created_at"), now) >= cfg.pool_max_age_min:
+                continue
+            lock = _lock_path(cfg, session_id)
+            try:
+                lock.parent.mkdir(parents=True, exist_ok=True)
+                if not _lock_free(cfg, session_id):
+                    continue
+                # Only acquire/reap under tick.lock. Read-only routing probes never unlink a lease.
+                lock.unlink(missing_ok=True)
+                fd = os.open(lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o644)
+            except FileExistsError:
+                continue
+            except OSError:
+                return None
+            owner = f"{os.getpid()} {uuid.uuid4().hex}"
+            try:
+                with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                    fh.write(owner + "\n")
+            except BaseException:
+                lock.unlink(missing_ok=True)
+                raise
+            return Claim(session_id, rec, state, lock, owner)
+        return None
 
 
 def release(claim: Claim) -> None:
     try:
-        os.unlink(claim.lock)
+        with (claim.lock.parent.parent / "tick.lock").open("a") as guard:
+            fcntl.flock(guard, fcntl.LOCK_EX)
+            if _lease_owner(claim.lock) == claim.owner:
+                claim.lock.unlink()
     except OSError:
         pass
 
@@ -1507,6 +1548,136 @@ def _close_dead(
     return notes
 
 
+_SUBMIT_EXIT_PROBE = """
+import os
+path = JOB_ROOT + "/out/exit_code"
+if os.path.isfile(path):
+    with open(path) as marker:
+        print("SUBMIT_EXIT", int(marker.read()), int(os.stat(path).st_mtime))
+elif not os.path.exists(JOB_ROOT + "/out/pid"):
+    print("SUBMIT_NO_PID")
+"""
+
+
+def _collect_submissions(
+    cfg: ColabConfig, cli: ColabCLI, now: dt.datetime, usage: UsageInfo | None, archive_deadline: float,
+) -> tuple[list[str], set[str]]:
+    """Called under tick.lock. Skip jobs a submitter, fetcher or watcher is updating."""
+    deadline = time.monotonic() + TICK_FETCH_S
+    notes = []
+    finished_sessions: set[str] = set()
+    pending = []
+    leases = {p.stem: _lease_owner(p) for p in (pool_dir(cfg) / "locks").glob("*.lock")}
+    for m in list_jobs(cfg.state_dir):
+        if not m.get("pool_token"):
+            continue
+        if not m.get("pool_released_at"):
+            pending.append(m)
+        elif leases.get(m["session"]) == "submit " + m["pool_token"]:
+            # Recover a release interrupted after committing the manifest but before unlink.
+            _drop_lock(cfg, m["session"])
+    # Give a deferred job its turn before retrying one that consumed the last tick.
+    for snapshot in sorted(pending, key=lambda m: m.get("pool_fetch_attempt_at", "")):
+        job = snapshot["job_id"]
+        with _job_lock(cfg, job) as lock:
+            if not _try_lock(lock):
+                continue
+            manifest = load_manifest(cfg.state_dir, job)
+            if manifest.get("pool_token") != snapshot["pool_token"] or manifest.get("pool_released_at"):
+                continue
+            session = manifest["session"]
+            owned = _lease_owner(_lock_path(cfg, session)) == "submit " + manifest["pool_token"]
+            rec = load_state(cfg)["sessions"].get(session, {})
+            if not owned or rec.get("state") in (None, "dead", "down"):
+                _mark_submit_lost(cfg, manifest, owned)
+                notes.append(f"{job}: session lost")
+            elif rec["state"] == "up":
+                _collect_submission(cfg, cli, manifest, now, usage, deadline, archive_deadline, notes, finished_sessions)
+    return notes, finished_sessions
+
+
+def _mark_submit_lost(cfg: ColabConfig, manifest: dict[str, Any], owned: bool) -> None:
+    job, session = manifest["job_id"], manifest["session"]
+    manifest.update(status="session_lost", pool_released_at=utc_now_iso())
+    save_manifest(cfg.state_dir, job, manifest)
+    append_ledger(cfg.state_dir, {"event": "session_lost", "pool": True, "job": job, "session": session})
+    if owned:
+        _drop_lock(cfg, session)
+
+
+def confirm_submit_lost(cfg: ColabConfig, cli: ColabCLI, manifest: dict[str, Any]) -> bool:
+    """A resume can replace an active lease only after its session is confirmed gone."""
+    session = manifest["session"]
+    with (pool_dir(cfg) / "tick.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        owned = _lease_owner(_lock_path(cfg, session)) == "submit " + manifest["pool_token"]
+        if owned:
+            if _alive(cli, session) is not False:
+                return False
+            state = load_state(cfg)
+            rec = state["sessions"].get(session)
+            if rec:
+                _stop_session(cfg, cli, session, rec, record_usage_quiet(cfg, cli), "reclaimed by Colab", reclaimed=True)
+                save_state(cfg, state)
+        _mark_submit_lost(cfg, manifest, owned)
+        return True
+
+
+def _collect_submission(
+    cfg: ColabConfig, cli: ColabCLI, manifest: dict[str, Any], now: dt.datetime, usage: UsageInfo | None,
+    deadline: float, archive_deadline: float, notes: list[str], finished_sessions: set[str],
+) -> None:
+    job, session = manifest["job_id"], manifest["session"]
+    try:
+        probe = cli.exec_code(session, _job_template(_SUBMIT_EXIT_PROBE, manifest),
+                              timeout=PROBE_S, hard_timeout=PROBE_S)
+        output = probe.stdout if not probe.returncode and not probe.timed_out else ""
+    except (ColabError, OSError):
+        output = ""
+    if manifest["status"] == "launching" and "SUBMIT_NO_PID" in output.splitlines():
+        # No local submitter holds the job lock. Fence a possibly dispatched launch.
+        manifest["status"] = "failed"
+        try:
+            _finish_pool_submit_locked(cfg, cli, manifest, completed=False, usage=usage,
+                                       archive_deadline=archive_deadline)
+        except ColabError as exc:
+            notes.append(str(exc))  # The stopping session is retried next tick.
+        return
+    match = re.search(r"^SUBMIT_EXIT (-?[0-9]{1,10}) ([0-9]{1,12})$", output, re.MULTILINE)
+    if match:
+        rc, finished_epoch = map(int, match.groups())
+    elif manifest.get("pool_finished_epoch") is not None:
+        rc, finished_epoch = manifest["exit_code"], manifest["pool_finished_epoch"]
+    else:
+        return
+    finished_sessions.add(session)
+    if manifest.get("pool_finished_epoch") != finished_epoch:
+        manifest.update(exit_code=rc, pool_finished_epoch=finished_epoch)
+        save_manifest(cfg.state_dir, job, manifest)
+    remaining = deadline - time.monotonic()
+    expired = now.timestamp() - finished_epoch >= 3600
+    if remaining >= 1:
+        try:
+            _fetch_job_locked(job, cfg, cli, remaining, remaining,
+                              tick_deadline=deadline, tick_usage=usage)
+        except (ColabError, OSError, EOFError, tarfile.TarError) as exc:
+            manifest["pool_fetch_attempt_at"] = now.isoformat()
+            manifest["pool_fetch_failures"] = manifest.get("pool_fetch_failures", 0) + 1
+            manifest["pool_fetch_error"] = redact_url_queries(str(exc))[:300]
+            notes.append(f"{job}: collection failed: {manifest['pool_fetch_error']}")
+        else:
+            notes.append(f"{job}: outputs collected")
+            return
+    elif not expired or not manifest.get("pool_fetch_failures"):
+        return
+    if expired or manifest.get("pool_fetch_failures", 0) >= 3:
+        manifest["status"] = "finished-unfetched"
+        _finish_pool_submit_locked(cfg, cli, manifest, completed=True, usage=usage)
+        notes.append(f"{job}: outputs left uncollected")
+    else:
+        save_manifest(cfg.state_dir, job, manifest)
+
+
 def _run_heavy_status() -> str:
     try:
         proc = subprocess.run(
@@ -1602,10 +1773,13 @@ def pool_tick(
     usage = record_usage_quiet(cfg, cli)
     notes = _close_dead(cfg, cli, state, usage, now)
     save_state(cfg, state)
+    collected, finished_sessions = _collect_submissions(cfg, cli, now, usage, archive_deadline)
+    notes.extend(collected)
+    state = load_state(cfg)
 
     running = 0
     for sid, rec in _live_sessions(state):
-        if rec.get("state") == "up" and not _lock_free(cfg, sid):
+        if rec.get("state") == "up" and sid not in finished_sessions and not _lock_free(cfg, sid):
             running += 1
     demand_now = bool(routes) or running > 0 or heavy_demand
     demand_reasons: list[str] = []
@@ -1895,7 +2069,7 @@ print(f"built key={{CFG['archive'].rsplit('/', 1)[-1]}} seconds={{time.time() - 
 '''
 
 POOL_APPLY_AND_LAUNCH = r'''
-import json, os, shutil, subprocess, sys, tarfile
+import json, os, shutil, subprocess, sys, tarfile, time
 CFG = json.loads({cfg_json!r})
 SUP_SRC = {sup_src!r}
 
@@ -1929,10 +2103,31 @@ for rel in CFG.get("removed", []):
         os.unlink(path)
         removed += 1
 
-cfg_path = os.path.join(out_dir, "auto_cfg.json")
+if CFG.get("submit_root"):
+    # Each submission keeps its own artifacts. Legacy commands may address /content/out,
+    # /content/work and /content/checkpoints directly while they hold the session.
+    base = CFG["submit_root"]
+    ckpt = os.path.join(base, "checkpoints")
+    os.makedirs(ckpt, exist_ok=True)
+    for name in ("work", "out", "checkpoints"):
+        alias = os.path.join("/content", name)
+        if os.path.islink(alias):
+            os.unlink(alias)
+        os.symlink(os.path.join(base, name), alias)
+    cached = CFG.get("cached_build")
+    dest = os.path.join(tree, ".lake", "build")
+    if cached and not os.path.lexists(dest):
+        os.makedirs(cached, exist_ok=True)
+        os.makedirs(os.path.dirname(dest), exist_ok=True)
+        os.symlink(cached, dest)
+    with open(os.path.join(out_dir, ".meta.json"), "w", encoding="utf-8") as fh:
+        json.dump(dict(job_id=CFG["job"]["job_id"], checkpoint_dir=ckpt, drive_out_dir="", started_at=time.time()), fh)
+
+control_dir = CFG.get("submit_root") or out_dir
+cfg_path = os.path.join(control_dir, "auto_cfg.json")
 with open(cfg_path, "w", encoding="utf-8") as fh:
     json.dump(CFG["job"], fh)
-sup_path = os.path.join(out_dir, "supervisor.py")
+sup_path = os.path.join(control_dir, "supervisor.py")
 with open(sup_path, "w", encoding="utf-8") as fh:
     fh.write(SUP_SRC)
 for stale in ("exit_code", ".watch_offset", "run.log"):
@@ -1951,6 +2146,176 @@ with open(os.path.join(out_dir, "pid"), "w", encoding="utf-8") as pf:
     pf.write(str(sup.pid))
 print(f"started pid={{sup.pid}} removed={{removed}}")
 '''
+
+
+def _require_live_claim(cfg: ColabConfig, cli: ColabCLI, claim: Claim) -> None:
+    alive = _alive(cli, claim.session_id)
+    if alive is None:
+        raise PoolUnavailable(f"could not confirm liveness of {claim.session_id}")
+    if not alive:
+        claim.rec.update(state="dead", note="reclaimed by Colab before a job started")
+        claim.save(cfg)
+        raise PoolUnavailable(f"{claim.session_id} was reclaimed before the job started")
+
+
+def _pool_packages(
+    cfg: ColabConfig, cli: ColabCLI, rec: dict[str, Any], git_root: Path | None,
+) -> tuple[str | None, str | None]:
+    spec = cache_spec(git_root) if git_root is not None else None
+    staged = None
+    if spec is not None and spec["lean"]:
+        entry = rec.get("cache", {}).get(spec["key"])
+        if entry is None or entry.get("built"):
+            # A freshly built archive has not been extracted to the staging directory yet.
+            try:
+                _restore_key(cfg, cli, rec, spec)
+            except ColabError as exc:
+                raise PoolUnavailable(str(exc)) from exc
+            entry = rec.get("cache", {}).get(spec["key"])
+        if entry is None or entry.get("built"):
+            raise PoolUnavailable(f"cache {spec['key']} is not in Drive yet; `colab-run pool up` builds it")
+        staged = entry.get("staged")
+    return staged, spec["key"] if spec else None
+
+
+def _launch_pool_command(cli: ColabCLI, session: str, payload: dict[str, Any]) -> CmdResult:
+    from fleet.colab_auto import REMOTE_AUTO_SUPERVISOR_SRC
+
+    launch = POOL_APPLY_AND_LAUNCH.format(cfg_json=json.dumps(payload), sup_src=REMOTE_AUTO_SUPERVISOR_SRC)
+    result = cli.exec_code(session, launch, timeout=600)
+    if result.returncode or "started pid=" not in result.stdout:
+        raise ColabError(f"remote launch failed on {session!r}: {cli_detail(result, 200)}")
+    return result
+
+
+def try_submit_on_pool(
+    spec: JobSpec, cfg: ColabConfig, cli: ColabCLI, tar_path: Path, manifest: dict[str, Any], err: Any,
+) -> CmdResult | None:
+    """Launch submit's already validated bundle. The job owns the claim across CLI calls."""
+    from fleet.colab_auto import _claim_pool, classify_explicit_job
+
+    if free_session(cfg) is None:
+        return None
+    cwd = (spec.source_dir or Path.cwd()).resolve()
+    env, elig = classify_explicit_job(spec.command, cwd, cfg)
+    if not elig.eligible:
+        return None
+    claim = _claim_pool(cfg, spec.command, cwd, env)
+    if claim is None:
+        return None
+    reserved = False
+    try:
+        token = uuid.uuid4().hex
+        root = f"{REMOTE_ROOT}/submit/{token}"
+        _require_live_claim(cfg, cli, claim)
+        staged, key = _pool_packages(cfg, cli, claim.rec, cwd)
+        repo_id = repo_id_of(cwd)
+        if staged:
+            # A restored cache may predate the first source sync. Register its build
+            # tree for the usual stop-time archive without claiming the sources match.
+            claim.rec.setdefault("repos", {}).setdefault(repo_id, {"root": str(cwd), "apply_ok": False})
+        claim.save(cfg)
+        delta = root + "/job.tar.gz"
+        uploaded = cli.upload(claim.session_id, str(tar_path), delta)
+        if uploaded.returncode:
+            raise PoolUnavailable(f"upload to {claim.session_id!r} failed: {cli_detail(uploaded, 200)}")
+        # Transfer ownership before launch. If the transport drops after dispatch we
+        # must neither replay the command on a fresh session nor lease this one again.
+        with (pool_dir(cfg) / "tick.lock").open("a") as guard:
+            fcntl.flock(guard, fcntl.LOCK_EX)
+            if _lease_owner(claim.lock) != claim.owner:
+                raise PoolUnavailable("warm session was reclaimed before launch")
+            manifest.update(session=claim.session_id, pool=True, pool_token=token, status="launching")
+            save_manifest(cfg.state_dir, spec.job_id, manifest)
+            tmp = claim.lock.with_suffix(".tmp")
+            tmp.write_text(f"submit {token}\n", encoding="utf-8")
+            os.replace(tmp, claim.lock)
+            reserved = True
+        job = {
+            "job_id": spec.job_id,
+            "cmd": list(spec.command),
+            "work_root": root + "/work",
+            "out_dir": root + "/out",
+            "submit_root": root,
+            "env_overrides": {
+                "COLAB_RUN_OUT": "/content/out",
+                "COLAB_RUN_CHECKPOINT_DIR": "/content/checkpoints",
+                "COLAB_RUN_RESUME": "0",
+            },
+        }
+        payload = {
+            "work_root": job["work_root"], "out_dir": job["out_dir"], "submit_root": root,
+            "removed": [], "delta": delta, "staged_packages": staged, "cache_key": key,
+            "cached_build": f"{REMOTE_ROOT}/work/{repo_id}/.lake/build" if staged else None,
+            "job": job,
+        }
+        return _launch_pool_command(cli, claim.session_id, payload)
+    except BaseException as exc:
+        if reserved:
+            # Retire an ambiguous launch before freeing its lease. Never run the command twice.
+            manifest["status"] = "failed"
+            finish_pool_submit(cfg, cli, manifest, completed=False)
+            if not isinstance(exc, Exception):
+                raise
+            raise ColabError(f"could not confirm launch of {spec.job_id!r} on {claim.session_id}: {exc}") from exc
+        if manifest.get("pool_token") or not isinstance(exc, (ColabError, OSError)):
+            raise
+        print(f"colab-run: {exc}; taking a one-shot session instead", file=err, flush=True)
+        return None
+    finally:
+        if not reserved:
+            release(claim)
+
+
+def finish_pool_submit(
+    cfg: ColabConfig, cli: ColabCLI, manifest: dict[str, Any], *, completed: bool,
+) -> CmdResult:
+    """Return only this submission's lease. An unfinished job needs its runtime stopped."""
+    if manifest.get("pool_released_at"):
+        return CmdResult(0, "session already released", "")
+    with (pool_dir(cfg) / "tick.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        return _finish_pool_submit_locked(cfg, cli, manifest, completed=completed, usage=record_usage_quiet(cfg, cli))
+
+
+def _finish_pool_submit_locked(
+    cfg: ColabConfig, cli: ColabCLI, manifest: dict[str, Any], *, completed: bool, usage: UsageInfo | None,
+    archive_deadline: float | None = None,
+) -> CmdResult:
+    session = manifest["session"]
+    lock_path = _lock_path(cfg, session)
+    if _lease_owner(lock_path) != "submit " + manifest["pool_token"]:
+        return CmdResult(0, "session already released", "")
+    state = load_state(cfg)
+    rec = state["sessions"][session]
+    before = manifest.get("attempt_balance_start_cu")
+    after = usage.balance_cu if usage else None
+    cost = round(max(0.0, before - after), 4) if before is not None and after is not None else 0.0
+    rec["jobs"] = int(rec.get("jobs", 0)) + 1
+    rec["last_job_at"] = utc_now_iso()
+    rec["cu_jobs"] = round(float(rec.get("cu_jobs") or 0.0) + cost, 4)
+    if completed:
+        _record_session_cu(cfg, rec, usage, "pool_heartbeat", "job end", _utcnow())
+    elif not _stop_session(cfg, cli, session, rec, usage, "submitted job stopped", archive_deadline=archive_deadline):
+        rec["cu_jobs"] -= cost
+        rec["jobs"] -= 1
+        save_state(cfg, state)
+        raise ColabError(f"could not stop submitted job on {session!r}")
+    manifest.update(pool_released_at=utc_now_iso(), balance_end_cu=after, cu_spent=cost)
+    if completed and manifest["status"] != "finished-unfetched":
+        manifest["status"] = "finished" if manifest["exit_code"] == 0 else "failed"
+    elif not completed and manifest["status"] != "failed":
+        manifest["status"] = "stopped"
+    append_ledger(cfg.state_dir, {
+        "event": "pool_job", "pool": True, "reason": "submit", "gpu": DEFAULT_GPU,
+        "session": session, "job": manifest["job_id"], "exit_code": manifest.get("exit_code"),
+        "status": manifest["status"], "finished": completed, "balance": after, "cu_spent": cost,
+    })
+    save_state(cfg, state)
+    save_manifest(cfg.state_dir, manifest["job_id"], manifest)
+    if completed:
+        _drop_lock(cfg, session)
+    return CmdResult(0, "session released", "")
 
 
 def run_pool_job(
@@ -1978,7 +2343,6 @@ def run_pool_job(
     used, so the caller takes the one-shot path instead."""
     from fleet.colab_auto import (
         AUTO_EXIT_SENTINEL,
-        REMOTE_AUTO_SUPERVISOR_SRC,
         REMOTE_AUTO_WATCH_TEMPLATE,
         _script_bootstrap_args,
         detect_bootstrap_steps,
@@ -1987,6 +2351,7 @@ def run_pool_job(
         unpack_auto_return,
     )
     from fleet.colab_eligible import script_runtime_env
+    _require_live_claim(cfg, cli, claim)
     session_id = claim.session_id
     rec = claim.rec
     repo_id = repo_id_of(git_root)
@@ -2002,20 +2367,8 @@ def run_pool_job(
         bundle.root, bundle.sub_rel, set(toolchain), bundle.project_rel,
         **_script_bootstrap_args(command, cwd, dict(os.environ), cfg, bundle.sub_rel),
     )
-    spec = cache_spec(git_root) if git_root is not None else None
-    staged = None
-    if spec is not None and spec["lean"]:
-        entry = rec.get("cache", {}).get(spec["key"])
-        if entry is None:
-            try:
-                _restore_key(cfg, cli, rec, spec)
-            except ColabError as exc:
-                raise PoolUnavailable(str(exc)) from exc
-            entry = rec.get("cache", {}).get(spec["key"])
-        if entry is None:
-            raise PoolUnavailable(f"cache {spec['key']} is not in Drive yet; `colab-run pool up` builds it")
-        staged = entry.get("staged")
-        # The cache holds elan, the toolchain and Mathlib's oleans: that bootstrap is done.
+    staged, cache_key = _pool_packages(cfg, cli, rec, git_root)
+    if staged:
         steps = [s for s in steps if s["name"] != "elan-lean"]
     claim.save(cfg)
 
@@ -2033,14 +2386,6 @@ def run_pool_job(
         "interpreter_fix": interpreter_fix,
     }
     try:
-        alive = _alive(cli, session_id)
-        if alive is None:
-            raise PoolUnavailable(f"could not confirm liveness of {session_id}")
-        if not alive:
-            rec["state"] = "dead"
-            rec["note"] = "reclaimed by Colab before a job started"
-            claim.save(cfg)
-            raise PoolUnavailable(f"{session_id} was reclaimed before the job started")
         res_up = cli.upload(session_id, str(bundle.tar_path), f"{REMOTE_ROOT}/delta.tar.gz")
         if res_up.returncode != 0:
             raise PoolUnavailable(f"upload to {session_id!r} failed: {cli_detail(res_up, 200)}")
@@ -2057,25 +2402,15 @@ def run_pool_job(
         if isinstance(prev_repo, dict) and prev_repo.get("build_archived_at"):
             rec["repos"][repo_id]["build_archived_at"] = prev_repo["build_archived_at"]
         claim.save(cfg)
-        launch = POOL_APPLY_AND_LAUNCH.format(
-            cfg_json=json.dumps(
-                {
-                    "work_root": tree,
-                    "out_dir": out_dir,
-                    "delta": f"{REMOTE_ROOT}/delta.tar.gz",
-                    "removed": bundle.removed,
-                    "staged_packages": staged,
-                    "cache_key": spec["key"] if spec else None,
-                    "job": job_cfg,
-                }
-            ),
-            sup_src=REMOTE_AUTO_SUPERVISOR_SRC,
-        )
-        res_launch = cli.exec_code(session_id, launch, timeout=600)
-        if res_launch.returncode != 0 or "started pid=" not in res_launch.stdout:
-            raise PoolUnavailable(
-                f"remote launch failed on {session_id!r}: {cli_detail(res_launch, 200)}"
-            )
+        try:
+            _launch_pool_command(cli, session_id, {
+                "work_root": tree, "out_dir": out_dir, "delta": f"{REMOTE_ROOT}/delta.tar.gz",
+                "removed": bundle.removed, "staged_packages": staged, "cache_key": cache_key, "job": job_cfg,
+            })
+        except BaseException:
+            rec.update(state="stopping", note="unconfirmed pool job launch")
+            claim.save(cfg)
+            raise
         rec["repos"][repo_id]["apply_ok"] = True
 
         manifest = {
@@ -2204,7 +2539,6 @@ def run_pool_job(
         if session_lost:
             rec["state"] = "dead"
             rec["note"] = "reclaimed by Colab during a job"
-            _drop_lock(cfg, session_id)
         append_ledger(
             cfg.state_dir,
             {

@@ -1476,17 +1476,19 @@ def _security_review(doc, now):
     cases = whole("cases")
     high = whole("open_high")
     acks_n = whole("acks_active")
-    try:
-        generated = int(doc.get("generated") or 0)
-    except (TypeError, ValueError):
-        generated = 0
-    if generated <= 0:
-        age = "heartbeat none"
-        stale = True
+    def freshness(label, stamp):
+        if stamp <= 0 or stamp > now:
+            return f"{label} none", True
+        elapsed = int(now - stamp)
+        interval = f"{elapsed // 60} min" if elapsed < 3600 else f"{elapsed // 3600} h"
+        return f"{label} {interval}", elapsed > 36 * 3600
+
+    if "runner_last_received" in doc:
+        builder, builder_stale = freshness("builder", whole("case_builder_at"))
+        runner, runner_stale = freshness("runner", whole("runner_last_received"))
+        age, stale = f"{builder} · {runner}", builder_stale or runner_stale
     else:
-        age_s = max(0, now - generated)
-        age = f"heartbeat {age_s // 60} min" if age_s < 3600 else f"heartbeat {age_s // 3600} h"
-        stale = age_s > 36 * 3600
+        age, stale = freshness("heartbeat", whole("generated"))
     status = "fail" if stale or high else "info"
     datum = (
         f"consistent {count('consistent')} · unclear {count('unclear')} · "

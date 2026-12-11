@@ -14,6 +14,7 @@ import json
 import os
 from pathlib import Path
 import re
+import subprocess
 import sys
 import tarfile
 import tempfile
@@ -22,7 +23,7 @@ import time
 import unittest
 from unittest import mock
 
-from fleet.colab import CmdResult, ColabCLI, ColabConfig, ColabError, UsageInfo, load_ledger, main as colab_main
+from fleet.colab import CmdResult, ColabCLI, ColabConfig, ColabError, UsageInfo, fetch_job, load_ledger, load_manifest, main as colab_main
 from fleet import colab_pool
 from fleet.colab_auto import run_auto_job
 from fleet.colab_pool import (
@@ -571,6 +572,468 @@ class PoolJobTests(PoolCase):
         self.assertEqual(load_state(self.cfg)["sessions"]["pool-1"]["state"], "up")
 
 
+class PoolSubmitTests(PoolCase):
+    def _submit(self, job, *options, command=("lake", "build"), allow="Main.lean", expected_rc=0, source=None):
+        out, err = io.StringIO(), io.StringIO()
+        args = ["submit", "--dir", str(source or self.lean), "--job", job, "--allow", allow,
+                "--json", *options, "--", *command]
+        with (mock.patch.dict(os.environ, self.env, clear=True),
+              mock.patch("fleet.colab.ColabConfig.load", return_value=self.cfg),
+              mock.patch("fleet.colab.ColabCLI", return_value=self.cli),
+              mock.patch("sys.stdout", out), mock.patch("sys.stderr", err)):
+            rc = colab_main(args)
+        self.assertEqual(rc, expected_rc, err.getvalue())
+        return json.loads(out.getvalue()) if rc == 0 else {}, err.getvalue()
+
+    def test_cpu_submit_uses_the_warm_runtime_and_only_the_allowed_bundle(self):
+        self._up(size=1)
+        for job, options in (("implicit", []), ("explicit", ["--gpu", "CPU"])):
+            with self.subTest(job=job):
+                self.cli.calls.clear()
+                manifest, message = self._submit(job, *options)
+                self.assertEqual(manifest["session"], "pool-1")
+                self.assertEqual(manifest["status"], "running")
+                self.assertIn("ran on warm pool session pool-1", message)
+                self.assertNotIn("new", self.cli.names())
+                self.assertNotIn("exec:watch", self.cli.names())
+                self.assertEqual(list(self.cli.trees[self.cli.job_cfg["work_root"]]), ["Main.lean"])
+                self.assertTrue(self.cli.job_cfg["cached_build"].endswith("/.lake/build"))
+                self.assertIsNone(claim_session(self.cfg))
+
+                # A finished fetch releases the slot. Subsequent commands still address this
+                # job's private output directory and a late stop cannot stop a newer owner.
+                from fleet.colab import fetch_job, load_manifest, stop_job
+                buf = io.BytesIO()
+                with tarfile.open(fileobj=buf, mode="w:gz") as tf:
+                    for name, data in (("out/exit_code", b"17"), ("out/result", b"answer"),
+                                       ("checkpoints/step", b"3")):
+                        member = tarfile.TarInfo(name)
+                        member.size = len(data)
+                        tf.addfile(member, io.BytesIO(data))
+                self.cli.return_tar["pool-1"] = buf.getvalue()
+                dest = fetch_job(job, self.cfg, self.cli)
+                self.assertEqual((dest / "result").read_bytes(), b"answer")
+                self.assertEqual((dest.parent / "checkpoints/step").read_bytes(), b"3")
+                self.assertEqual(load_manifest(self.state, job)["exit_code"], 17)
+                self.assertIn(("download", "pool-1", self.cli.job_cfg["submit_root"] + "/out.tar.gz"),
+                              self.cli.calls)
+                other = claim_session(self.cfg)
+                self.assertIsNotNone(other)
+                try:
+                    stop_job(job, self.cfg, self.cli, kill=True, fetch_before_stop=False)
+                    self.assertIsNone(claim_session(self.cfg))
+                    self.assertNotIn("stop", self.cli.names())
+                finally:
+                    release(other)
+
+    def test_submitted_supervisor_watch_and_fetch_with_real_artifacts(self):
+        self._check_real_artifacts(collect_in_tick=False)
+
+    def test_tick_collects_real_supervisor_artifacts_before_a_late_fetch(self):
+        self._check_real_artifacts(collect_in_tick=True)
+
+    def _check_real_artifacts(self, *, collect_in_tick):
+        from fleet.colab import fetch_job, watch_job
+
+        self._up(size=1)
+        _write(self.lean, "compute.py", """import os
+from pathlib import Path
+assert os.environ["COLAB_RUN_RESUME"] == "0"
+assert not Path("lakefile.toml").exists()
+assert Path(".lake/build/restored").read_text() == "warm"
+Path(os.environ["COLAB_RUN_OUT"], "answer").write_text("42")
+Path(os.environ["COLAB_RUN_CHECKPOINT_DIR"], "step").write_text("3")
+print("computed answer")
+raise SystemExit(17)
+""")
+        self.env["PATH"] = str(Path(sys.executable).parent) + os.pathsep + self.env["PATH"]
+        runtime = self.base / "content"
+        spec = cache_spec(self.lean)
+        (runtime / "pool/cache" / spec["key"] / "lake/packages").mkdir(parents=True)
+        _write(runtime / "pool/work" / spec["repo_id"], ".lake/build/restored", "warm")
+        original_exec = self.cli.exec_code
+
+        def execute(session, code, timeout=600, **kwargs):
+            if 'CFG["delta"]' in code:
+                delta = _cfg_in(code)["delta"]
+                path = runtime / Path(delta).relative_to("/content")
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_bytes(self.cli.files[delta])
+                # Reap the real supervisor in the test's simulated runtime.
+                code += "\nassert sup.wait(timeout=10) == 17\n"
+            elif not code.startswith("JOB_ROOT = "):
+                return original_exec(session, code, timeout=timeout, **kwargs)
+            proc = subprocess.run([sys.executable, "-c", code.replace("/content", str(runtime))],
+                                  capture_output=True, text=True, timeout=15)
+            return CmdResult(proc.returncode, proc.stdout, proc.stderr)
+
+        def download(session, remote_path, local_path, timeout):
+            Path(local_path).write_bytes(Path(remote_path.replace("/content", str(runtime))).read_bytes())
+            return CmdResult(0, "", "")
+
+        with mock.patch.object(self.cli, "exec_code", execute), mock.patch.object(self.cli, "download", download):
+            manifest, _ = self._submit("artifacts", command=("python3", "compute.py"), allow="compute.py")
+            self.assertEqual(manifest["session"], "pool-1")
+            log = io.StringIO()
+            self.assertEqual(watch_job("artifacts", self.cfg, self.cli, stream=log), (True, 17))
+            self.assertIn("computed answer", log.getvalue())
+            self.cli.balance -= 0.25
+            if collect_in_tick:
+                result = pool_tick(self.cfg, self.cli, routing_rows=[], heavy_status="", jobs=[])
+                self.assertFalse(result["demand_now"])
+                self.assertTrue(load_manifest(self.state, "artifacts")["pool_released_at"])
+            dest = fetch_job("artifacts", self.cfg, self.cli)
+            self.assertEqual((dest / "answer").read_text(), "42")
+            self.assertEqual((dest.parent / "checkpoints/step").read_text(), "3")
+            self.assertEqual((dest / "exit_code").read_text().strip(), "17")
+            self.assertEqual(free_session(self.cfg)["id"], "pool-1")
+            self.assertEqual(pool_metrics(load_ledger(self.state))["cu_jobs"], 0.25)
+
+    def _finished_archive(self, job, rc):
+        buf = io.BytesIO()
+        with tarfile.open(fileobj=buf, mode="w:gz") as tf:
+            for name, value in (("out/exit_code", str(rc)), ("out/run.log", job), ("checkpoints/step", "3")):
+                data = value.encode()
+                member = tarfile.TarInfo(name)
+                member.size = len(data)
+                tf.addfile(member, io.BytesIO(data))
+        return buf.getvalue()
+
+    def _tick_with_exits(self, exits, *, now=None):
+        original = self.cli.exec_code
+
+        def execute(session, code, timeout=600, *, hard_timeout=None):
+            if "SUBMIT_EXIT" in code:
+                self.assertEqual(timeout, colab_pool.PROBE_S)
+                self.assertEqual(hard_timeout, timeout)
+                self.cli.calls.append(("probe_exit", session))
+                return CmdResult(0, exits.get(session, ""), "")
+            if "tarfile.open(JOB_ROOT" in code:
+                self.assertGreater(timeout, 0)
+                self.assertLessEqual(timeout, colab_pool.TICK_FETCH_S)
+                self.assertEqual(hard_timeout, timeout)
+            return original(session, code, timeout=timeout, hard_timeout=hard_timeout)
+
+        with mock.patch.object(self.cli, "exec_code", execute):
+            return pool_tick(self.cfg, self.cli, now=now, routing_rows=[], jobs=[], heavy_status="")
+
+    def test_tick_collects_completed_job_once_and_preserves_running_claim(self):
+        self._up(size=2)
+        done, _ = self._submit("done")
+        running, _ = self._submit("running")
+        self.cli.return_tar[done["session"]] = self._finished_archive("done", 17)
+        exits = {done["session"]: f"SUBMIT_EXIT 17 {int(time.time())}"}
+        self.cli.calls.clear()
+        result = self._tick_with_exits(exits)
+        self.assertEqual(self.cli.names().count("probe_exit"), 2)
+        self.assertEqual(result["pressure"], 1)
+        self.assertEqual(result["free"], [done["session"]])
+        self.assertNotIn("pool_released_at", load_manifest(self.state, running["job_id"]))
+        self._tick_with_exits(exits)
+        dest = fetch_job("done", self.cfg, self.cli)
+        self.assertEqual((dest / "run.log").read_text(), "done")
+        self.assertEqual((dest.parent / "checkpoints/step").read_text(), "3")
+        self.assertEqual(load_manifest(self.state, "done")["exit_code"], 17)
+        self.assertEqual(self.cli.names().count("download"), 1)
+        self.assertEqual(len([r for r in load_ledger(self.state) if r["event"] == "pool_job"]), 1)
+
+    def test_tick_retries_corrupt_download_then_releases_with_diagnostic(self):
+        self._up(size=1)
+        self._submit("abandoned")
+        exits = {"pool-1": f"SUBMIT_EXIT 0 {int(time.time())}"}
+        for attempt in (1, 2, 3):
+            result = self._tick_with_exits(exits)
+            self.assertFalse(result["demand_now"])
+            m = load_manifest(self.state, "abandoned")
+            self.assertEqual(m["pool_fetch_failures"], attempt)
+            self.assertEqual(bool(m.get("pool_released_at")), attempt == 3)
+        self.assertEqual(m["status"], "finished-unfetched")
+        self.assertEqual(m["exit_code"], 0)
+        rows = [r for r in load_ledger(self.state) if r["event"] == "pool_job"]
+        self.assertEqual([r["status"] for r in rows], ["finished-unfetched"])
+        self.assertIsNotNone(claim_session(self.cfg))
+        self.cli.calls.clear()
+        with self.assertRaisesRegex(ColabError, "outputs were left uncollected.*runtime was recycled"):
+            fetch_job("abandoned", self.cfg, self.cli)
+        self.assertEqual(self.cli.calls, [])
+
+    def test_tick_uses_actual_finish_time_for_one_hour_cutoff(self):
+        self._up(size=1)
+        self._submit("old")
+        now = dt.datetime.now(dt.timezone.utc)
+        self._tick_with_exits({"pool-1": f"SUBMIT_EXIT 9 {int(now.timestamp()) - 3600}"}, now=now)
+        m = load_manifest(self.state, "old")
+        self.assertEqual((m["status"], m["pool_fetch_failures"]), ("finished-unfetched", 1))
+
+    def test_tick_defers_another_download_at_the_shared_deadline(self):
+        self._up(size=2)
+        jobs = [self._submit(name)[0] for name in ("first", "second")]
+        exits = {m["session"]: f"SUBMIT_EXIT 0 {int(time.time())}" for m in jobs}
+        original = self.cli.download
+        elapsed = 0
+
+        def download(session, remote_path, local_path, timeout):
+            nonlocal elapsed
+            self.assertGreater(timeout, 0)
+            self.assertLessEqual(timeout, colab_pool.TICK_FETCH_S)
+            elapsed += colab_pool.TICK_FETCH_S
+            return original(session, remote_path, local_path, timeout)
+
+        with mock.patch("time.monotonic", side_effect=lambda: elapsed), mock.patch.object(self.cli, "download", download):
+            self._tick_with_exits(exits)
+        self.assertEqual(self.cli.names().count("download"), 1)
+        for m in jobs:
+            self.cli.return_tar[m["session"]] = self._finished_archive(m["job_id"], 0)
+        self._tick_with_exits(exits)
+        for m in jobs:
+            self.assertEqual(load_manifest(self.state, m["job_id"])["status"], "finished")
+
+    def test_tick_does_not_wait_for_an_interactive_job_operation(self):
+        self._up(size=1)
+        self._submit("fetching")
+        from fleet.colab import _job_lock
+        with _job_lock(self.cfg, "fetching") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            result = self._tick_with_exits({})
+        self.assertEqual(result["free"], [])
+        self.assertNotIn("probe_exit", self.cli.names())
+
+    def test_dead_session_is_closed_once_and_old_job_cannot_release_new_claim(self):
+        self._up(size=1)
+        self._submit("lost")
+        self.cli.alive.clear()
+        self._tick_with_exits({})
+        m = load_manifest(self.state, "lost")
+        self.assertEqual(m["status"], "session_lost")
+        self.assertTrue(m["pool_released_at"])
+        self._up(size=1)
+        self._submit("replacement")
+        self._tick_with_exits({})
+        self.assertIsNone(free_session(self.cfg))
+        with self.assertRaisesRegex(ColabError, "recycled"):
+            fetch_job("lost", self.cfg, self.cli)
+
+    def test_resume_cannot_expose_a_running_submission_to_replay(self):
+        from fleet.colab import resume_job
+        self._up(size=1)
+        self._submit("once")
+        self.cli.calls.clear()
+        with self.assertRaisesRegex(ColabError, "already has a pool submission"):
+            resume_job("once", self.cfg, self.cli)
+        self.assertNotIn("new", self.cli.names())
+        self.assertIsNone(free_session(self.cfg))
+
+    def test_unconfirmed_dispatch_never_replays_submit_or_auto(self):
+        for mode in ("submit", "auto"):
+            with self.subTest(mode=mode):
+                self._up(size=1)
+                self.cli.calls.clear()
+                original = self.cli.exec_code
+                def lost_reply(session, code, **kw):
+                    result = original(session, code, **kw)
+                    return CmdResult(124, "", "reply lost", True) if 'CFG["delta"]' in code else result
+
+                with mock.patch.object(self.cli, "exec_code", lost_reply):
+                    if mode == "submit":
+                        self._submit("ambiguous", expected_rc=2)
+                    else:
+                        with self.assertRaisesRegex(ColabError, "remote launch failed"):
+                            self._job(self.lean, ["lake", "build"])
+                self.assertEqual(self.cli.names().count("exec:launch"), 1)
+                self.assertFalse(any(c[0] == "new" and c[1] != "pool-1" for c in self.cli.calls))
+                self.assertFalse((self.state / "pool/locks/pool-1.lock").exists())
+
+    def test_submit_upload_guards_before_pool_or_fallback(self):
+        self._up(size=1)
+        for name in ("medical/notes", "health/record", "peer_review/draft", ".env", "input.py"):
+            with self.subTest(name=name):
+                _write(self.lean, name, "AKIA" + "A" * 16 if name == "input.py" else "sample")
+                self.cli.calls.clear()
+                self._submit("guarded", allow=name, expected_rc=2)
+                self.assertNotIn("upload", self.cli.names())
+                self.assertNotIn("new", self.cli.names())
+                self.assertIsNotNone(free_session(self.cfg))
+
+    def test_explicit_source_directory_cannot_hide_a_protected_subtree(self):
+        self._up(size=1)
+        for subtree in ("medical", "health", "secrets", "peer_review"):
+            source = self.lean / subtree / "nested"
+            _init_git_repo(source)
+            _write(source, "Main.lean", "def value := 1")
+            self.cli.calls.clear()
+            self._submit("protected-root", expected_rc=2, source=source)
+            self.assertNotIn("upload", self.cli.names())
+            self.assertNotIn("new", self.cli.names())
+
+    def test_pre_dispatch_failure_releases_claim_and_launches_only_once(self):
+        self._up(size=1)
+        self.cli.calls.clear()
+        original = self.cli.upload
+
+        def upload(session, *args, **kwargs):
+            if session == "pool-1":
+                raise OSError("upload interrupted")
+            return original(session, *args, **kwargs)
+
+        with mock.patch.object(self.cli, "upload", upload):
+            manifest, _ = self._submit("fallback")
+        self.assertEqual(manifest["session"], "fallback")
+        self.assertEqual(self.cli.names().count("exec:launch"), 1)
+        self.assertIsNotNone(free_session(self.cfg))
+
+    def test_stale_process_release_cannot_drop_a_successor(self):
+        self._up(size=1)
+        first = claim_session(self.cfg)
+        release(first)
+        self._submit("successor")
+        release(first)
+        self.assertIsNone(free_session(self.cfg))
+
+    def test_watch_disconnect_after_tick_fetch_cannot_resume_completed_job(self):
+        from fleet.colab import watch_job
+        self._up(size=1)
+        m, _ = self._submit("watched")
+        sid = m["session"]
+        self.cli.return_tar[sid] = self._finished_archive("watched", 7)
+
+        def disconnect(*args, **kwargs):
+            self._tick_with_exits({sid: f"SUBMIT_EXIT 7 {int(time.time())}"})
+            self.cli.alive.clear()
+            return CmdResult(1, "", "disconnected")
+
+        self.cli.calls.clear()
+        with mock.patch.object(self.cli, "exec_code_stream", disconnect):
+            result = watch_job("watched", self.cfg, self.cli, stream=io.StringIO())
+        self.assertEqual(result, (True, 7))
+        self.assertNotIn("new", self.cli.names())
+        self.assertTrue(load_manifest(self.state, "watched")["pool_released_at"])
+
+    def test_missing_executable_writes_log_and_exit_code_on_both_runtimes(self):
+        from fleet.colab import REMOTE_LAUNCH_TEMPLATE
+        from fleet.colab_auto import REMOTE_AUTO_SUPERVISOR_SRC
+
+        for pooled in (False, True):
+            with self.subTest(pooled=pooled):
+                root = self.base / ("warm" if pooled else "fresh")
+                root.mkdir()
+                archive = root / "job.tar.gz"
+                with tarfile.open(archive, "w:gz"):
+                    pass
+                cmd = ["missing-colab-test-program"]
+                if pooled:
+                    job = {"job_id": "test", "cmd": cmd, "submit_root": str(root / "pool/job"),
+                           "work_root": str(root / "pool/job/work"), "out_dir": str(root / "pool/job/out")}
+                    launch = POOL_APPLY_AND_LAUNCH.format(
+                        cfg_json=json.dumps(dict(job=job, delta=str(archive), **job)), sup_src=REMOTE_AUTO_SUPERVISOR_SRC)
+                    out = Path(job["out_dir"])
+                else:
+                    launch = REMOTE_LAUNCH_TEMPLATE.format(job_id="test", cmd=cmd, requirements_file=None,
+                                                           pip_packages=[], drive_checkpoint_dir=None,
+                                                           drive_out_dir=None, force_resume=False)
+                    out = root / "out"
+                proc = subprocess.run([sys.executable, "-c", launch.replace("/content", str(root))
+                                       + "\nassert sup.wait(timeout=10) == 127\n"],
+                                      capture_output=True, text=True, timeout=15)
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+                self.assertEqual((out / "exit_code").read_text().strip(), "127")
+                self.assertIn(cmd[0], (out / "run.log").read_text())
+
+    def test_stop_after_partial_fetch_cannot_report_complete_outputs(self):
+        from fleet.colab import save_manifest, stop_job
+        self._up(size=1)
+        self._submit("partial")
+        buf = io.BytesIO()
+        with tarfile.open(fileobj=buf, mode="w:gz") as tf:
+            tf.addfile(tarfile.TarInfo("out/run.log"))
+        self.cli.return_tar["pool-1"] = buf.getvalue()
+        fetch_job("partial", self.cfg, self.cli)
+        m = load_manifest(self.state, "partial")
+        self.assertTrue(m["fetched_at"])
+        self.assertNotIn("pool_released_at", m)
+        m.update(status="finished", exit_code=0)  # A watcher subsequently observed completion.
+        save_manifest(self.state, "partial", m)
+        stop_job("partial", self.cfg, self.cli, kill=True, fetch_before_stop=False)
+        with self.assertRaisesRegex(ColabError, "outputs were left uncollected"):
+            fetch_job("partial", self.cfg, self.cli)
+
+    def test_an_archive_cannot_replace_its_jobs_manifest(self):
+        self._up(size=1)
+        m, _ = self._submit("bad-archive")
+        buf = io.BytesIO()
+        with tarfile.open(fileobj=buf, mode="w:gz") as tf:
+            member = tarfile.TarInfo("manifest.json")
+            member.size = 2
+            tf.addfile(member, io.BytesIO(b"{}"))
+        self.cli.return_tar["pool-1"] = buf.getvalue()
+        self._tick_with_exits({"pool-1": f"SUBMIT_EXIT 0 {int(time.time())}"})
+        current = load_manifest(self.state, "bad-archive")
+        self.assertEqual(current["pool_token"], m["pool_token"])
+        self.assertEqual(current["pool_fetch_failures"], 1)
+        self.assertIsNone(free_session(self.cfg))
+
+    def test_submit_and_tick_recover_interrupted_launch_and_release(self):
+        from fleet.colab import save_manifest
+        self._up(size=1)
+        m, _ = self._submit("interrupted")
+        m["status"] = "launching"
+        save_manifest(self.state, "interrupted", m)
+        self._tick_with_exits({"pool-1": "SUBMIT_NO_PID"})
+        self.assertIn("pool-1", self.cli.stopped)
+        m = load_manifest(self.state, "interrupted")
+        self.assertTrue(m["pool_released_at"])
+        path = self.state / "pool/locks/pool-1.lock"
+        path.write_text("submit " + m["pool_token"])
+        self._tick_with_exits({})
+        self.assertFalse(path.exists())
+
+    def test_lost_pool_submit_can_resume_before_the_next_tick(self):
+        from fleet.colab import resume_job
+        self._up(size=1)
+        self._submit("lost-resume")
+        self.cli.alive.clear()
+        self.cli.calls.clear()
+        m = resume_job("lost-resume", self.cfg, self.cli)
+        self.assertEqual(m["attempt"], 2)
+        self.assertNotIn("pool_token", m)
+        self.assertEqual(self.cli.names().count("new"), 1)
+        self.assertFalse((self.state / "pool/locks/pool-1.lock").exists())
+
+    def test_options_requesting_a_dedicated_runtime(self):
+        self._up(size=1)
+        for index, options in enumerate((["--gpu", "T4"], ["--no-pool"], ["--high-mem"], ["--drive"],
+                                         ["--drive-dir", "checkpoints"], ["--est-cu", "5"],
+                                         ["--est-cu", "5", "--no-drive"], ["--max-restarts", "3"])):
+            with self.subTest(options=options):
+                self.cli.calls.clear()
+                job = f"dedicated-{index}"
+                manifest, message = self._submit(job, *options)
+                self.assertEqual(manifest["session"], job)
+                self.assertIn("new", self.cli.names())
+                self.assertNotIn("warm pool", message)
+
+    def test_ineligible_scope_keeps_explicit_submit_guard_and_route(self):
+        self._up(size=1)
+        _write(self.lean, "peer_review/draft.md", "draft")
+        _track(self.lean, "peer_review/draft.md")
+        self.cli.calls.clear()
+        manifest, _ = self._submit("public-input")
+        self.assertEqual(manifest["session"], "public-input")
+        self.assertEqual(manifest["uploaded_files"], ["Main.lean"])
+        self.assertFalse(any(c[:2] == ("upload", "pool-1") for c in self.cli.calls))
+
+    def test_busy_pool_falls_through_without_waiting_or_starting_another_pool_session(self):
+        self._up(size=1)
+        other = claim_session(self.cfg)
+        self.assertIsNotNone(other)
+        try:
+            self.cli.calls.clear()
+            manifest, _ = self._submit("busy")
+            self.assertEqual(manifest["session"], "busy")
+            self.assertEqual([c[1] for c in self.cli.calls if c[0] == "new"], ["busy"])
+        finally:
+            release(other)
+
+
 class PoolRoutingTests(PoolCase):
     def test_a_free_warm_session_routes_a_short_job_whatever_the_mac_is_doing(self) -> None:
         idle = RoutingInputs(colab_ok=True, auto_eligible=True, pool_free=True)
@@ -709,6 +1172,29 @@ class TransportRetryTests(unittest.TestCase):
         res = cli.download("pool-1", "/content/out.tar.gz", "/tmp/out.tar.gz")
         self.assertEqual(res.returncode, 0)
         self.assertEqual(cli.delays, [5])
+
+    def test_download_transport_retries_share_one_timeout(self):
+        cli = self.cli()
+        elapsed = 0
+        attempts = []
+
+        def run(*args, timeout):
+            nonlocal elapsed
+            attempts.append(timeout)
+            elapsed += 3
+            return CmdResult(1, "", "502 Server Error")
+
+        def sleep(delay):
+            nonlocal elapsed
+            elapsed += delay
+
+        cli.run = run
+        cli.transport_sleeper = sleep
+        with mock.patch("time.monotonic", side_effect=lambda: elapsed):
+            result = cli.download("pool-1", "/content/out.tar.gz", "/tmp/out.tar.gz", timeout=12)
+        self.assertTrue(result.timed_out)
+        self.assertEqual(attempts, [12, 4])
+        self.assertEqual(elapsed, 12)
 
     def test_a_mount_that_keeps_failing_says_why_without_the_token(self) -> None:
         cli = self.cli()

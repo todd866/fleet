@@ -56,6 +56,7 @@ from fleet.colab_eligible import (
     script_marker_dirs,
     script_runtime_env,
     ScriptReview,
+    EligibilityResult,
 )
 from fleet.colab_guard import (
     BudgetGuardError,
@@ -708,16 +709,30 @@ with open(log_path, "a", encoding="utf-8", buffering=1) as log:
             env["BASH_ENV"] = bash_env
         sub_rel = cfg.get("sub_rel") or ""
         work_cwd = os.path.join(work_root, sub_rel) if sub_rel else work_root
-        proc = subprocess.Popen(
-            cfg["cmd"],
-            cwd=work_cwd,
-            stdout=log,
-            stderr=subprocess.STDOUT,
-            env=env,
-        )
-        with open(os.path.join(out_dir, "child_pid"), "w", encoding="utf-8") as pf:
-            pf.write(str(proc.pid))
-        rc = proc.wait()
+        try:
+            proc = subprocess.Popen(
+                cfg["cmd"],
+                cwd=work_cwd,
+                stdout=log,
+                stderr=subprocess.STDOUT,
+                env=env,
+            )
+        except OSError as exc:
+            print(exc, file=log)
+            rc = 127 if isinstance(exc, FileNotFoundError) else 126
+        else:
+            with open(os.path.join(out_dir, "child_pid"), "w", encoding="utf-8") as pf:
+                pf.write(str(proc.pid))
+            rc = proc.wait()
+
+if cfg.get("submit_root"):
+    # Only the allow-listed input tree is disposable. Outputs, checkpoints and the
+    # shared build cache belong to their respective job and repository.
+    for name in ("work", "out", "checkpoints"):
+        alias = os.path.join("/content", name)
+        if os.path.islink(alias) and os.readlink(alias) == os.path.join(cfg["submit_root"], name):
+            os.unlink(alias)
+    shutil.rmtree(work_root, ignore_errors=True)
 
 tmp_rc = rc_path + ".tmp"
 with open(tmp_rc, "w", encoding="utf-8") as rf:
@@ -1239,6 +1254,17 @@ def dry_run_auto_plan(
         bundle.cleanup()
 
 
+def classify_explicit_job(
+    cmd_list: Sequence[str], cwd: Path, cfg: ColabConfig, env: Mapping[str, str] | None = None,
+) -> tuple[dict[str, str], EligibilityResult]:
+    """Apply the auto classifier to an explicit Colab request."""
+    clean_env = dict(os.environ if env is None else env)
+    for k in ("HEAVY_SLOT_LOCAL", "HEAVY_SLOT_NOW", "REMOTE_RUN"):
+        clean_env.pop(k, None)
+    elig = classify(cmd_list, cwd, clean_env, config=cfg)
+    return clean_env, elig
+
+
 def _claim_pool(cfg: ColabConfig, cmd_list: Sequence[str], cwd: Path, env: Mapping[str, str]) -> Any:
     """Claim a free warm pool session for this job, or None. A pool that is not configured,
     empty or broken never keeps a job from the one-shot path."""
@@ -1350,17 +1376,13 @@ def run_auto_job(
     norm_gpu = validate_gpu_request(gpu, allowed_gpus=cfg.allowed_gpus)
     norm_pulls = _normalize_pull_paths(pull_paths)
 
-    # Classify toolchain (without blocking explicit `colab-run auto` invocations on env opt-outs)
-    clean_env = dict(os.environ if env is None else env)
-    for k in ("HEAVY_SLOT_LOCAL", "HEAVY_SLOT_NOW", "REMOTE_RUN"):
-        clean_env.pop(k, None)
-    elig = classify(cmd_list, cwd, clean_env, config=cfg)
+    clean_env, elig = classify_explicit_job(cmd_list, cwd, cfg, env)
     toolchain = set(elig.toolchain)
 
     # A warm pool session that is free runs the job and stays up (fleet.colab_pool). Only a
     # CPU job inside a git worktree, with no session name of its own, goes to the pool; the
     # rest, and any job the pool cannot take, run the one-shot path below.
-    if norm_gpu == "CPU" and not job_id:
+    if norm_gpu == "CPU" and not job_id and elig.eligible:
         claim = _claim_pool(cfg, cmd_list, cwd, clean_env)
         if claim is not None:
             pool_job_id = generate_job_id(f"pool-{claim.session_id}")

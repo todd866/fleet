@@ -33,6 +33,8 @@ from __future__ import annotations
 import argparse
 from dataclasses import asdict, dataclass, field
 import datetime as dt
+import fcntl
+import gzip
 import json
 import os
 import posixpath
@@ -48,7 +50,7 @@ import tempfile
 import threading
 import time
 import tomllib
-from typing import Any, Callable, Sequence
+from typing import Any, Callable, Sequence, TextIO
 
 DEFAULT_CONFIG_PATH = Path.home() / ".config/fleet/colab.toml"
 DEFAULT_STATE_DIR = Path.home() / ".local/state/colab-runs"
@@ -594,10 +596,18 @@ class ColabCLI:
         return retry_transport(once, self.transport_sleeper)
 
     def download(self, session: str, remote_path: str, local_path: str, timeout: int = 1800) -> CmdResult:
-        return retry_transport(
-            lambda: self.run("download", "-s", session, remote_path, local_path, timeout=timeout),
-            self.transport_sleeper,
-        )
+        deadline = time.monotonic() + timeout
+
+        def once() -> CmdResult:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return CmdResult(124, "", "download timed out", timed_out=True)
+            return self.run("download", "-s", session, remote_path, local_path, timeout=remaining)
+
+        def sleep(delay: float) -> None:
+            self.transport_sleeper(min(delay, max(0.0, deadline - time.monotonic())))
+
+        return retry_transport(once, sleep)
 
     def exec_code(
         self,
@@ -807,10 +817,15 @@ rc_path = "/content/out/exit_code"
 child_env = dict(os.environ)
 child_env["PYTHONUNBUFFERED"] = "1"
 with open(log_path, "a", encoding="utf-8", buffering=1) as log:
-    proc = subprocess.Popen(cmd, cwd="/content/work", stdout=log, stderr=subprocess.STDOUT, env=child_env)
-    with open("/content/out/child_pid", "w", encoding="utf-8") as pf:
-        pf.write(str(proc.pid))
-    rc = proc.wait()
+    try:
+        proc = subprocess.Popen(cmd, cwd="/content/work", stdout=log, stderr=subprocess.STDOUT, env=child_env)
+    except OSError as exc:
+        print(exc, file=log)
+        rc = 127 if isinstance(exc, FileNotFoundError) else 126
+    else:
+        with open("/content/out/child_pid", "w", encoding="utf-8") as pf:
+            pf.write(str(proc.pid))
+        rc = proc.wait()
 tmp_rc = rc_path + ".tmp"
 with open(tmp_rc, "w", encoding="utf-8") as rf:
     rf.write(str(rc) + "\\n")
@@ -871,11 +886,11 @@ REMOTE_WATCH_TEMPLATE = r'''
 import datetime as dt, json, os, shutil, subprocess, sys, time
 
 POLL_S = {poll_s!r}
-pid_path = "/content/out/pid"
-log_path = "/content/out/run.log"
-rc_path = "/content/out/exit_code"
-off_path = "/content/out/.watch_offset"
-meta_path = "/content/out/.meta.json"
+pid_path = JOB_ROOT + "/out/pid"
+log_path = JOB_ROOT + "/out/run.log"
+rc_path = JOB_ROOT + "/out/exit_code"
+off_path = JOB_ROOT + "/out/.watch_offset"
+meta_path = JOB_ROOT + "/out/.meta.json"
 
 if not os.path.exists(pid_path):
     print("MISSING_PID", flush=True)
@@ -953,7 +968,7 @@ def flush_new_log(off):
         of.write(str(size))
     return size, True
 
-ckpt_dir = "/content/checkpoints"
+ckpt_dir = JOB_ROOT + "/checkpoints"
 if os.path.isfile(meta_path):
     try:
         meta = json.load(open(meta_path, encoding="utf-8"))
@@ -994,7 +1009,7 @@ probe = {{
     "alive": is_alive,
     "gpu_util": gpu_util,
     "gpu_mem": gpu_mem,
-    "newest_out": _newest_file("/content/out", (".watch_offset", ".meta.json", "pid", "child_pid", "exit_code")),
+    "newest_out": _newest_file(JOB_ROOT + "/out", (".watch_offset", ".meta.json", "pid", "child_pid", "exit_code")),
     "newest_ckpt": _newest_file(ckpt_dir),
     "log_mtime_epoch": log_mtime,
     "last_log": _last_log_line(log_path),
@@ -1015,10 +1030,10 @@ REMOTE_PROBE_TEMPLATE = r'''
 import datetime as dt, json, os, shutil, subprocess, time
 
 DRIVE_CHECKPOINT_DIR = {drive_checkpoint_dir!r}
-pid_path = "/content/out/pid"
-rc_path = "/content/out/exit_code"
-log_path = "/content/out/run.log"
-meta_path = "/content/out/.meta.json"
+pid_path = JOB_ROOT + "/out/pid"
+rc_path = JOB_ROOT + "/out/exit_code"
+log_path = JOB_ROOT + "/out/run.log"
+meta_path = JOB_ROOT + "/out/.meta.json"
 
 pid = open(pid_path, encoding="utf-8").read().strip() if os.path.exists(pid_path) else None
 is_alive = False
@@ -1029,7 +1044,7 @@ if pid:
     except OSError:
         is_alive = False
 
-ckpt_dir = DRIVE_CHECKPOINT_DIR or "/content/checkpoints"
+ckpt_dir = DRIVE_CHECKPOINT_DIR or JOB_ROOT + "/checkpoints"
 if not DRIVE_CHECKPOINT_DIR and os.path.isfile(meta_path):
     try:
         meta = json.load(open(meta_path, encoding="utf-8"))
@@ -1104,7 +1119,7 @@ probe = {{
     "alive": is_alive,
     "gpu_util": gpu_util,
     "gpu_mem": gpu_mem,
-    "newest_out": _newest_file("/content/out", (".watch_offset", ".meta.json", "pid", "child_pid", "exit_code")),
+    "newest_out": _newest_file(JOB_ROOT + "/out", (".watch_offset", ".meta.json", "pid", "child_pid", "exit_code")),
     "newest_ckpt": _newest_file(ckpt_dir),
     "log_mtime_epoch": log_mtime,
     "last_log": _last_log_line(log_path),
@@ -1119,9 +1134,9 @@ REMOTE_STATUS_TEMPLATE = r'''
 import os, subprocess
 
 DRIVE_CHECKPOINT_DIR = {drive_checkpoint_dir!r}
-pid_path = "/content/out/pid"
-rc_path = "/content/out/exit_code"
-log_path = "/content/out/run.log"
+pid_path = JOB_ROOT + "/out/pid"
+rc_path = JOB_ROOT + "/out/exit_code"
+log_path = JOB_ROOT + "/out/run.log"
 
 pid = open(pid_path, encoding="utf-8").read().strip() if os.path.exists(pid_path) else None
 alive = False
@@ -1159,22 +1174,22 @@ def _flt(ti):
     return ti
 
 extra_ckpt_dir = None
-if os.path.isfile("/content/out/.meta.json"):
+if JOB_ROOT == "/content" and os.path.isfile(JOB_ROOT + "/out/.meta.json"):
     try:
-        _meta = json.load(open("/content/out/.meta.json", encoding="utf-8"))
+        _meta = json.load(open(JOB_ROOT + "/out/.meta.json", encoding="utf-8"))
         _cdir = _meta.get("checkpoint_dir")
-        if _cdir and os.path.isdir(_cdir) and os.path.abspath(_cdir) != "/content/checkpoints":
-            if not os.path.abspath(_cdir).startswith("/content/out/"):
+        if _cdir and os.path.isdir(_cdir) and os.path.abspath(_cdir) != JOB_ROOT + "/checkpoints":
+            if not os.path.abspath(_cdir).startswith(JOB_ROOT + "/out/"):
                 extra_ckpt_dir = _cdir
     except Exception:
         pass
 
-with tarfile.open("/content/out.tar.gz", "w:gz") as tf:
-    if os.path.isdir("/content/out"):
-        tf.add("/content/out", arcname="out", filter=_flt)
-    has_local_ckpt = os.path.isdir("/content/checkpoints")
+with tarfile.open(JOB_ROOT + "/out.tar.gz", "w:gz") as tf:
+    if os.path.isdir(JOB_ROOT + "/out"):
+        tf.add(JOB_ROOT + "/out", arcname="out", filter=_flt)
+    has_local_ckpt = os.path.isdir(JOB_ROOT + "/checkpoints")
     if has_local_ckpt:
-        tf.add("/content/checkpoints", arcname="checkpoints", filter=_flt)
+        tf.add(JOB_ROOT + "/checkpoints", arcname="checkpoints", filter=_flt)
     if extra_ckpt_dir:
         try:
             arc = "drive_checkpoints" if has_local_ckpt else "checkpoints"
@@ -1335,6 +1350,13 @@ def job_dir(state_dir: Path, job_id: str) -> Path:
     return state_dir / sanitize_job_id(job_id)
 
 
+def _job_lock(cfg: ColabConfig, job_id: str) -> TextIO:
+    # Keep the lock outside the job directory: its existence distinguishes a new submit.
+    path = cfg.state_dir / ".job-locks" / sanitize_job_id(job_id)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    return path.open("a")
+
+
 def load_manifest(state_dir: Path, job_id: str) -> dict[str, Any]:
     path = job_dir(state_dir, job_id) / "manifest.json"
     if not path.is_file():
@@ -1444,6 +1466,7 @@ class JobSpec:
     floor_cu: float | None = None
     daily_budget_cu: float | None = None
     estimated_cu: float = 0.0
+    no_pool: bool = False
 
 
 def resolve_durable_checkpoints(spec: JobSpec) -> tuple[bool, bool, str | None]:
@@ -1516,6 +1539,18 @@ def _prepare_bundle(
     file_resolver: Callable[[Path, Sequence[str], ColabConfig], list[str]] | None = None,
 ) -> tuple[list[str], int, Path | None, tempfile.TemporaryDirectory[str] | None]:
     """Validate and optionally stage source files; returns (rel_files, bytes, tar_path, tmpdir)."""
+    from fleet.colab_eligible import resolve_job_scope
+    from fleet.colab_guard import UploadGuardError, check_path_confidential, check_path_privacy
+
+    source = ((spec.repo_dir if spec.git_ref else None) or spec.source_dir or Path.cwd()).resolve()
+    scope, _ = resolve_job_scope(source, home=Path.home())
+    if scope and scope.is_git:
+        # --dir and git archive can make a protected subtree look like the upload root.
+        for prefix in scope.name_paths(source):
+            if prefix != ".":
+                refusal = check_path_confidential(prefix) or check_path_privacy(prefix, cfg.deny_patterns)
+                if refusal:
+                    raise UploadGuardError(f"refusing private/sensitive source directory {prefix!r}: {refusal}")
     resolver = file_resolver or _default_file_resolver
     tmpdir = tempfile.TemporaryDirectory(prefix="colab_bundle_")
     tmp_path = Path(tmpdir.name)
@@ -1525,17 +1560,14 @@ def _prepare_bundle(
             allow.append(spec.requirements)
         if spec.git_ref:
             if not allow or not any(str(p).strip() for p in allow):
-                from fleet.colab_guard import UploadGuardError
-
                 raise UploadGuardError(
                     "explicit --allow paths are required per job; implicit full-ref upload is refused"
                 )
-            repo = (spec.repo_dir or spec.source_dir or Path.cwd()).resolve()
             stage_dir = tmp_path / "src"
-            stage_source_for_git_ref(repo, spec.git_ref, allow, stage_dir)
+            stage_source_for_git_ref(source, spec.git_ref, allow, stage_dir)
             root = stage_dir
         else:
-            root = (spec.source_dir or Path.cwd()).resolve()
+            root = source
         rel_files = resolver(root, allow, cfg)
         if not rel_files:
             raise ColabError("allow-list matched zero files to upload")
@@ -1702,6 +1734,109 @@ def format_dry_run_plan(plan: dict[str, Any]) -> str:
     return "\n".join(lines)
 
 
+def _launch_dedicated_submit(
+    spec: JobSpec, cfg: ColabConfig, cli: ColabCLI, manifest: dict[str, Any], tar_path: Path, *, force_resume: bool,
+) -> CmdResult:
+    session = manifest["session"]
+    staging = tar_path.parent
+    res_new = cli.new_session(session, gpu=manifest["gpu"], high_mem=spec.high_mem)
+    if res_new.returncode != 0:
+        raise ColabError(
+            f"could not provision Colab runtime for {session!r}: "
+            f"{cli_detail(res_new)}"
+        )
+
+    if manifest["use_drive"]:
+        res_dm = cli.drivemount(session, cfg.drive_mount)
+        if res_dm.returncode == DRIVE_CONSENT_RC and manifest["drive_auto_enabled"]:
+            # Drive was only switched on because the job is long: carry on headless.
+            print(f"colab-run: {DRIVE_CONSENT_MESSAGE}", file=sys.stderr)
+            manifest.update(use_drive=False, drive_checkpoint_dir=None, drive_out_dir=None)
+            manifest["durable_checkpoint_warning"] = (
+                f"WARNING: NO DURABLE CHECKPOINTS — job={spec.job_id}: Drive needs browser "
+                "consent, so checkpoints stay in /content/checkpoints and are fetched back."
+            )
+        elif res_dm.returncode != 0:
+            cli.stop(session)
+            raise ColabError(
+                f"could not mount Google Drive at {cfg.drive_mount}: "
+                f"{cli_detail(res_dm)}"
+            )
+
+    res_up = cli.upload(session, str(tar_path), "/content/job.tar.gz")
+    if res_up.returncode != 0:
+        cli.stop(session)
+        raise ColabError(
+            f"upload to {session!r} failed: {cli_detail(res_up)}"
+        )
+
+    # In headless mode (no interactive drivemount), restore any prior local checkpoints.
+    local_ckpt_dir = job_dir(cfg.state_dir, spec.job_id) / "checkpoints"
+    if not manifest["use_drive"] and local_ckpt_dir.is_dir():
+        ckpt_files = [p for p in local_ckpt_dir.rglob("*") if p.is_file()]
+        if ckpt_files:
+            ckpt_tar = staging / "checkpoints.tar.gz"
+            with tarfile.open(ckpt_tar, "w:gz") as ctf:
+                for cp in sorted(ckpt_files):
+                    ctf.add(cp, arcname=cp.relative_to(local_ckpt_dir).as_posix(), recursive=False)
+            # The upload endpoint rejects ~1 GB bodies (500/400); send parts and join remotely.
+            part_bytes = 64 * 1024 * 1024
+            if ckpt_tar.stat().st_size <= part_bytes:
+                res_cup = cli.upload(session, str(ckpt_tar), "/content/checkpoints.tar.gz")
+            else:
+                parts: list[str] = []
+                with open(ckpt_tar, "rb") as fh:
+                    while True:
+                        data = fh.read(part_bytes)
+                        if not data:
+                            break
+                        part = staging / f"ckpt.part{len(parts):04d}"
+                        part.write_bytes(data)
+                        remote = f"/content/ckpt.part{len(parts):04d}"
+                        for _attempt in range(3):
+                            res_cup = cli.upload(session, str(part), remote)
+                            if res_cup.returncode == 0:
+                                break
+                        part.unlink()
+                        if res_cup.returncode != 0:
+                            break
+                        parts.append(remote)
+                if res_cup.returncode == 0:
+                    join = (
+                        "import os\n"
+                        f"parts = {parts!r}\n"
+                        "with open('/content/checkpoints.tar.gz', 'wb') as out:\n"
+                        "    for p in parts:\n"
+                        "        with open(p, 'rb') as f:\n"
+                        "            out.write(f.read())\n"
+                        "        os.remove(p)\n"
+                        f"assert os.path.getsize('/content/checkpoints.tar.gz') == {ckpt_tar.stat().st_size}\n"
+                    )
+                    res_cup = cli.exec_code(session, join, timeout=600)
+            if res_cup.returncode != 0:
+                cli.stop(session)
+                raise ColabError(
+                    f"checkpoint upload to {session!r} failed: {cli_detail(res_cup)}"
+                )
+
+    launch_code = REMOTE_LAUNCH_TEMPLATE.format(
+        job_id=spec.job_id,
+        cmd=spec.command,
+        requirements_file=spec.requirements,
+        pip_packages=spec.pip_packages,
+        drive_checkpoint_dir=manifest["drive_checkpoint_dir"],
+        drive_out_dir=manifest["drive_out_dir"],
+        force_resume=force_resume,
+    )
+    res_exec = cli.exec_code(session, launch_code, timeout=600)
+    if res_exec.returncode != 0:
+        cli.stop(session)
+        raise ColabError(
+            f"remote launch failed on {session!r}: {cli_detail(res_exec)}"
+        )
+    return res_exec
+
+
 def submit_job(
     spec: JobSpec,
     cfg: ColabConfig,
@@ -1714,6 +1849,18 @@ def submit_job(
     warn_stream: Any = None,
 ) -> dict[str, Any]:
     """Validate guardrails, pack allow-listed files, provision Colab, and launch."""
+    with _job_lock(cfg, spec.job_id) as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise ColabError(f"job {spec.job_id!r} is already being updated") from None
+        return _submit_job_locked(spec, cfg, cli, attempt, force_resume, policy_check, file_resolver, warn_stream)
+
+
+def _submit_job_locked(
+    spec: JobSpec, cfg: ColabConfig, cli: ColabCLI, attempt: int, force_resume: bool,
+    policy_check: Callable | None, file_resolver: Callable | None, warn_stream: Any,
+) -> dict[str, Any]:
     err_out = warn_stream if warn_stream is not None else sys.stderr
     checker = policy_check or _check_launch_policy
     usage, policy_meta = checker(cli, cfg, spec)
@@ -1723,117 +1870,23 @@ def submit_job(
     if durable_warning:
         print(durable_warning, file=err_out, flush=True)
 
-    rel_files, total_bytes, tar_path, tmpdir = _prepare_bundle(spec, cfg, file_resolver=file_resolver)
     session = _session_name_for_attempt(spec.job_id, attempt)
     ckpt_dir, drive_out_dir = _drive_paths(cfg, spec)
-
-    try:
-        res_new = cli.new_session(session, gpu=gpu, high_mem=spec.high_mem)
-        if res_new.returncode != 0:
-            raise ColabError(
-                f"could not provision Colab runtime for {session!r}: "
-                f"{cli_detail(res_new)}"
-            )
-
-        if use_drive:
-            res_dm = cli.drivemount(session, cfg.drive_mount)
-            if res_dm.returncode == DRIVE_CONSENT_RC and drive_auto_enabled:
-                # Drive was only switched on because the job is long: carry on headless.
-                print(f"colab-run: {DRIVE_CONSENT_MESSAGE}", file=sys.stderr)
-                use_drive = False
-                ckpt_dir, drive_out_dir = None, None
-                durable_warning = (
-                    f"WARNING: NO DURABLE CHECKPOINTS — job={spec.job_id}: Drive needs browser "
-                    "consent, so checkpoints stay in /content/checkpoints and are fetched back."
-                )
-            elif res_dm.returncode != 0:
-                cli.stop(session)
-                raise ColabError(
-                    f"could not mount Google Drive at {cfg.drive_mount}: "
-                    f"{cli_detail(res_dm)}"
-                )
-
-        assert tar_path is not None
-        res_up = cli.upload(session, str(tar_path), "/content/job.tar.gz")
-        if res_up.returncode != 0:
-            cli.stop(session)
-            raise ColabError(
-                f"upload to {session!r} failed: {cli_detail(res_up)}"
-            )
-
-        # In headless mode (no interactive drivemount), restore any prior local checkpoints.
-        local_ckpt_dir = job_dir(cfg.state_dir, spec.job_id) / "checkpoints"
-        if not use_drive and local_ckpt_dir.is_dir():
-            ckpt_files = [p for p in local_ckpt_dir.rglob("*") if p.is_file()]
-            if ckpt_files:
-                ckpt_tar = Path(tmpdir.name) / "checkpoints.tar.gz"  # type: ignore[union-attr]
-                with tarfile.open(ckpt_tar, "w:gz") as ctf:
-                    for cp in sorted(ckpt_files):
-                        ctf.add(cp, arcname=cp.relative_to(local_ckpt_dir).as_posix(), recursive=False)
-                # The upload endpoint rejects ~1 GB bodies (500/400); send parts and join remotely.
-                part_bytes = 64 * 1024 * 1024
-                if ckpt_tar.stat().st_size <= part_bytes:
-                    res_cup = cli.upload(session, str(ckpt_tar), "/content/checkpoints.tar.gz")
-                else:
-                    parts: list[str] = []
-                    with open(ckpt_tar, "rb") as fh:
-                        while True:
-                            data = fh.read(part_bytes)
-                            if not data:
-                                break
-                            part = Path(tmpdir.name) / f"ckpt.part{len(parts):04d}"  # type: ignore[union-attr]
-                            part.write_bytes(data)
-                            remote = f"/content/ckpt.part{len(parts):04d}"
-                            for _attempt in range(3):
-                                res_cup = cli.upload(session, str(part), remote)
-                                if res_cup.returncode == 0:
-                                    break
-                            part.unlink()
-                            if res_cup.returncode != 0:
-                                break
-                            parts.append(remote)
-                    if res_cup.returncode == 0:
-                        join = (
-                            "import os\n"
-                            f"parts = {parts!r}\n"
-                            "with open('/content/checkpoints.tar.gz', 'wb') as out:\n"
-                            "    for p in parts:\n"
-                            "        with open(p, 'rb') as f:\n"
-                            "            out.write(f.read())\n"
-                            "        os.remove(p)\n"
-                            f"assert os.path.getsize('/content/checkpoints.tar.gz') == {ckpt_tar.stat().st_size}\n"
-                        )
-                        res_cup = cli.exec_code(session, join, timeout=600)
-                if res_cup.returncode != 0:
-                    cli.stop(session)
-                    raise ColabError(
-                        f"checkpoint upload to {session!r} failed: {cli_detail(res_cup)}"
-                    )
-
-        launch_code = REMOTE_LAUNCH_TEMPLATE.format(
-            job_id=spec.job_id,
-            cmd=spec.command,
-            requirements_file=spec.requirements,
-            pip_packages=spec.pip_packages,
-            drive_checkpoint_dir=ckpt_dir,
-            drive_out_dir=drive_out_dir,
-            force_resume=force_resume,
-        )
-        res_exec = cli.exec_code(session, launch_code, timeout=600)
-        if res_exec.returncode != 0:
-            cli.stop(session)
-            raise ColabError(
-                f"remote launch failed on {session!r}: {cli_detail(res_exec)}"
-            )
-    finally:
-        if tmpdir is not None:
-            tmpdir.cleanup()
 
     jdir = job_dir(cfg.state_dir, spec.job_id)
     existing: dict[str, Any] = {}
     if (jdir / "manifest.json").is_file():
         existing = json.loads((jdir / "manifest.json").read_text(encoding="utf-8"))
 
+    if existing.get("pool_token") and not existing.get("pool_released_at"):
+        from fleet.colab_pool import confirm_submit_lost
+
+        if not force_resume or not confirm_submit_lost(cfg, cli, existing):
+            raise ColabError(f"job {spec.job_id!r} already has a pool submission; watch, fetch or stop it first")
+    if force_resume and attempt != int(existing.get("attempt", 1)) + 1:
+        raise ColabError(f"job {spec.job_id!r} has already been resumed")
+
+    rel_files, total_bytes, tar_path, tmpdir = _prepare_bundle(spec, cfg, file_resolver=file_resolver)
     manifest: dict[str, Any] = {
         "job_id": spec.job_id,
         "session": session,
@@ -1864,15 +1917,36 @@ def submit_job(
         "heartbeat_interval_s": spec.heartbeat_interval_s,
         "balance_start_cu": existing.get("balance_start_cu", usage.balance_cu),
         "attempt_balance_start_cu": usage.balance_cu,
-        "launch_output": res_exec.stdout.strip(),
+        "launch_output": "",
         "exit_code": None,
         "cu_spent": float(existing.get("cu_spent", 0.0)),
     }
+    try:
+        assert tar_path is not None
+        res_exec = None
+        if (
+            gpu == "CPU" and not spec.no_pool and not spec.high_mem
+            and not (use_drive or spec.drive_subdir or spec.git_ref or spec.requirements or spec.pip_packages)
+            and spec.estimated_cu < DEFAULT_DURABLE_CHECKPOINT_EST_CU
+            and attempt == 1 and not force_resume and not jdir.exists()
+        ):
+            from fleet.colab_pool import try_submit_on_pool
+
+            res_exec = try_submit_on_pool(spec, cfg, cli, tar_path, manifest, err_out)
+        if res_exec is None:
+            res_exec = _launch_dedicated_submit(spec, cfg, cli, manifest, tar_path, force_resume=force_resume)
+    finally:
+        if tmpdir is not None:
+            tmpdir.cleanup()
+
+    session = manifest["session"]
+    manifest.update(status="running", launch_output=res_exec.stdout.strip())
     save_manifest(cfg.state_dir, spec.job_id, manifest)
     append_ledger(
         cfg.state_dir,
         {
             "event": "resume" if force_resume else "start",
+            **({"pool": True} if manifest.get("pool_token") else {}),
             "job": spec.job_id,
             "session": session,
             "attempt": attempt,
@@ -1882,7 +1956,21 @@ def submit_job(
             "bytes": total_bytes,
         },
     )
+    if manifest.get("pool_token"):
+        print(f"colab-run submit: ran on warm pool session {session}", file=err_out, flush=True)
     return manifest
+
+
+def _remote_job_root(manifest: dict[str, Any]) -> str:
+    if token := manifest.get("pool_token"):
+        if not re.fullmatch(r"[0-9a-f]{32}", token):
+            raise ColabError("invalid pool submission token")
+        return f"/content/pool/submit/{token}"
+    return "/content"
+
+
+def _job_template(template: str, manifest: dict[str, Any]) -> str:
+    return f"JOB_ROOT = {_remote_job_root(manifest)!r}\n" + template
 
 
 def watch_job(
@@ -1903,6 +1991,12 @@ def watch_job(
     """Stream status & logs until finished; emit periodic heartbeats, reattach on drops, resume on loss."""
     out = stream if stream is not None else sys.stdout
     manifest = load_manifest(cfg.state_dir, job_id)
+    if manifest.get("pool_released_at") and manifest.get("exit_code") is not None:
+        log = job_dir(cfg.state_dir, job_id) / "out" / "run.log"
+        if log.is_file():
+            with log.open(encoding="utf-8", errors="replace") as fh:
+                shutil.copyfileobj(fh, out)
+        return True, manifest["exit_code"]
     max_restarts = int(manifest.get("max_restarts", cfg.max_restarts)) if auto_resume else 0
     hb_interval = float(
         heartbeat_interval_s
@@ -1915,6 +2009,16 @@ def watch_job(
     last_fetch_mono = last_hb_mono
     last_probe: dict[str, Any] = {}
     last_log_line = ""
+
+    def save_watch_status(status: str, **updates: Any) -> dict[str, Any]:
+        with _job_lock(cfg, job_id) as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            current = load_manifest(cfg.state_dir, job_id)
+            if (current.get("session") == manifest["session"] and current.get("pool_token") == manifest.get("pool_token")
+                    and not current.get("pool_released_at")):
+                current.update(status=status, updated_at=utc_now_iso(), **updates)
+                save_manifest(cfg.state_dir, job_id, current)
+            return current
 
     def _emit_heartbeat(probe: dict[str, Any], *, alive_override: bool | None = None) -> None:
         usage_now: UsageInfo | None = None
@@ -1960,7 +2064,7 @@ def watch_job(
     while True:
         session = str(manifest["session"])
         poll_s = int(manifest.get("poll_interval_s", cfg.poll_interval_s))
-        watch_code = REMOTE_WATCH_TEMPLATE.format(poll_s=max(1, poll_s))
+        watch_code = _job_template(REMOTE_WATCH_TEMPLATE, manifest).format(poll_s=max(1, poll_s))
         poll_timeout = max(60.0, float(poll_s) + 30.0)
 
         session_lost = False
@@ -2025,17 +2129,12 @@ def watch_job(
             if m_done:
                 raw_rc = m_done.group(1)
                 rc = int(raw_rc) if raw_rc.lstrip("-").isdigit() else None
-                manifest["status"] = "finished" if rc == 0 else "failed"
-                manifest["exit_code"] = rc
-                manifest["updated_at"] = utc_now_iso()
-                save_manifest(cfg.state_dir, job_id, manifest)
-                return True, rc
+                current = save_watch_status("finished" if rc == 0 else "failed", exit_code=rc)
+                return True, current.get("exit_code")
 
             if "MISSING_PID" in res.stdout:
-                manifest["status"] = "failed"
-                manifest["updated_at"] = utc_now_iso()
-                save_manifest(cfg.state_dir, job_id, manifest)
-                return False, None
+                current = save_watch_status("failed")
+                return current.get("exit_code") is not None, current.get("exit_code")
 
             if saw_poll_alive and res.returncode == 0:
                 reattach_failures = 0
@@ -2043,7 +2142,9 @@ def watch_job(
                 if hb_interval > 0 and (now_m - last_hb_mono) >= hb_interval:
                     _emit_heartbeat(poll_probe or last_probe)
                     last_hb_mono = now_m
-                if fetch_every_s > 0 and (now_m - last_fetch_mono) >= fetch_every_s:
+                # Each snapshot re-downloads the whole output tarball; skip them on a metered link.
+                metered = (Path.home() / ".local/state/METERED_LINK").exists()
+                if fetch_every_s > 0 and not metered and (now_m - last_fetch_mono) >= fetch_every_s:
                     last_fetch_mono = now_m
                     try:
                         snap = fetch_job(job_id, cfg, cli)
@@ -2068,6 +2169,19 @@ def watch_job(
         if not session_lost:
             return False, None
 
+        if manifest.get("pool_token"):
+            from fleet.colab_pool import confirm_submit_lost
+
+            with _job_lock(cfg, job_id) as lock:
+                fcntl.flock(lock, fcntl.LOCK_EX)
+                current = load_manifest(cfg.state_dir, job_id)
+                if current.get("pool_token") != manifest["pool_token"]:
+                    return False, None
+                if current.get("pool_released_at"):
+                    if current["status"] != "session_lost":
+                        return current.get("exit_code") is not None, current.get("exit_code")
+                elif not confirm_submit_lost(cfg, cli, current):
+                    return False, None  # A failed watch or status call alone cannot authorize replay.
         attempt = int(manifest.get("attempt", 1))
         if attempt > max_restarts:
             print(
@@ -2075,9 +2189,7 @@ def watch_job(
                 file=sys.stderr,
                 flush=True,
             )
-            manifest["status"] = "disconnected"
-            manifest["updated_at"] = utc_now_iso()
-            save_manifest(cfg.state_dir, job_id, manifest)
+            save_watch_status("disconnected")
             return False, None
 
         print(
@@ -2090,6 +2202,7 @@ def watch_job(
             job_id,
             cfg,
             cli,
+            expected_session=session,
             policy_check=policy_check,
             file_resolver=file_resolver,
         )
@@ -2100,11 +2213,14 @@ def resume_job(
     cfg: ColabConfig,
     cli: ColabCLI,
     *,
+    expected_session: str | None = None,
     policy_check: Callable[[ColabCLI, ColabConfig, JobSpec], tuple[UsageInfo, dict[str, Any]]] | None = None,
     file_resolver: Callable[[Path, Sequence[str], ColabConfig], list[str]] | None = None,
 ) -> dict[str, Any]:
     """Resume a disconnected job on a fresh runtime using Drive or saved local checkpoints."""
     manifest = load_manifest(cfg.state_dir, job_id)
+    if expected_session is not None and manifest["session"] != expected_session:
+        raise ColabError(f"job {job_id!r} has already been resumed")
     next_attempt = int(manifest.get("attempt", 1)) + 1
     spec = JobSpec(
         job_id=job_id,
@@ -2292,7 +2408,7 @@ def status_job(
     gpu = str(manifest.get("gpu", DEFAULT_GPU))
     elapsed_s = elapsed_seconds_from_manifest(manifest)
     heartbeat = load_heartbeat(cfg.state_dir, job_id)
-    code = REMOTE_STATUS_TEMPLATE.format(drive_checkpoint_dir=manifest.get("drive_checkpoint_dir"))
+    code = _job_template(REMOTE_STATUS_TEMPLATE, manifest).format(drive_checkpoint_dir=manifest.get("drive_checkpoint_dir"))
 
     budget = max(0.05, float(timeout_s))
     deadline = time.monotonic() + budget
@@ -2408,7 +2524,7 @@ def ps_sessions(
     by_session: dict[str, dict[str, Any]] = {}
     for mf in manifests:
         sess = str(mf.get("session") or "")
-        if sess and sess not in by_session:
+        if sess and sess not in by_session and not mf.get("pool_released_at"):
             by_session[sess] = mf
 
     # Step 1: fetch active sessions and usage in parallel within the first slice of the deadline.
@@ -2478,7 +2594,7 @@ def ps_sessions(
         probe_results[sname] = slot
         try:
             rem = max(0.1, deadline - time.monotonic())
-            code = REMOTE_PROBE_TEMPLATE.format(
+            code = _job_template(REMOTE_PROBE_TEMPLATE, mf or {}).format(
                 drive_checkpoint_dir=mf.get("drive_checkpoint_dir") if mf else None
             )
             slot["res"] = _exec_code_bounded(cli, sname, code, rem)
@@ -2584,21 +2700,76 @@ def fetch_job(
     download_timeout_s: float = 1800.0,
 ) -> Path:
     """Pack and download ``/content/out`` and checkpoints into ``~/.local/state/colab-runs/<job>/``."""
+    with _job_lock(cfg, job_id) as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        return _fetch_job_locked(job_id, cfg, cli, pack_timeout_s, download_timeout_s)
+
+
+class _OutputArchive(gzip.GzipFile):
+    """Check the tick budget while tarfile copies each chunk, including inside a large member."""
+    def __init__(self, path: Path, deadline: float | None):
+        super().__init__(path, "rb")
+        self.deadline = deadline
+
+    def read(self, size: int = -1) -> bytes:
+        if self.deadline is not None and time.monotonic() >= self.deadline:
+            raise ColabError("pool tick collection deadline reached while unpacking outputs")
+        return super().read(size)
+
+
+def _output_member(member: tarfile.TarInfo, destination: str) -> tarfile.TarInfo | None:
+    # Only output trees belong in a job archive. The manifest alongside them controls the lease.
+    member = tarfile.data_filter(member, destination)
+    if member is None:
+        return None
+    root = Path(destination)
+    paths = [root / member.name]
+    if member.issym():
+        paths.append(paths[0].parent / member.linkname)
+    elif member.islnk():
+        paths.append(root / member.linkname)
+    for path in paths:
+        rel = path.resolve().relative_to(root.resolve())
+        if not rel.parts or rel.parts[0] not in ("out", "checkpoints", "drive_checkpoints"):
+            raise ColabError("output archive contains a path outside the job outputs")
+    return member
+
+
+def _fetch_job_locked(
+    job_id: str, cfg: ColabConfig, cli: ColabCLI, pack_timeout_s: float, download_timeout_s: float,
+    *, tick_deadline: float | None = None, tick_usage: UsageInfo | None = None,
+) -> Path:
     manifest = load_manifest(cfg.state_dir, job_id)
+    if manifest.get("pool_released_at"):
+        if manifest.get("status") == "finished-unfetched":
+            raise ColabError(f"job {job_id!r} finished, but its outputs were left uncollected and the runtime was recycled")
+        if manifest.get("status") in ("finished", "failed") and manifest.get("fetched_at") and manifest.get("exit_code") is not None:
+            return Path(manifest["out_dir"])
+        raise ColabError(f"the runtime for job {job_id!r} was recycled (status {manifest['status']})")
     session = str(manifest["session"])
-    pack_res = _exec_code_bounded(cli, session, REMOTE_PACK_OUT, pack_timeout_s)
+    code = _job_template(REMOTE_PACK_OUT, manifest)
+    if tick_deadline is None:
+        pack_res = _exec_code_bounded(cli, session, code, pack_timeout_s)
+    else:
+        pack_res = cli.exec_code(session, code, timeout=pack_timeout_s, hard_timeout=pack_timeout_s)
     if pack_res.returncode != 0:
         raise ColabError(f"could not pack outputs on {session!r}: {cli_detail(pack_res)}")
 
     jdir = job_dir(cfg.state_dir, job_id)
     jdir.mkdir(parents=True, exist_ok=True)
     local_tar = jdir / "out.tar.gz"
-    dl_res = cli.download(session, "/content/out.tar.gz", str(local_tar), timeout=max(1, int(download_timeout_s)))
+    remote_tar = f"{_remote_job_root(manifest)}/out.tar.gz"
+    if tick_deadline is not None:
+        download_timeout_s = min(download_timeout_s, tick_deadline - time.monotonic())
+        if download_timeout_s < 1:
+            raise ColabError("pool tick collection deadline reached")
+    dl_res = cli.download(session, remote_tar, str(local_tar), timeout=max(1, int(download_timeout_s)))
     if dl_res.returncode != 0:
         raise ColabError(f"download from {session!r} failed: {cli_detail(dl_res)}")
 
-    with tarfile.open(local_tar, "r:gz") as tf:
-        tf.extractall(jdir, filter="data")
+    with _OutputArchive(local_tar, tick_deadline) as archive, tarfile.open(fileobj=archive, mode="r:") as tf:
+        tf.extractall(jdir, filter=_output_member)
+        has_exit = any(m.name == "out/exit_code" and m.isfile() for m in tf.getmembers())
     try:
         local_tar.unlink()
     except OSError:
@@ -2606,14 +2777,27 @@ def fetch_job(
 
     out_dir = jdir / "out"
     rc_file = out_dir / "exit_code"
-    if rc_file.is_file():
+    fetched_rc = None
+    if has_exit and rc_file.is_file():
         raw_rc = rc_file.read_text(encoding="utf-8", errors="replace").strip()
-        if raw_rc.lstrip("-").isdigit():
-            manifest["exit_code"] = int(raw_rc)
+        if re.fullmatch(r"-?[0-9]{1,10}", raw_rc):
+            fetched_rc = int(raw_rc)
+    if manifest.get("pool_token") and manifest.get("exit_code") is not None and fetched_rc != manifest["exit_code"]:
+        raise ColabError("finished job archive is missing the expected out/exit_code")
+    if fetched_rc is not None:
+        manifest["exit_code"] = fetched_rc
     manifest["fetched_at"] = utc_now_iso()
+    manifest["fetched_exit_code"] = fetched_rc
     manifest["out_dir"] = str(out_dir)
     save_manifest(cfg.state_dir, job_id, manifest)
     append_ledger(cfg.state_dir, {"event": "fetch", "job": job_id, "session": session, "out_dir": str(out_dir)})
+    if manifest.get("pool_token") and manifest.get("exit_code") is not None:
+        from fleet.colab_pool import _finish_pool_submit_locked, finish_pool_submit
+
+        if tick_deadline is None:
+            finish_pool_submit(cfg, cli, manifest, completed=True)
+        else:
+            _finish_pool_submit_locked(cfg, cli, manifest, completed=True, usage=tick_usage)
     return out_dir
 
 
@@ -2635,8 +2819,8 @@ def stop_job(
     session = str(manifest["session"])
 
     # 1. Liveness guardrail: refuse to stop a live, progressing job unless --kill is passed.
-    if check_liveness and not kill:
-        probe_code = REMOTE_PROBE_TEMPLATE.format(
+    if check_liveness and not kill and not manifest.get("pool_released_at"):
+        probe_code = _job_template(REMOTE_PROBE_TEMPLATE, manifest).format(
             drive_checkpoint_dir=manifest.get("drive_checkpoint_dir")
         )
         probe_deadline = time.monotonic() + max(0.05, float(probe_timeout_s))
@@ -2711,12 +2895,36 @@ def stop_job(
                 flush=True,
             )
         elif isinstance(out_path, Path):
+            current = load_manifest(cfg.state_dir, job_id)
+            if current.get("pool_token") != manifest.get("pool_token") or current["session"] != session:
+                raise ColabError(f"job {job_id!r} has been replaced")
             fetched_before_stop = True
             fetched_out_dir = str(out_path)
-            manifest = load_manifest(cfg.state_dir, job_id)
+            manifest = current
 
     # 3. Stop runtime and record CU delta.
     from fleet.colab_guard import record_usage  # imported here: colab_guard imports this module
+
+    if manifest.get("pool_token"):
+        from fleet.colab_pool import finish_pool_submit
+
+        with _job_lock(cfg, job_id) as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            current = load_manifest(cfg.state_dir, job_id)
+            if current.get("pool_token") != manifest["pool_token"]:
+                raise ColabError(f"job {job_id!r} has been replaced")
+            manifest = current
+            if (not manifest.get("pool_released_at") and manifest.get("exit_code") is not None
+                    and manifest.get("fetched_exit_code") != manifest["exit_code"]):
+                manifest["status"] = "finished-unfetched"
+            res = finish_pool_submit(cfg, cli, manifest, completed=manifest.get("exit_code") is not None)
+        return {
+            "job_id": job_id, "session": session, "stop_rc": res.returncode,
+            "stdout": res.stdout.strip(), "stderr": res.stderr.strip(),
+            "balance_after_cu": manifest.get("balance_end_cu"), "cu_spent": manifest["cu_spent"],
+            "fetched_before_stop": fetched_before_stop, "fetched_out_dir": fetched_out_dir,
+            "fetch_error": fetch_error,
+        }
 
     before = cli.usage()
     res = cli.stop(session)
@@ -2818,7 +3026,13 @@ def build_parser() -> argparse.ArgumentParser:
         p = sub.add_parser(
             name,
             help="Submit a job (and watch/fetch/stop when using 'run')",
+            description=("Launch an eligible short CPU job on a free warm session, or start a fresh runtime. "
+                         "Submit returns after launch. Use the job ID to watch or fetch outputs.")
+            if name in ("submit", "start") else None,
         )
+        if name in ("submit", "start"):
+            p.add_argument("--no-pool", action="store_true",
+                           help="Start a fresh runtime even when a warm CPU pool session can take this job")
         p.add_argument("--job", "--session", dest="job_id", default=None, help="Job/session identifier")
         p.add_argument("--dir", dest="source_dir", type=Path, default=None, help="Source directory (default: cwd)")
         p.add_argument("--git-ref", default=None, help="Git ref to export via git archive instead of working dir")
@@ -3011,6 +3225,8 @@ def _spec_from_args(args: argparse.Namespace, command: list[str], cfg: ColabConf
         heartbeat_interval_s=cfg.heartbeat_interval_s if args.heartbeat is None else args.heartbeat,
         floor_cu=args.floor,
         daily_budget_cu=args.daily_budget,
+        no_pool=(args.subcmd == "run" or getattr(args, "no_pool", False)
+                 or (args.max_restarts is not None and args.max_restarts > 0)),
         estimated_cu=float(args.est_cu or 0.0),
     )
 
@@ -3213,6 +3429,11 @@ def main(argv: Sequence[str] | None = None) -> int:
                     print(manifest["durable_checkpoint_warning"])
                 if manifest.get("launch_output"):
                     print(manifest["launch_output"])
+                if not manifest.get("use_drive"):
+                    print(
+                        f"colab-run: no Drive mirror; a reclaimed runtime loses unfetched output. Keep "
+                        f"`colab-run watch {manifest['job_id']}` running in the background (it fetches every 600 s)."
+                    )
             return 0
 
         if args.subcmd == "run":
@@ -3237,7 +3458,9 @@ def main(argv: Sequence[str] | None = None) -> int:
             out_dir: Path | None = None
             stop_info: dict[str, Any] | None = None
             try:
-                finished, rc = watch_job(spec.job_id, cfg, cli)
+                finished, rc = watch_job(
+                    spec.job_id, cfg, cli, fetch_every_s=0.0 if manifest.get("use_drive") else 600.0
+                )
                 if finished:
                     out_dir = fetch_job(spec.job_id, cfg, cli)
             finally:

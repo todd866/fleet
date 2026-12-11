@@ -22,6 +22,10 @@ Fleet can route self-contained compute jobs (Rust/Lean/Python/Node/Julia/R/make 
 | `colab-run stop <job> [--kill] [--fetch-timeout S]` | Check remote liveness first (refuses without `--kill` if alive and progressing in the last 15 min or GPU util > 10%), fetch `/content/out` and checkpoints best-effort (bounded time), then stop and record CU in `~/.local/state/colab-runs/ledger.jsonl`. |
 | `colab-run list [--json]` | List tracked jobs in `~/.local/state/colab-runs/`. |
 
+`colab-run submit` and its `start` alias use a free warm session for eligible, short CPU jobs in a git worktree. They return after launch and upload only the explicit allow-list. Use `watch` and `fetch` with the printed job ID as usual. Fetching completed outputs or stopping the job releases its session. Submit starts a fresh runtime if the pool is busy or the job requests a GPU, high RAM, Drive checkpoints, explicit restarts, a Git ref, or dependency installation. Pass `--no-pool` to force a fresh runtime.
+
+Every five minutes the pool tick checks submitted jobs for their exit code and fetches finished outputs and checkpoints into the usual local job directory. Collection shares a two-minute budget across jobs. A failed collection keeps the claim for another tick. After three failed ticks or an hour since the job finished, the tick releases the claim and records `finished-unfetched` in the manifest and ledger. A later `fetch` reports that the runtime was recycled. A reclaimed runtime is recorded as `session_lost`.
+
 ### Dry-run mode
 
 Pass `--dry-run` to `submit`, `start`, or `run` to validate the allow-list, privacy/secret rules, GPU opt-in, and daily budget without provisioning a runtime or uploading anything:
