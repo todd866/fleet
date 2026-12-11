@@ -33,6 +33,11 @@ regex = '\bgit\s+push\b'
 why = "git push"
 
 [[match]]
+field = "git_subcommand"
+regex = '^push$'
+why = "git push with global options"
+
+[[match]]
 field = "cmd"
 regex = '\bgh\s+repo\s+create\b'
 why = "repository creation"
@@ -43,9 +48,8 @@ regex = '\b(trash|agent-bin)\b'
 why = "trash or agent-bin"
 
 [[match]]
-field = "path"
+field = "write_path"
 regex = '/(\.config/fleet|\.local/bin)/|\.plist$'
-tool = '^(Write|Edit)$'
 why = "write to fleet config, local bin, or a plist"
 
 [[match]]

@@ -66,8 +66,12 @@ fn iso_dates() {
 
 /// The hook, placed in a temporary tree by flags: it takes no path from the environment.
 fn hook_at(home: &std::path::Path, state: &std::path::Path, ledger: Option<&str>) -> Command {
+    provider_hook_at("claude", home, state, ledger)
+}
+
+fn provider_hook_at(provider: &str, home: &std::path::Path, state: &std::path::Path, ledger: Option<&str>) -> Command {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_agentkit"));
-    cmd.args(["hook", "claude", "all", "--home"])
+    cmd.args(["hook", provider, "all", "--home"])
         .arg(home)
         .arg("--state")
         .arg(state)
@@ -92,6 +96,80 @@ fn run_hook(state: &PathBuf, ledger_env: Option<&str>, payload: &str) -> (String
     child.stdin.take().unwrap().write_all(payload.as_bytes()).unwrap();
     let out = child.wait_with_output().unwrap();
     (String::from_utf8_lossy(&out.stdout).into_owned(), out.status.code().unwrap_or(-1))
+}
+
+fn coverage_row(provider: &str, call: Value, backend: Option<&str>) -> Value {
+    let state = tmpdir(std::thread::current().name().unwrap());
+    let mut cmd = provider_hook_at(provider, &state, &state, None);
+    cmd.env_remove("AGENTKIT_BACKEND").env_remove("AGENTKIT_BRIEF").env_remove("AGENTKIT_JOB_LABEL");
+    if let Some(model) = backend {
+        cmd.env("AGENTKIT_BACKEND", model);
+    }
+    let mut child = cmd.spawn().unwrap();
+    child.stdin.take().unwrap().write_all(call.to_string().as_bytes()).unwrap();
+    assert!(child.wait_with_output().unwrap().status.success());
+    let row = parse_line(&fs::read_to_string(ledger::ledger_path(&state)).unwrap());
+    fs::remove_dir_all(state).unwrap();
+    assert_eq!(row["decision"], "allow", "{row}");
+    row
+}
+
+#[test]
+fn coverage_codex_command_forms_reach_the_ledger() {
+    for (call, command) in [
+        (json!({"tool_name":"exec_command","tool_input":{"cmd":"git push origin main"}}), "git push origin main"),
+        (json!({"tool_name":"exec_command","tool_input":{"cmd":["git","push","origin","main"]}}), "git push origin main"),
+        (json!({"tool_input":{"argv":["git","push","origin","main"]}}), "git push origin main"),
+        (json!({"command":["git","push","origin","main"]}), "git push origin main"),
+        (json!({"cmd":"git push origin main"}), "git push origin main"),
+        (json!({"argv":["git","push","origin","main"]}), "git push origin main"),
+        (json!({"tool_input":{"command":["bash","-lc","git push origin main"]}}), "bash -lc 'git push origin main'"),
+    ] {
+        let row = coverage_row("codex", call, None);
+        assert_eq!(row["cmd"], command, "{row}");
+        assert_eq!(row["sensitive"], true, "{row}");
+        assert_eq!(row["task"], "unknown");
+    }
+}
+
+#[test]
+fn coverage_native_file_writers_tag_sensitive_paths() {
+    for name in ["write_to_file", "write_file", "replace_file_content", "multi_replace_file_content", "edit_file"] {
+        let row = coverage_row("agy", json!({"toolCall":{"name":name,"args":{"TargetFile":"/tmp/job.plist"}}}), None);
+        assert_eq!(row["path"], "/tmp/job.plist");
+        assert_eq!(row["sensitive"], true, "{name}: {row}");
+        assert_eq!(row["task"], "unknown");
+    }
+    for (name, key) in [("Write","file_path"), ("Edit","file_path"), ("MultiEdit","file_path"), ("NotebookEdit","notebook_path")] {
+        let row = coverage_row("claude", json!({"tool_name":name,"tool_input":{key:"/tmp/job.plist"}}), None);
+        assert_eq!(row["sensitive"], true, "{name}: {row}");
+    }
+    let read = coverage_row("agy", json!({"toolCall":{"name":"view_file","args":{"AbsolutePath":"/tmp/job.plist"}}}), None);
+    assert_eq!(read["path"], "/tmp/job.plist");
+    assert!(read.get("sensitive").is_none());
+}
+
+#[test]
+fn coverage_git_global_options_preserve_push_sensitivity() {
+    for cmd in ["git -C '/tmp/my repo' push", "git -c a.b=c push", "git --repo origin push",
+                "git --repo=origin push", "git -C /tmp -c a.b=c push --repo=origin",
+                "git -c user.name='Build Agent' push", r"git -C /tmp/my\ repo push"] {
+        let row = coverage_row("cursor", json!({"command":cmd}), None);
+        assert_eq!(row["cmd"], cmd);
+        assert_eq!(row["sensitive"], true, "{row}");
+        assert_eq!(row["task"], "unknown");
+    }
+    let read = coverage_row("cursor", json!({"command":"git -C /tmp log --grep push"}), None);
+    assert!(read.get("sensitive").is_none());
+}
+
+#[test]
+fn coverage_backend_is_separate_from_the_harness() {
+    let call = json!({"tool_name":"Bash","tool_input":{"command":"ls"}});
+    let row = coverage_row("claude", call.clone(), Some("glm-5.4"));
+    assert_eq!(row["provider"], "claude");
+    assert_eq!(row["backend"], "glm-5.4");
+    assert!(coverage_row("claude", call, None).get("backend").is_none());
 }
 
 #[test]

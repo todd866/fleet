@@ -1893,6 +1893,7 @@ def watch_job(
     max_reattach: int = 6,
     auto_resume: bool = True,
     heartbeat_interval_s: int | None = None,
+    fetch_every_s: float = 0.0,
     stream: Any = None,
     policy_check: Callable[[ColabCLI, ColabConfig, JobSpec], tuple[UsageInfo, dict[str, Any]]] | None = None,
     file_resolver: Callable[[Path, Sequence[str], ColabConfig], list[str]] | None = None,
@@ -1909,6 +1910,9 @@ def watch_job(
         else manifest.get("heartbeat_interval_s", cfg.heartbeat_interval_s)
     )
     last_hb_mono = monotonic_fn()
+    # Snapshot outputs while the job runs: a reclaimed runtime with no Drive mirror loses everything not yet
+    # fetched (11 Dec 2026: a T4 station run was reclaimed at ~40 min and lost all its output).
+    last_fetch_mono = last_hb_mono
     last_probe: dict[str, Any] = {}
     last_log_line = ""
 
@@ -2039,6 +2043,13 @@ def watch_job(
                 if hb_interval > 0 and (now_m - last_hb_mono) >= hb_interval:
                     _emit_heartbeat(poll_probe or last_probe)
                     last_hb_mono = now_m
+                if fetch_every_s > 0 and (now_m - last_fetch_mono) >= fetch_every_s:
+                    last_fetch_mono = now_m
+                    try:
+                        snap = fetch_job(job_id, cfg, cli)
+                        print(f"[colab-run] snapshot of outputs saved to {snap}", file=out, flush=True)
+                    except (ColabError, OSError, tarfile.TarError) as exc:
+                        print(f"[colab-run] snapshot failed (job keeps running): {exc}", file=out, flush=True)
                 sleep_fn(max(0.0, float(poll_s)))
                 continue
 
@@ -2873,6 +2884,13 @@ def build_parser() -> argparse.ArgumentParser:
                 default=None,
                 help=f"Heartbeat interval in seconds (default: {DEFAULT_HEARTBEAT_INTERVAL_S})",
             )
+            p.add_argument(
+                "--fetch-every",
+                type=float,
+                default=600.0,
+                help="Fetch a snapshot of /content/out every N seconds while the job runs, so a reclaimed "
+                "runtime loses at most N seconds of output (default 600; 0 turns it off)",
+            )
         if name == "status":
             p.add_argument(
                 "--timeout",
@@ -3277,6 +3295,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 cli,
                 auto_resume=not args.no_auto_resume,
                 heartbeat_interval_s=args.heartbeat,
+                fetch_every_s=float(args.fetch_every),
             )
             return 0 if (finished and rc == 0) else 1
 

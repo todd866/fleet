@@ -36,9 +36,9 @@ fn rules() -> &'static [Rule] {
             .r#match
             .into_iter()
             .map(|raw| {
-                if !matches!(raw.field.as_str(), "tool" | "cmd" | "path" | "decision") {
+                if !matches!(raw.field.as_str(), "tool" | "cmd" | "git_subcommand" | "path" | "write_path" | "decision") {
                     panic!(
-                        "sensitive.toml: field {:?} is not tool, cmd, path, or decision",
+                        "sensitive.toml: unknown match field {:?}",
                         raw.field
                     );
                 }
@@ -64,14 +64,16 @@ fn hits(re: &Regex, text: &str) -> bool {
 /// True when this tool call is one the security review should see.
 pub fn is_sensitive(tool: &str, cmd: &str, path: &str, decision: &str) -> bool {
     rules().iter().any(|rule| {
-        let hay = match rule.field.as_str() {
-            "tool" => tool,
-            "cmd" => cmd,
-            "path" => path,
-            "decision" => decision,
-            _ => return false,
+        let matched = match rule.field.as_str() {
+            "tool" => hits(&rule.re, tool),
+            "cmd" => hits(&rule.re, cmd),
+            "git_subcommand" => crate::guard::matches_git_subcommand(cmd, |sub| hits(&rule.re, sub)),
+            "write_path" => crate::guard::writes_file(tool) && hits(&rule.re, path),
+            "path" => hits(&rule.re, path),
+            "decision" => hits(&rule.re, decision),
+            _ => false,
         };
-        if !hits(&rule.re, hay) {
+        if !matched {
             return false;
         }
         match &rule.tool {

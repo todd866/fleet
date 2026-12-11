@@ -56,7 +56,7 @@ class TripwireTest(unittest.TestCase):
         self.keys = self.home / "authorized_keys"
         self.keys.write_text("ssh-ed25519 AAAA one\n")
         self.config = {"files": [str(self.keys)], "summon": ["/bin/echo", "{brief}"], "mail_to": "hub:fleet"}
-        self.wires = {"files": self.tw.wire_files}
+        self.wires = {"files": self.tw.wire_files, "providers": self.tw.wire_providers}
         self.spawn, self.runner = Spawned(), Ran()
         self.tw.job_pid = lambda label: None   # never ask the real launchd which job this is
         self.tw.PROVIDER_DIRS = []             # nor find a real provider program on this machine
@@ -105,8 +105,13 @@ class TripwireTest(unittest.TestCase):
         real = self.tw.subprocess.run
 
         def fake(argv, **kwargs):
-            if argv and argv[0] == "/usr/bin/codesign" and argv[-1] in by_path:
-                spec = by_path[argv[-1]]
+            if argv and argv[0] == "/usr/bin/codesign":
+                copy = pathlib.Path(argv[-1])
+                spec = next((v for path, v in by_path.items()
+                             if pathlib.Path(path).stat().st_size == copy.stat().st_size
+                             and pathlib.Path(path).read_bytes() == copy.read_bytes()), None)
+                if spec is None:
+                    return real(argv, **kwargs)
                 if "-dv" in argv:
                     return types.SimpleNamespace(returncode=0, stdout="", stderr=spec["dv"])
                 return types.SimpleNamespace(returncode=spec.get("verify", 0), stdout="", stderr="")
@@ -782,7 +787,7 @@ class TripwireTest(unittest.TestCase):
         self.assertNotIn("PYTHONPATH", ran)
         self.assertEqual(self.tw.reports.sealed_verdict(incident, self.tw.key()), "VERDICT: SUSPICIOUS")
         self.assertEqual(self.tw.receipt(incident, "primary"), {"gemini": "complete"})
-        self.assertIn(os.path.realpath(real / "agy"), self.tw.wire_files(self.config))   # and the provider is watched
+        self.assertEqual(self.tw.wire_providers(self.config)["agy"]["path"], os.path.realpath(real / "agy"))
 
     def test_a_provider_program_replaced_after_the_summons_is_not_used(self):
         real = self.provider("real", "VERDICT: SUSPICIOUS\nNo cause found.")
@@ -797,6 +802,60 @@ class TripwireTest(unittest.TestCase):
         self.assertEqual(outcome["gemini"], "provider CLI unavailable")
         self.assertIn("changed after tripwire summoned", outcome["agy"])
 
+    def test_provider_path_changes_require_accept_even_on_a_later_review(self):
+        old = self.provider("original", "fixture")
+        new = self.provider("replacement", "fixture")
+        self.tw.PROVIDER_DIRS = [str(old)]
+        self.check()
+        self.assertEqual(self.tw.pinned_providers()["agy"]["path"], str((old / "agy").resolve()))
+        self.tw.PROVIDER_DIRS = [str(new), str(old)]
+        self.assertEqual(self.tw.pinned_providers(), {})
+        self.check(now=1300)
+        [incident] = self.incidents()
+        change, = self.record(incident.parent)["changes"]
+        self.assertEqual(change["what"], "agy")
+        self.assertIn(str((old / "agy").resolve()), json.dumps(change["before"]))
+        self.assertIn(str((new / "agy").resolve()), json.dumps(change["after"]))
+        self.check(now=1600)
+        self.assertEqual(self.incidents(), [incident])
+        self.assertEqual(self.tw.pinned_providers(), {})
+        self.accept()
+        self.assertEqual(self.tw.pinned_providers()["agy"]["path"], str((new / "agy").resolve()))
+
+    def test_new_and_missing_provider_paths_raise_incidents(self):
+        self.check()
+        folder = self.provider("new", "fixture")
+        self.tw.PROVIDER_DIRS = [str(folder)]
+        self.check(now=1300)
+        self.assertEqual(len(self.incidents()), 1)
+        self.assertEqual(self.tw.pinned_providers(), {})
+        self.accept()
+        self.tw.PROVIDER_DIRS = []
+        self.check(now=1600)
+        self.assertEqual(len(self.incidents()), 2)
+        self.tw.PROVIDER_DIRS = [str(folder)]
+        self.assertEqual(self.tw.pinned_providers(), {})
+
+    def test_pending_review_rechecks_the_selected_provider_path(self):
+        original = self.provider("original", "fixture")
+        replacement = self.provider("replacement", "fixture")
+        link = self.home / "bin" / "agy"
+        link.parent.mkdir()
+        link.symlink_to(original / "agy")
+        self.tw.PROVIDER_DIRS = [str(link.parent)]
+        self.config["summon"] = ["tripwire-investigate", "--engine", "gemini"]
+        self.spawn.pid = os.getpid()
+        with mock.patch.object(self.tw, "process_start", return_value="fixture start"):
+            incident = self.hold_keys()
+            self.assertEqual(self.record(incident)["reviews"]["primary"]["providers"]["agy"]["path"],
+                             str((original / "agy").resolve()))
+            link.unlink()
+            link.symlink_to(replacement / "agy")
+            self.assertEqual(self.tw.review(incident.name, "primary", wait=0), 1)
+        self.assertEqual(self.tw.receipt(incident, "primary")["gemini"], "provider CLI unavailable")
+        self.assertFalse((original / "ran").exists())
+        self.assertFalse((replacement / "ran").exists())
+
     def test_a_provider_program_replaced_before_the_check_is_raised_and_cannot_vouch_for_that_check(self):
         real = self.provider("real", "VERDICT: SUSPICIOUS\nNo cause found.")
         self.tw.PROVIDER_DIRS = [str(real)]
@@ -808,7 +867,7 @@ class TripwireTest(unittest.TestCase):
         self.check(now=1300.0)
         incident = self.incidents()[0].parent
         record = self.record(incident)
-        self.assertEqual(sorted(c["what"] for c in record["changes"]), sorted([str(self.keys), os.path.realpath(real / "agy")]))
+        self.assertEqual(sorted(c["what"] for c in record["changes"]), sorted([str(self.keys), "agy"]))
         self.assertEqual(record["reviews"]["primary"]["providers"], {})
         self.assertEqual(self.tw.review(incident.name, "primary"), 1)
         self.assertFalse((incident / "report.md").exists())
@@ -1505,7 +1564,7 @@ class TripwireTest(unittest.TestCase):
         self.assertEqual(self.tw.release("anything", self.config, owner=True), 1)
 
     def signed(self, path, team="EQHXZ8M8AV", verify=0, dv=None):
-        text = dv if dv is not None else f"TeamIdentifier={team}\n"
+        text = dv if dv is not None else f"TeamIdentifier={team}\nIdentifier=fixture.product\n"
         return {str(path): {"dv": text, "verify": verify}}
 
     def test_a_macho_fingerprint_records_its_signing_team(self):
@@ -1518,14 +1577,17 @@ class TripwireTest(unittest.TestCase):
             calls.append((list(argv), kwargs.get("timeout")))
             if "--verify" in argv:
                 return types.SimpleNamespace(returncode=0, stdout="", stderr="")
-            return types.SimpleNamespace(returncode=0, stdout="", stderr="TeamIdentifier=EQHXZ8M8AV\n")
+            return types.SimpleNamespace(returncode=0, stdout="", stderr="TeamIdentifier=EQHXZ8M8AV\nIdentifier=fixture.product\n")
 
         with mock.patch.object(self.tw.subprocess, "run", fake):
             value = self.tw.fingerprint(path)
-        self.assertEqual(value, f"sha:{self.sha16(path)}|team:EQHXZ8M8AV|sig:ok")
+        self.assertEqual(value, f"sha:{self.sha16(path)}|team:EQHXZ8M8AV|id:fixture.product|sig:ok")
+        copy = calls[0][0][-1]
+        self.assertNotEqual(copy, str(path))
+        self.assertFalse(pathlib.Path(copy).exists())
         self.assertEqual(calls, [
-            (["/usr/bin/codesign", "-dv", "--verbose=2", str(path)], 20),
-            (["/usr/bin/codesign", "--verify", "--strict", str(path)], 20),
+            (["/usr/bin/codesign", "-dv", "--verbose=2", copy], 20),
+            (["/usr/bin/codesign", "--verify", "--strict", copy], 20),
         ])
 
     def test_an_adhoc_macho_records_no_team_even_when_it_names_one(self):
@@ -1533,25 +1595,25 @@ class TripwireTest(unittest.TestCase):
         dv = "Signature=adhoc\nflags=0x2(adhoc)\nTeamIdentifier=EQHXZ8M8AV\n"
         with self.codesign(self.signed(path, dv=dv, verify=0)):
             value = self.tw.fingerprint(path)
-        self.assertEqual(value, f"sha:{self.sha16(path)}|team:|sig:ok")
+        self.assertEqual(value, f"sha:{self.sha16(path)}|team:|id:|sig:ok")
 
     def test_an_unsigned_macho_records_a_bad_signature_and_no_team(self):
         path = self.macho("tool", b"v1")
         with self.codesign(self.signed(path, dv="code object is not signed at all\n", verify=1)):
             value = self.tw.fingerprint(path)
-        self.assertEqual(value, f"sha:{self.sha16(path)}|team:|sig:bad")
+        self.assertEqual(value, f"sha:{self.sha16(path)}|team:|id:|sig:bad")
 
     def test_a_signature_with_team_identifier_not_set_records_an_empty_team(self):
         path = self.macho("tool", b"v1")
         with self.codesign(self.signed(path, dv="TeamIdentifier=not set\nAuthority=macOS Software Signing\n")):
             value = self.tw.fingerprint(path)
-        self.assertEqual(value, f"sha:{self.sha16(path)}|team:|sig:ok")
+        self.assertEqual(value, f"sha:{self.sha16(path)}|team:|id:|sig:ok")
 
     def test_a_failed_verify_is_sig_bad_even_with_a_team(self):
         path = self.macho("tool", b"v1")
         with self.codesign(self.signed(path, verify=1)):
             value = self.tw.fingerprint(path)
-        self.assertEqual(value, f"sha:{self.sha16(path)}|team:EQHXZ8M8AV|sig:bad")
+        self.assertEqual(value, f"sha:{self.sha16(path)}|team:EQHXZ8M8AV|id:fixture.product|sig:bad")
 
     def test_codesign_timeout_records_a_bad_signature(self):
         path = self.macho("tool", b"v1")
@@ -1563,7 +1625,7 @@ class TripwireTest(unittest.TestCase):
 
         with mock.patch.object(self.tw.subprocess, "run", boom):
             value = self.tw.fingerprint(path)
-        self.assertEqual(value, f"sha:{self.sha16(path)}|team:|sig:bad")
+        self.assertEqual(value, f"sha:{self.sha16(path)}|team:|id:|sig:bad")
         self.assertEqual(seen, [20, 20])
 
     def test_a_text_file_is_still_only_its_sha(self):
@@ -1589,14 +1651,16 @@ class TripwireTest(unittest.TestCase):
             calls.append(argv[-1])
             if "--verify" in argv:
                 return types.SimpleNamespace(returncode=0, stdout="", stderr="")
-            return types.SimpleNamespace(returncode=0, stdout="", stderr="TeamIdentifier=EQHXZ8M8AV\n")
+            return types.SimpleNamespace(returncode=0, stdout="", stderr="TeamIdentifier=EQHXZ8M8AV\nIdentifier=fixture.product\n")
 
         with mock.patch.object(self.tw.subprocess, "run", fake):
             fat_value = self.tw.fingerprint(fat)
             class_value = self.tw.fingerprint(klass)
-        self.assertEqual(fat_value, f"sha:{self.sha16(fat)}|team:EQHXZ8M8AV|sig:ok")
+        self.assertEqual(fat_value, f"sha:{self.sha16(fat)}|team:EQHXZ8M8AV|id:fixture.product|sig:ok")
         self.assertEqual(class_value, f"sha:{self.sha16(klass)}")
-        self.assertEqual(calls, [str(fat), str(fat)])
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(calls[0], calls[1])
+        self.assertNotEqual(calls[0], str(fat))
 
     def watch_provider(self, body=b"v1", team="EQHXZ8M8AV", verify=0, dv=None):
         path = self.macho("agy", body)
@@ -1611,12 +1675,12 @@ class TripwireTest(unittest.TestCase):
             self.check(now=1100.0)
         self.assertEqual(self.incidents(), [])
         row = json.loads((self.state / "ordinary-updates.jsonl").read_text())
-        before = f"sha:{hashlib.sha256(b'\xcf\xfa\xed\xfe' + b'v1').hexdigest()[:16]}|team:EQHXZ8M8AV|sig:ok"
-        after = f"sha:{self.sha16(agy)}|team:EQHXZ8M8AV|sig:ok"
+        before = f"sha:{hashlib.sha256(b'\xcf\xfa\xed\xfe' + b'v1').hexdigest()[:16]}|team:EQHXZ8M8AV|id:fixture.product|sig:ok"
+        after = f"sha:{self.sha16(agy)}|team:EQHXZ8M8AV|id:fixture.product|sig:ok"
         self.assertEqual(row, {"t": 1100, "path": str(agy), "before": before, "after": after, "team": "EQHXZ8M8AV"})
         baseline, trust = self.tw.read_baseline()
         self.assertEqual(trust, "ok")
-        self.assertEqual(baseline["files"][str(agy)], after)
+        self.assertEqual(baseline["providers"]["agy"]["fingerprint"], after)
 
     def test_a_signed_provider_update_does_not_hide_another_files_change(self):
         agy, spec = self.watch_provider(b"v1")
@@ -1632,15 +1696,69 @@ class TripwireTest(unittest.TestCase):
         self.assertEqual(row["path"], str(agy))
         self.assertEqual(row["team"], "EQHXZ8M8AV")
 
+    def test_explicit_file_watch_does_not_raise_for_an_ordinary_provider_update(self):
+        agy, spec = self.watch_provider()
+        self.config["files"].append(str(agy))
+        with self.codesign(spec):
+            self.check()
+            agy.write_bytes(b"\xcf\xfa\xed\xfe" + b"v2")
+            self.check(now=1300)
+        self.assertEqual(self.incidents(), [])
+        self.assertEqual(len((self.state / "ordinary-updates.jsonl").read_text().splitlines()), 1)
+
+    def test_ordinary_update_requires_the_same_verified_product(self):
+        path, spec = self.watch_provider()
+        spec[str(path)]["dv"] = "TeamIdentifier=EQHXZ8M8AV\nIdentifier=original\n"
+        with self.codesign(spec):
+            self.check()
+            path.write_bytes(b"\xcf\xfa\xed\xfe" + b"v2")
+            spec[str(path)]["dv"] = "TeamIdentifier=EQHXZ8M8AV\nIdentifier=other\n"
+            self.check(now=1300)
+        self.assertEqual(len(self.incidents()), 1)
+        self.assertFalse((self.state / "ordinary-updates.jsonl").exists())
+
+    def test_ordinary_update_requires_a_valid_previous_signature(self):
+        path, spec = self.watch_provider(verify=1)
+        with self.codesign(spec):
+            self.check()
+            path.write_bytes(b"\xcf\xfa\xed\xfe" + b"v2")
+            spec[str(path)]["verify"] = 0
+            self.check(now=1300)
+        self.assertEqual(len(self.incidents()), 1)
+        self.assertFalse((self.state / "ordinary-updates.jsonl").exists())
+
+    def test_codesign_display_failure_discards_its_claimed_identity(self):
+        path = self.macho("tool", b"v1")
+        def failed_display(argv, **kwargs):
+            return types.SimpleNamespace(returncode=int("-dv" in argv), stdout="",
+                                         stderr="TeamIdentifier=TEAM\nIdentifier=product\n")
+        with mock.patch.object(self.tw.subprocess, "run", failed_display):
+            self.assertNotIn("TEAM", self.tw.fingerprint(path))
+
+    def test_codesign_checks_the_same_snapshot_as_the_hash(self):
+        path = self.macho("tool", b"v1")
+        original = path.read_bytes()
+        def signing_copy(argv, **kwargs):
+            if "-dv" in argv:
+                path.write_bytes(b"\xcf\xfa\xed\xfe" + b"v2")
+            checked = pathlib.Path(argv[-1])
+            self.assertEqual(checked.read_bytes(), original)
+            self.assertEqual(checked.parent.stat().st_mode & 0o077, 0)
+            self.assertEqual(checked.stat().st_mode & 0o777, 0o600)
+            return types.SimpleNamespace(returncode=0, stdout="", stderr="TeamIdentifier=T\nIdentifier=I\n")
+        with mock.patch.object(self.tw.subprocess, "run", signing_copy):
+            self.assertEqual(self.tw.fingerprint(path),
+                             f"sha:{self.tw.digest(original)}|team:T|id:I|sig:ok")
+
     def test_a_provider_signed_by_a_different_team_is_still_raised(self):
         agy, spec = self.watch_provider(b"v1", team="EQHXZ8M8AV")
         with self.codesign(spec):
             self.check(now=1000.0)
-            spec[str(agy)]["dv"] = "TeamIdentifier=AAAAAAAAAA\n"
+            spec[str(agy)]["dv"] = "TeamIdentifier=AAAAAAAAAA\nIdentifier=fixture.product\n"
             agy.write_bytes(b"\xcf\xfa\xed\xfe" + b"v2")
             self.check(now=1100.0)
         record = self.record(self.incidents()[0].parent)
-        self.assertIn(str(agy), [c["what"] for c in record["changes"]])
+        self.assertEqual(record["changes"][0]["after"]["path"], str(agy))
         self.assertFalse((self.state / "ordinary-updates.jsonl").exists())
 
     def test_a_provider_whose_signature_fails_is_still_raised(self):
@@ -1651,8 +1769,8 @@ class TripwireTest(unittest.TestCase):
             agy.write_bytes(b"\xcf\xfa\xed\xfe" + b"v2")
             self.check(now=1100.0)
         record = self.record(self.incidents()[0].parent)
-        change = next(c for c in record["changes"] if c["what"] == str(agy))
-        self.assertTrue(change["after"].endswith("|sig:bad"))
+        change = next(c for c in record["changes"] if c["what"] == "agy")
+        self.assertTrue(change["after"]["fingerprint"].endswith("|sig:bad"))
         self.assertFalse((self.state / "ordinary-updates.jsonl").exists())
 
     def test_a_provider_with_an_empty_team_is_still_raised(self):
@@ -1662,7 +1780,7 @@ class TripwireTest(unittest.TestCase):
             agy.write_bytes(b"\xcf\xfa\xed\xfe" + b"v2")
             self.check(now=1100.0)
         record = self.record(self.incidents()[0].parent)
-        self.assertIn(str(agy), [c["what"] for c in record["changes"]])
+        self.assertEqual(record["changes"][0]["after"]["path"], str(agy))
         self.assertFalse((self.state / "ordinary-updates.jsonl").exists())
 
     def test_a_non_provider_macho_update_is_still_raised(self):
@@ -1682,7 +1800,7 @@ class TripwireTest(unittest.TestCase):
         with self.codesign(spec):
             self.check(now=1000.0)
             baseline, trust = self.tw.read_baseline()
-            baseline["files"][str(agy)] = "sha:0000000000000000"
+            baseline["providers"]["agy"]["fingerprint"] = "sha:0000000000000000"
             self.tw.write_baseline(baseline)
             agy.write_bytes(b"\xcf\xfa\xed\xfe" + b"v2")
             self.check(now=1100.0)
@@ -1695,13 +1813,41 @@ class TripwireTest(unittest.TestCase):
         with self.codesign(spec):
             self.check(now=1000.0)
             baseline, trust = self.tw.read_baseline()
-            full = baseline["files"][str(agy)]
-            baseline["files"][str(agy)] = full.split("|", 1)[0]
+            full = baseline["providers"]["agy"]["fingerprint"]
+            baseline["providers"]["agy"]["fingerprint"] = full.split("|", 1)[0]
             self.tw.write_baseline(baseline)
             self.check(now=1100.0)
         self.assertEqual(self.incidents(), [])
         moved, trust = self.tw.read_baseline()
-        self.assertEqual(moved["files"][str(agy)], full)
+        self.assertEqual(moved["providers"]["agy"]["fingerprint"], full)
+
+    def path_only_baseline(self, agy):
+        baseline, _ = self.tw.read_baseline()
+        entry = baseline.pop("providers")["agy"]
+        del baseline[self.tw.META]["approved_providers"]
+        baseline["files"][str(agy)] = entry["fingerprint"].replace("|id:fixture.product", "")
+        self.tw.write_baseline(baseline)
+
+    def test_legacy_provider_at_the_same_path_gains_its_product_id_quietly(self):
+        agy, spec = self.watch_provider()
+        with self.codesign(spec):
+            self.check()
+            self.path_only_baseline(agy)
+            self.check(now=1300)
+        self.assertEqual(self.incidents(), [])
+        self.assertEqual(self.tw.pinned_providers()["agy"]["path"], str(agy))
+
+    def test_missing_legacy_provider_raises_on_the_first_upgraded_check(self):
+        agy, spec = self.watch_provider()
+        with self.codesign(spec):
+            self.check()
+            self.path_only_baseline(agy)
+            self.tw.PROVIDER_DIRS = []
+            self.check(now=1300)
+        [incident] = self.incidents()
+        [change] = self.record(incident.parent)["changes"]
+        self.assertEqual(change["before"]["path"], str(agy))
+        self.assertIsNone(change["after"])
 
 if __name__ == "__main__":
     unittest.main()

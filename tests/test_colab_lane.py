@@ -2068,6 +2068,37 @@ class TestColabRobustness(unittest.TestCase):
             assert hb is not None
             self.assertEqual(hb["gpu_util"], 88.0)
 
+    def test_watch_fetch_every_snapshots_outputs_while_running(self) -> None:
+        from unittest import mock
+
+        from fleet.colab import WATCH_POLL_ALIVE, ColabError
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            src = self._make_source(root)
+            cfg = ColabConfig(state_dir=root / "state", balance_floor_cu=600.0, daily_budget_cu=100.0)
+            fake = FakeColabCLI(balances=[2400.0, 2399.0, 2398.0])
+            fake.watch_responses = [
+                CmdResult(0, f"{WATCH_POLL_ALIVE}\n", ""),  # +120 s: under the interval, no snapshot
+                CmdResult(0, f"{WATCH_POLL_ALIVE}\n", ""),  # +605 s: snapshot, which fails; the job goes on
+                CmdResult(0, f"{WATCH_POLL_ALIVE}\n", ""),  # +1210 s: second snapshot succeeds
+                CmdResult(0, "JOB FINISHED exit_code=0\n", ""),
+            ]
+            spec = JobSpec(job_id="snap-t4", command=["python", "run.py"], source_dir=src,
+                           allow_paths=["train.py"], gpu="T4", use_drive=False, poll_interval_s=30)
+            submit_job(spec, cfg, fake)
+            clock = iter([1000.0, 1120.0, 1605.0, 2210.0, 2300.0])
+            buf = io.StringIO()
+            with mock.patch("fleet.colab.fetch_job", side_effect=[ColabError("pack failed"), root / "out"]) as fj:
+                finished, rc = watch_job("snap-t4", cfg, fake, stream=buf, heartbeat_interval_s=0,
+                                         fetch_every_s=600, sleep_fn=lambda _s: None,
+                                         monotonic_fn=lambda: next(clock, 2400.0))
+            self.assertTrue(finished)
+            self.assertEqual(rc, 0)
+            self.assertEqual(fj.call_count, 2)
+            self.assertIn("snapshot failed (job keeps running): pack failed", buf.getvalue())
+            self.assertIn(f"snapshot of outputs saved to {root / 'out'}", buf.getvalue())
+
     def test_status_hard_deadline_times_out_prints_partial_and_exits_nonzero(self) -> None:
         import time as _time
         from fleet.colab import format_status_result, save_heartbeat, status_job

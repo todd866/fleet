@@ -70,7 +70,7 @@ def gemini_review(model, prompt, seconds):
 
 
 DRILL_CHANGE = {"wire": "test", "what": "tripwire test", "before": None, "after": "raised by hand"}
-REMOTE_WIRES = {"test", "files", "guards", "launchd", "listeners", "accounts", "public_repos", "tripwire"}
+REMOTE_WIRES = {"providers", "test", "files", "guards", "launchd", "listeners", "accounts", "public_repos", "tripwire"}
 
 
 # What each wire watches, in words a reviewer cannot misread. A text-only reviewer sees only the wire's name:
@@ -80,6 +80,7 @@ WIRE_MEANING = {
     "launchd": "a launchd job definition file (a LaunchAgent or LaunchDaemon .plist) was added or edited; "
                "this is NOT the launchd program or any system binary",
     "files": "one of the watched login or guard configuration files (for example an ssh key list) changed",
+    "providers": "the selected investigator executable changed path, availability, or content",
     "guards": "a file that wires the command guards into an AI coding agent changed or lost its hook line",
     "listeners": "a program started listening on a network port",
     "accounts": "a local user account or admin-group membership changed",

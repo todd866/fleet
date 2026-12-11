@@ -44,6 +44,12 @@ Guard binaries, same decision on stdin, neutral JSON on stdout: `guard-hard-dele
 `guard-icloud`, `guard-offload-heavy`, `guard-cd-outside`, `guard-push`.
 `decision` is `allow`, `ask`, or `deny`.
 
+The decision ledger records the hook harness in `provider`. Model launchers can export
+`AGENTKIT_BACKEND` before starting that harness. For example, `glm-worker --model glm-5.3-flash`
+records `provider=claude` and `backend=glm-5.3-flash`. External launchers such as abliterated
+and DeepSeek can use the same variable. An absent or blank value leaves `backend` absent.
+The label describes the launcher's selected model and carries the same trust as its environment.
+
 A hook that cannot do its job refuses the call and records the refusal in the ledger: input
 that is unreadable, not UTF-8, not JSON or not a JSON object is `guard-input`; an
 `agentkit.toml` that is there but cannot be read or is invalid is `guard-setup`. (The

@@ -1,6 +1,8 @@
 """Tripwire's report contract and serialized, atomic publication."""
 from contextlib import contextmanager
+import codecs
 import fcntl
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -24,27 +26,47 @@ def verdict(text):
     return None
 
 
-def read_report(incident, key=None):
+def read_report(incident, key=None, *, dir_fd=None):
     """(verdict, sealed) from ONE read of report.md, opened without following a link. The
     verdict and the seal are judged over the same bytes, so a file swapped between two looks
     cannot pass with one report's seal and another's verdict. Anything can write report.md;
     only a holder of the key can make the seal, which covers the incident's name and the bytes."""
-    try:
-        fd = os.open(incident / "report.md", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-    except OSError:
-        return None, False
-    with open(fd, "rb") as stream:
+    def regular(name):
+        path = name if dir_fd is not None else incident / name
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=dir_fd)
         if not stat.S_ISREG(os.fstat(fd).st_mode):
-            return None, False
-        data = stream.read()
-    first, _, rest = data.decode("utf-8", "replace").partition("\n")
-    if first not in PROVIDER_VERDICTS | {NEEDS_REVIEW} or not rest.strip():
-        return None, False
+            os.close(fd)
+            raise ValueError("not a regular file")
+        return os.fdopen(fd, "rb")
+
     try:
-        mark = (incident / "report.seal").read_text(errors="replace").strip()
-    except OSError:
-        mark = ""
-    return first, bool(key) and seal.same(mark, seal.mac(key, "report", incident.name, seal.sha(data)))
+        with regular("report.md") as stream:
+            header = stream.readline(128)
+            first = header.removesuffix(b"\n").decode("utf-8", "replace")
+            if first not in PROVIDER_VERDICTS | {NEEDS_REVIEW}:
+                return None, False
+            digest = hashlib.sha256(header)
+            decoder = codecs.getincrementaldecoder("utf-8")("replace")
+            body = False
+            for chunk in iter(lambda: stream.read(65536), b""):
+                digest.update(chunk)
+                if not body:
+                    body = bool(decoder.decode(chunk).strip())
+            if not (body or decoder.decode(b"", final=True).strip()):
+                return None, False
+    except (OSError, ValueError):
+        return None, False
+    if not key:
+        return first, False
+    try:
+        with regular("report.seal") as stream:
+            mark = stream.read(129)
+        if len(mark) > 128:
+            return first, False
+    except (OSError, ValueError):
+        return first, False
+    return first, seal.same(mark.decode("ascii", "replace").strip(),
+                            seal.mac(key, "report", incident.name, digest.hexdigest()))
 
 
 def saved_verdict(incident):

@@ -16,11 +16,10 @@ something, would have to change: who may log in, what starts by itself, what lis
 network, whether the command guards are still wired in. The first run only records. After
 that a difference becomes an incident: a folder with the evidence, a notification, mail, and
 one headless agent told to work out whether the change is ordinary. A change raises once: the
-baseline moves on with it. A provider program that is a Mach-O is the exception when it stays
-signed by the same team: the fingerprint records `sha:<16>|team:<TeamIdentifier>|sig:ok`, an
-update with that same non-empty team and `sig:ok` is appended to `ordinary-updates.jsonl`, and
-no incident is raised. A different team, an empty team (unsigned, ad-hoc, or not set), a bad
-signature, or any file that is not one of those provider programs still raises.
+baseline moves on with it. A provider is watched by name and resolved path. At the same path, a
+Mach-O self-update with the same verified team and product identifier on both versions goes into
+ordinary-updates.jsonl. The fingerprint is sha:<16>|team:<TeamIdentifier>|id:<Identifier>|sig:ok.
+Other provider changes raise an incident and exclude the provider from reviews until owner acceptance.
 
 Hold first, then think. When an agent is about to look, the changed thing is paused at once in
 a way that can be undone: a new listener's process is stopped (SIGSTOP), a new or changed
@@ -39,15 +38,13 @@ files, from the copy in that incident's own folder; a job whose plist sits in a 
 under the name recorded. The configuration is held like a login-key file: an edit is not obeyed
 until its incident is released or the owner accepts it.
 
-Only tripwire holds the key. Its investigator (tripwire-investigate) never does: tripwire starts
+The collector checks report seals with the same key. The investigator never receives it: tripwire starts
 it through `tripwire review`, a process whose pid and start time it writes into the sealed
 record, and that process alone takes the investigator's answer from a pipe and seals it. A
 report.md written any other way carries no seal and releases nothing. The investigator is run
 as this checkout's own file by this Python, with a PATH of system folders only; the provider
 program it calls (`agy`) is named by absolute path, its SHA-256 goes into the sealed record and
-is checked again before use, and it is one of the files tripwire watches, so a provider whose
-signing team changed, or whose signature does not verify, raises an incident and is not used
-for the check that notices it. One still signed by the same team is the ordinary update above.
+is checked again against the approved provider before use.
 
 What a verdict may release. All of that narrows who can get a report sealed; it does not make the
 verdict trustworthy. The provider program sits in a folder the owner's own programs can write,
@@ -87,6 +84,7 @@ import socket
 import subprocess
 import sys
 import time
+import tempfile
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 import tripwire_report as reports
@@ -214,50 +212,37 @@ def provider_files():
 # architecture count tells them apart (a class file's version word is far larger).
 _THIN_MACHO = (b"\xfe\xed\xfa\xce", b"\xfe\xed\xfa\xcf", b"\xce\xfa\xed\xfe", b"\xcf\xfa\xed\xfe")
 _FAT_MACHO = {b"\xca\xfe\xba\xbe": "big", b"\xbe\xba\xfe\xca": "little"}
-_SIGNED = re.compile(r"^sha:([0-9a-f]{16})\|team:([^|]*)\|sig:(ok|bad)$")
+_SIGNED = re.compile(r"^sha:([0-9a-f]{16})\|team:([^|]*)(?:\|id:([^|]*))?\|sig:(ok|bad)$")
 _LEGACY_SHA = re.compile(r"^sha:([0-9a-f]{16})$")
 
 
-def is_macho(path):
-    """True when the file is a thin or fat Mach-O, so its fingerprint can name the signer."""
-    try:
-        with open(path, "rb") as handle:
-            magic = handle.read(4)
-            if magic in _THIN_MACHO:
-                return True
-            order = _FAT_MACHO.get(magic)
-            if order is None:
-                return False
-            count = handle.read(4)
-        if len(count) != 4:
-            return False
-        return 1 <= int.from_bytes(count, order) <= 32
-    except OSError:
-        return False
+def is_macho(header):
+    magic = header[:4]
+    if magic in _THIN_MACHO:
+        return True
+    order = _FAT_MACHO.get(magic)
+    return order is not None and len(header) == 8 and 1 <= int.from_bytes(header[4:], order) <= 32
 
 
 def code_signing(path):
-    """(team, sig) for a Mach-O. Team is empty when the binary is unsigned, ad-hoc, or has
-    TeamIdentifier not set. sig is ok only when `codesign --verify --strict` exits 0.
-    Both calls go through run(), so each stops after 20 seconds."""
+    """Trust identity fields only from a successful display. Verify the same copy independently."""
     shown = run(["/usr/bin/codesign", "-dv", "--verbose=2", str(path)], detail=True)
-    text = ""
-    if shown is not None:
-        text = f"{getattr(shown, 'stderr', '') or ''}{getattr(shown, 'stdout', '') or ''}"
-    adhoc = bool(re.search(r"(?m)^Signature=adhoc$", text)) or "(adhoc)" in text
-    match = re.search(r"(?m)^TeamIdentifier=(.*)$", text)
-    team = ""
-    if match and not adhoc:
-        raw = match.group(1).strip()
-        if raw and raw != "not set" and "|" not in raw:
-            team = raw
+    team = identifier = ""
+    if shown is not None and shown.returncode == 0:
+        text = shown.stderr or ""
+        def field(name):
+            values = re.findall(r"^" + name + r"=(.*)$", text, re.MULTILINE)
+            value = values[0].strip() if len(values) == 1 else ""
+            return value if value != "not set" and "|" not in value else ""
+        identifier = field("Identifier")
+        if "Signature=adhoc" not in text and "(adhoc)" not in text:
+            team = field("TeamIdentifier")
     verified = run(["/usr/bin/codesign", "--verify", "--strict", str(path)], detail=True)
-    return team, "ok" if getattr(verified, "returncode", 1) == 0 else "bad"
+    return team, identifier, "ok" if getattr(verified, "returncode", 1) == 0 else "bad"
 
 
 def fingerprint(path):
-    """Content hash where readable, else size and mtime; a directory is its listing.
-    A Mach-O also records its signer: sha:<16>|team:<TeamIdentifier>|sig:ok."""
+    """Hash plain files directly. Hash and verify a Mach-O on a single private snapshot."""
     try:
         if path.is_dir():
             return "dir:" + digest("\n".join(
@@ -265,14 +250,23 @@ def fingerprint(path):
         if not path.exists():
             return "absent"
         try:
-            sha = "sha:" + file_sha(path)[:16]
+            with path.open("rb") as source:
+                header = source.read(8)
+                if not is_macho(header):
+                    code = hashlib.sha256(header)
+                    for piece in iter(lambda: source.read(1 << 20), b""):
+                        code.update(piece)
+                    return "sha:" + code.hexdigest()[:16]
+                with tempfile.TemporaryDirectory() as private:
+                    with tempfile.NamedTemporaryFile(dir=private, delete=False) as stage:
+                        stage.write(header)
+                        shutil.copyfileobj(source, stage)
+                    sha = file_sha(stage.name)[:16]
+                    team, identifier, sig = code_signing(stage.name)
+                    return f"sha:{sha}|team:{team}|id:{identifier}|sig:{sig}"
         except OSError:
             st = path.stat()
             return f"stat:{st.st_size}:{int(st.st_mtime)}"
-        if not is_macho(path):
-            return sha
-        team, sig = code_signing(path)
-        return f"{sha}|team:{team}|sig:{sig}"
     except OSError:
         return "unreadable"
 
@@ -291,8 +285,29 @@ def run(argv, timeout=20, detail=False):
 # ---- wires: each returns {key: value}, or None when it could not look ----
 
 def wire_files(config):
-    watched = list(config.get("files", DEFAULT_FILES)) + OWN_FILES + list(provider_files().values())
+    watched = list(config.get("files", DEFAULT_FILES)) + OWN_FILES
     return {str(p): fingerprint(expand(p)) for p in dict.fromkeys(watched)}
+
+
+def wire_providers(config):
+    return {name: {"path": path, "fingerprint": fingerprint(pathlib.Path(path))}
+            for name, path in provider_files().items()}
+
+
+def migrate_provider_wire(baseline, current):
+    """The old files wire added just one implicit executable, agy, to its explicit paths."""
+    previous = baseline.get("files", {})
+    explicit = current["files"].keys()
+    extras = previous.keys() - explicit
+    meta = baseline[META]
+    if (len(extras) == 1 and explicit <= previous.keys() and not meta.get("lockdown")
+            and meta.get("config") == config_sha()):
+        path, = extras
+        baseline["providers"] = {"agy": {"path": path, "fingerprint": previous[path]}}
+        meta["approved_providers"] = {"agy": path}
+    elif extras and not current["providers"]:
+        return [{"wire": "providers", "what": "agy", "before": sorted(extras), "after": None}]
+    return []
 
 
 PLAIN_WORD = re.compile(r"[A-Za-z0-9_.,:=@%+-]+")
@@ -419,7 +434,7 @@ def wire_public_repos(config, text=None):
 
 
 REMEMBERED = {"listeners", "accounts"}
-WIRES = {"files": wire_files, "guards": wire_guards, "launchd": wire_launchd,
+WIRES = {"providers": wire_providers, "files": wire_files, "guards": wire_guards, "launchd": wire_launchd,
          "listeners": wire_listeners, "accounts": wire_accounts, "public_repos": wire_public_repos}
 
 
@@ -436,43 +451,43 @@ def registered_labels(config):
 
 
 def fingerprint_parts(value):
-    """(sha, team, sig) of a file fingerprint. team is None when an older baseline stored only the sha."""
+    """Digest, team, product identifier and signature status across the three stored formats."""
     text = value if isinstance(value, str) else ""
     match = _SIGNED.fullmatch(text)
     if match:
-        return match.group(1), match.group(2), match.group(3)
+        return match.groups()
     match = _LEGACY_SHA.fullmatch(text)
-    if match:
-        return match.group(1), None, None
-    return None, None, None
+    return (match.group(1) if match else None), None, None, None
 
 
-def is_provider_file(path):
-    """True when this watched path is a provider program the investigator may be given."""
-    try:
-        return os.path.realpath(path) in set(provider_files().values())
-    except OSError:
-        return False
+def gained_signing_fields(before, after):
+    sha, team, product, sig = fingerprint_parts(before)
+    new_sha, new_team, new_product, new_sig = fingerprint_parts(after)
+    return (sha is not None and sha == new_sha and new_sig is not None and
+            (sig is None or (product is None and new_product is not None and
+                             team == new_team and sig == new_sig)))
 
 
-def ordinary_provider_update(path, before, after):
-    """The signing team when a provider Mach-O's change is an ordinary signed self-update, else None.
-
-    Both sides must name that same non-empty team and the new value must be sig:ok. An older
-    baseline with no `|team:` is never ordinary here: a changed binary during the format switch
-    raises once (the same bytes merely gaining a signer are skipped in differences()). A different
-    team, an empty team, a bad signature, and every file that is not a provider are not ordinary."""
-    if not is_provider_file(path):
-        return None
-    sha_after, team_after, sig_after = fingerprint_parts(after)
-    if not team_after or sig_after != "ok" or not sha_after:
-        return None
-    sha_before, team_before, _sig_before = fingerprint_parts(before)
-    if team_before is None:
-        return None  # older baseline: a real change during the format switch still raises
-    if team_before == team_after:
-        return team_after
-    return None
+def provider_changes(before, after, approved, now):
+    changes, ordinary = [], {}
+    for name in sorted(before.keys() | after.keys()):
+        old, new = before.get(name), after.get(name)
+        if old == new:
+            continue
+        if old and new and old["path"] == new["path"]:
+            previous, current = old["fingerprint"], new["fingerprint"]
+            if gained_signing_fields(previous, current):
+                continue
+            _, team, product, sig = fingerprint_parts(previous)
+            _, new_team, new_product, new_sig = fingerprint_parts(current)
+            if (approved.get(name) == new["path"] and team and product and
+                    (team, product) == (new_team, new_product) and sig == new_sig == "ok"):
+                note_ordinary_update(new["path"], previous, current, team, now)
+                ordinary[new["path"]] = (previous, current)
+                continue
+        approved.pop(name, None)
+        changes.append({"wire": "providers", "what": name, "before": old, "after": new})
+    return changes, ordinary
 
 
 def note_ordinary_update(path, before, after, team, now):
@@ -485,9 +500,8 @@ def note_ordinary_update(path, before, after, team, now):
         pass
 
 
-def differences(wire, before, after, registered=frozenset(), now=None):
-    """What changed in one wire. Disappearing is only news where absence is the danger.
-    A provider that stays signed by the same team is recorded in ordinary-updates.jsonl and not raised."""
+def differences(wire, before, after, registered=frozenset(), ordinary=None):
+    """What changed in one wire. Disappearing is only news where absence is the danger."""
     found = []
     for key, value in after.items():
         old = before.get(key)
@@ -499,14 +513,11 @@ def differences(wire, before, after, registered=frozenset(), now=None):
             continue  # it was not wired in before: only losing or changing the guard's wiring is news
         if wire == "files" and old is None:
             continue  # a path newly added to the watch list
-        if wire == "files" and isinstance(old, str) and isinstance(value, str) \
-                and old.startswith("sha:") and "|" not in old and value.startswith(old + "|"):
-            continue  # same bytes, the fingerprint only gained its signer (format switch)
         if wire == "files":
-            team = ordinary_provider_update(key, old, value)
-            if team is not None:
-                note_ordinary_update(key, old, value, team, now)
+            if gained_signing_fields(old, value):
                 continue
+            if ordinary and ordinary.get(os.path.realpath(expand(key))) == (old, value):
+                continue  # the explicit file watch saw the same logged provider update
         found.append({"wire": wire, "what": key, "before": old, "after": value})
     return found
 
@@ -1070,19 +1081,24 @@ def clean_env(**extra):
     return env
 
 
-def pinned_providers(record):
-    """The provider programs this review may use, each with its SHA-256, for the sealed record.
-    One that changed in the very check that raised this incident is left out: until that change
-    has been looked at it can vouch for nothing, least of all for itself."""
-    fresh = {os.path.realpath(os.path.expanduser(str(c.get("what")))) for c in record.get("changes", [])
-             if c.get("wire") == "files"}
+def pinned_providers():
+    """Pin only the approved path and the bytes observed by the last trusted check."""
+    baseline, trust = read_baseline()
+    if trust != "ok" or baseline[META].get("lockdown"):
+        return {}
+    approved = baseline[META].get("approved_providers", {})
     pinned = {}
     for name, path in provider_files().items():
+        watched = baseline.get("providers", {}).get(name, {})
+        if approved.get(name) != path or watched.get("path") != path:
+            continue
+        expected = fingerprint_parts(watched.get("fingerprint"))[0]
         try:
-            if path not in fresh:
-                pinned[name] = {"path": path, "sha": file_sha(path)}
+            sha = file_sha(path)
         except OSError:
             continue
+        if expected == sha[:16]:
+            pinned[name] = {"path": path, "sha": sha}
     return pinned
 
 
@@ -1098,7 +1114,7 @@ def start_review(argv, attempt, incident, brief, record, now, remaining, spawn):
         if not program(argv):
             raise FileNotFoundError(2, "tripwire-investigate is not beside tripwire", INVESTIGATOR)
         record.setdefault("reviews", {})[attempt] = {"args": command[1:], "seconds": remaining,
-                                                     "providers": pinned_providers(record)}
+                                                     "providers": pinned_providers()}
         write_record(incident, record)
         command, env = [sys.executable, "-I", str(HERE / "tripwire"), "review", incident.name, attempt], clean_env()
     with open(incident / "agent.log", "ab") as log:
@@ -1139,12 +1155,9 @@ def review(name, attempt, run=subprocess.run, wait=60.0):
     evidence = json.dumps({"host": record.get("host"), "raised": record.get("raised"),
                            "changes": record.get("changes"), "drill": drill})
     env = clean_env(TRIPWIRE_ATTEMPT=attempt, **extra)
+    eligible = pinned_providers()
     for name, pinned in (order.get("providers") or {}).items():
-        try:
-            same = file_sha(pinned["path"]) == pinned["sha"]
-        except (OSError, KeyError, TypeError):
-            same = False
-        if same:
+        if name in eligible and eligible[name] == pinned:
             env[f"TRIPWIRE_PROVIDER_{name.upper()}"] = pinned["path"]
         else:
             refused[name] = "the provider program changed after tripwire summoned this review; not used"
@@ -1486,11 +1499,23 @@ def _check(config=None, now=None, host=None, wires=WIRES, **hooks):
             found.append({"wire": SELF, "what": str(CONFIG), "before": None,
                           "after": "is not a configuration tripwire has accepted; it is not obeyed until `tripwire accept`"})
     registered = registered_labels(config)
+    ordinary = {}
+    providers = current.get("providers")
+    if providers is not None:
+        if first_run and created:
+            meta["approved_providers"] = {n: p["path"] for n, p in providers.items()}
+        else:
+            if trust == "ok" and "providers" not in baseline and current.get("files") is not None:
+                found += migrate_provider_wire(baseline, current)
+            approved = meta.setdefault("approved_providers", {})
+            changes, ordinary = provider_changes(baseline.get("providers", {}), providers, approved, now)
+            found += changes
+        baseline["providers"] = providers
     for name, after in current.items():
-        if after is None:
-            continue  # could not look this time: keep the old baseline, raise nothing
+        if after is None or name == "providers":
+            continue
         if name in baseline:
-            found += differences(name, baseline[name], after, registered, now)
+            found += differences(name, baseline[name], after, registered, ordinary)
         # A program that listens only while it is open is remembered, so reopening it is not news.
         baseline[name] = {**baseline.get(name, {}), **after} if name in REMEMBERED else after
     # Tripwire's other saved state. What is not sealed is reported once and never acted on.
@@ -1577,6 +1602,7 @@ def accept():
     meta = {"config": config_sha(), "own_labels": sorted(set(own_jobs(config)) | ({this_job()} - {None})),
             "unsigned": unsigned_incidents()}
     baseline = {k: v for k, v in snapshot(config).items() if v is not None}
+    meta["approved_providers"] = {n: p["path"] for n, p in baseline.get("providers", {}).items()}
     baseline[META] = meta
     write_baseline(baseline)
     keep_copies(config, meta)

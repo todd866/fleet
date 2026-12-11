@@ -10,7 +10,7 @@
 //! long base64 or hex runs) and cut to `MAX_CMD`; each redaction carries the first 8 hex of an
 //! HMAC of the secret, so a repeat can be matched without revealing it. `cmd_h` is the same
 //! HMAC of the whole command. The HMAC key is a random file beside the ledger and never leaves
-//! this machine. No environment variables are written.
+//! this machine. A launcher can identify its model with `AGENTKIT_BACKEND`.
 //!
 //! A sensitive call also carries `task` (the session's reason, redacted, at most 300 characters),
 //! `task_h` (HMAC of that reason) and `task_src`. Finding the reason reads at most the last
@@ -21,7 +21,7 @@
 //! moves it or switches it off: the hook's environment is the guarded agent's. The test suite
 //! passes `--state DIR` and `--ledger PATH|off` to the hook instead.
 
-use crate::guard::Decision;
+use crate::guard::{self, Decision};
 use fancy_regex::{Captures, Regex};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -67,15 +67,9 @@ pub fn build_line(
     pid: u32,
     ppid: i64,
 ) -> String {
-    let command = command_of(value);
-    let input = value
-        .get("tool_input")
-        .or_else(|| value.get("toolCall").and_then(|tc| tc.get("args")));
-    let tool = value
-        .get("tool_name")
-        .and_then(|t| t.as_str())
-        .or_else(|| value.get("toolCall").and_then(|tc| tc.get("name")).and_then(|t| t.as_str()))
-        .unwrap_or(if value.get("command").is_some() { "shell" } else { "" });
+    let command = guard::command_of(value);
+    let input = guard::tool_input_of(value);
+    let tool = guard::tool_name_of(value).unwrap_or(if command.is_empty() { "" } else { "shell" });
     let session = [
         "session_id",
         "conversation_id",
@@ -102,18 +96,7 @@ pub fn build_line(
                 .filter(|s| !s.is_empty())
         })
         .unwrap_or("");
-    let target = input
-        .and_then(|i| {
-            i.get("file_path")
-                .or_else(|| i.get("notebook_path"))
-                .or_else(|| i.get("TargetFile"))
-                .or_else(|| i.get("Path"))
-                .or_else(|| i.get("path"))
-                .or_else(|| i.get("AbsolutePath"))
-                .or_else(|| i.get("SearchPath"))
-        })
-        .and_then(|p| p.as_str())
-        .unwrap_or("");
+    let target = guard::target_path(value).unwrap_or("");
     let mut row = json!({
         "t": at,
         "v": 1,
@@ -128,6 +111,9 @@ pub fn build_line(
         "cwd": cut(&redact(cwd, key).0, MAX_FIELD),
     });
     let obj = row.as_object_mut().expect("object");
+    if let Some(backend) = env_trimmed("AGENTKIT_BACKEND") {
+        obj.insert("backend".into(), Value::String(cut(&redact(&backend, key).0, 128)));
+    }
     if !command.is_empty() {
         let (red, n) = redact(&command, key);
         obj.insert("cmd".into(), Value::String(cut(&red, MAX_CMD)));
@@ -386,6 +372,9 @@ fn strip_res() -> &'static [Regex] {
 }
 
 fn strip_blocks(text: &str) -> String {
+    if !text.contains('<') {
+        return text.to_string();
+    }
     let mut out = text.to_string();
     for re in strip_res() {
         out = re.replace_all(&out, "").into_owned();
@@ -427,19 +416,6 @@ fn session_field(session: &str, key: Option<&[u8]>) -> String {
         && session.len() <= 128
         && session.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b':'));
     if plain { session.to_string() } else { redact(session, key).0 }
-}
-
-fn command_of(value: &Value) -> String {
-    if let Some(s) = value.get("command").and_then(|c| c.as_str()) {
-        return s.to_string();
-    }
-    value
-        .get("tool_input")
-        .or_else(|| value.get("toolCall").and_then(|tc| tc.get("args")))
-        .and_then(|t| t.get("command").or_else(|| t.get("CommandLine")))
-        .and_then(|c| c.as_str())
-        .unwrap_or("")
-        .to_string()
 }
 
 /// Cut to at most `max` Unicode scalar values. The result is never longer than `max`.

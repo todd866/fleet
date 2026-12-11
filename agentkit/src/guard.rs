@@ -176,38 +176,39 @@ pub fn decide_value(name: &str, value: &Value, cfg: &GuardConfig) -> Decision {
 /// The guards that judge a file-writing tool call. Every other guard reads shell commands only.
 const FILE_TOOL_GUARDS: &[&str] = &["slot-files", "approval-files", "guard-config"];
 
-fn tool_name_of(value: &Value) -> Option<&str> {
+pub(crate) fn tool_name_of(value: &Value) -> Option<&str> {
     value
         .get("tool_name")
         .and_then(|t| t.as_str())
         .or_else(|| value.get("toolCall").and_then(|tc| tc.get("name")).and_then(|t| t.as_str()))
 }
 
-fn tool_input_of(value: &Value) -> Option<&Value> {
+pub(crate) fn tool_input_of(value: &Value) -> Option<&Value> {
     value
         .get("tool_input")
         .or_else(|| value.get("toolCall").and_then(|tc| tc.get("args")))
 }
 
-/// The path a file-writing tool call (Claude `Write`/`Edit`/`MultiEdit`/`NotebookEdit`, Antigravity `write_to_file`/`write_file`/`replace_file_content`/`multi_replace_file_content`/`edit_file`) names.
-fn file_target(value: &Value) -> Option<String> {
-    let tool = tool_name_of(value)?;
-    if !matches!(
+pub(crate) fn writes_file(tool: &str) -> bool {
+    matches!(
         tool,
         "Write" | "Edit" | "MultiEdit" | "NotebookEdit"
             | "write_to_file" | "write_file" | "replace_file_content" | "multi_replace_file_content" | "edit_file"
-    ) {
+    )
+}
+
+fn file_target(value: &Value) -> Option<String> {
+    if !writes_file(tool_name_of(value)?) {
         return None;
     }
+    target_path(value).map(str::to_string)
+}
+
+pub(crate) fn target_path(value: &Value) -> Option<&str> {
     let input = tool_input_of(value)?;
-    input
-        .get("file_path")
-        .or_else(|| input.get("notebook_path"))
-        .or_else(|| input.get("TargetFile"))
-        .or_else(|| input.get("Path"))
-        .and_then(|p| p.as_str())
-        .filter(|p| !p.is_empty())
-        .map(str::to_string)
+    ["file_path", "notebook_path", "TargetFile", "Path", "path", "AbsolutePath", "SearchPath"]
+        .iter()
+        .find_map(|key| input.get(*key)?.as_str().filter(|p| !p.is_empty()))
 }
 
 fn is_shell(value: &Value) -> bool {
@@ -244,11 +245,13 @@ fn call_dir(value: &Value, cfg: &GuardConfig) -> Option<GuardConfig> {
     Some(local)
 }
 
-fn command_of(value: &Value) -> String {
-    let raw = value
-        .get("command")
-        .filter(|c| c.is_string() || c.is_array())
-        .or_else(|| tool_input_of(value).and_then(|t| t.get("command").or_else(|| t.get("CommandLine"))));
+pub(crate) fn command_of(value: &Value) -> String {
+    fn field<'a>(v: &'a Value, keys: &[&str]) -> Option<&'a Value> {
+        keys.iter().find_map(|k| v.get(*k).filter(|c| c.is_string() || c.is_array()))
+    }
+    let raw = field(value, &["command"])
+        .or_else(|| tool_input_of(value).and_then(|i| field(i, &["command", "CommandLine", "cmd", "argv"])))
+        .or_else(|| field(value, &["cmd", "argv"]));
     match raw {
         Some(Value::String(s)) => s.clone(),
         // A command given as its words (`["bash", "-lc", "rm -rf x"]`): judged as the line a
@@ -3962,13 +3965,20 @@ const GIT_READS: &[&str] = &[
     "name-rev", "reflog", "version", "help", "count-objects", "ls-remote", "var", "whatchanged", "range-diff",
 ];
 
+/// Match Git subcommands after the shell and Git have consumed their respective options.
+pub(crate) fn matches_git_subcommand(cmd: &str, matches: impl Fn(&str) -> bool) -> bool {
+    cmd.contains("git") && units(cmd).iter().any(|u| {
+        u.prog() == "git" && git_subcommand(&u.argv).is_some_and(&matches)
+    })
+}
+
 /// The subcommand of a git command line: the first word that is not an option or an option's
 /// value.
 fn git_subcommand(argv: &[String]) -> Option<&str> {
     let mut i = 1;
     while i < argv.len() {
         let a = argv[i].as_str();
-        if matches!(a, "-C" | "-c" | "--git-dir" | "--work-tree" | "--namespace" | "--exec-path" | "--super-prefix" | "--config-env") {
+        if matches!(a, "-C" | "-c" | "--git-dir" | "--work-tree" | "--namespace" | "--exec-path" | "--super-prefix" | "--config-env" | "--repo") {
             i += 2;
         } else if a.starts_with('-') {
             i += 1;
