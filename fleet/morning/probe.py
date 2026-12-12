@@ -77,6 +77,7 @@ def _signatures():
 def _gather():
     idrive = _idrive_reading()
     reading = {
+        "boot_epoch": _boot_time(),
         "disks": _disks(),
         "disks_authoritative": True,
         "glancebar": _json(HOME / ".local/state/glancebar-update/status.json"),
@@ -697,7 +698,8 @@ def _utc_running(label):
     pid, boot = fields[2], fields[3]
     if pid == "-":
         return "retry"
-    if pid.isdigit() and boot == _boot_time() and _pid_alive(int(pid)):
+    current = _boot_time()
+    if pid.isdigit() and (boot == current or boot == "unknown" or not current) and _pid_alive(int(pid)):
         return "running"
     return None
 

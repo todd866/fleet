@@ -45,13 +45,17 @@ def main(argv=None):
     host = resolve_host(config)
     if should_forward(config, host):
         sent = with_host(argv, host, args.cmd)
+        mutation = args.cmd in MUTATIONS and getattr(args, "item_cmd", None) != "list"
         delivered, result = forward(sent, config)
         if delivered:
             sys.stdout.write(result.stdout)
             sys.stderr.write(result.stderr)
-            if result.returncode == 0 and args.cmd in MUTATIONS:
+            if result.returncode == 0 and mutation:
                 _replay(sent)
             return result.returncode
+        if not mutation:
+            print("cowork: hub unreachable, using local state only", file=sys.stderr)
+            return _dispatch(parser.parse_args(sent), local_view=True)
         enqueue(sent)
         spawn_flush()
         return _dispatch(parser.parse_args(sent))
@@ -238,7 +242,7 @@ def _remote(argv, idx):
     return result.returncode
 
 
-def _dispatch(args):
+def _dispatch(args, *, local_view=False):
     try:
         if args.cmd == "hook":
             return _hook(args)
@@ -251,8 +255,8 @@ def _dispatch(args):
         if args.cmd == "flush":
             return flush()
         if args.cmd == "doctor":
-            return _doctor(args)
-        board = Board()
+            return _doctor(args, Board(read_only=local_view))
+        board = Board(read_only=local_view)
         if args.cmd == "context":
             return _context(board, args)
         if args.cmd == "item":
@@ -443,9 +447,9 @@ def _context(board, args):
     return 0
 
 
-def _doctor(args):
+def _doctor(args, board):
     from cowork.doctor import format_report, report
-    data = report(Board())
+    data = report(board)
     if args.json:
         print(json.dumps(data, indent=2, sort_keys=True))
     else:

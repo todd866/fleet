@@ -21,6 +21,25 @@ srv = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(srv)
 
 
+class FleetHostRows(unittest.TestCase):
+    def test_count_thermal_and_compute_for_exact_host(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            (folder / "fleet-snapshots").mkdir()
+            (folder / "fleet-morning").mkdir()
+            for name in ("desk", "desk2"):
+                (folder / "fleet-snapshots" / f"{name}.json").write_text("{}")
+            rows = [{"key": "thermal:desk", "status": "warn"},
+                    {"key": "compute:desk:jobs", "status": "warn"},
+                    {"key": "compute:desk:queue", "status": "pass"},
+                    {"key": "thermal:desk2", "status": "fail"}]
+            (folder / "fleet-morning/summary.json").write_text(json.dumps({"rows": rows}))
+            store = srv.FleetDataStore(dict(srv.DEFAULT_CONFIG, home_dir=tmp, mac_sync_dir=tmp))
+            hosts = store.build_hosts()["hosts"]
+            self.assertEqual([(h["id"], h["fail_count"], h["warn_count"]) for h in hosts],
+                             [("desk", 0, 2), ("desk2", 1, 0)])
+
+
 class FleetAPITests(unittest.TestCase):
     def setUp(self) -> None:
         self.tmp = tempfile.TemporaryDirectory()

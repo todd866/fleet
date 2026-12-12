@@ -10,6 +10,7 @@ import json
 import os
 import plistlib
 import sys
+import subprocess
 import tempfile
 import unittest
 from datetime import datetime, timezone
@@ -51,6 +52,69 @@ def rows(snapshot, cfg=None):
 def hot_samples(chip, hours=3, thermal="nominal"):
     minutes = hours * 60
     return [{"t": NOW_S - (minutes - i) * 60, "chipC": chip, "thermal": thermal} for i in range(minutes + 1)]
+
+
+class CurrentEvidence(unittest.TestCase):
+    def test_only_judge_a_schedule_through_the_last_observation(self):
+        seen = NOW_S - 14 * 24 * HOUR
+        good = dict(loaded=True, label="com.example.nightly", exit=0, utc=True,
+                    when="daily 06:00", last_epoch=seen - 3 * HOUR)
+        late = dict(good, label="com.example.late", last_epoch=seen - 48 * HOUR)
+        bad = dict(good, label="com.example.bad", exit=1)
+        findings = rows({"hosts": {"desk": host(collected_at=seen, jobs=[good, late, bad])}})
+        self.assertEqual(findings["host:desk"].status, "warn")
+        self.assertEqual(findings["job:desk:nightly"].status, "pass")
+        self.assertEqual(findings["job:desk:late"].status, "fail")
+        self.assertEqual(findings["job:desk:bad"].value, "exit 1")
+        self.assertIn("last observed", findings["job:desk:bad"].detail)
+
+    def test_interval_after_reboot_is_pending_until_due_but_real_failures_survive(self):
+        first = dict(label="com.example.first", loaded=True, runs=0, exit=0, when="every 1h")
+        raw = {"boot_epoch": str(NOW_S - 120), "jobs": [
+            first, dict(first, label="com.example.old", last_epoch=NOW_S - 10 * HOUR),
+            dict(first, label="com.example.due", when="every 2m"),
+            dict(first, label="com.example.bad", exit=3),
+            dict(first, label="com.example.missing", loaded=False)]}
+        machine = collect._host_snapshot("desk", raw, {}, config(), {}, NOW_S)
+        found = rows({"hosts": {"desk": machine}})
+        for name in ("first", "old"):
+            self.assertEqual(found[f"job:desk:{name}"].value, "pending")
+        for name in ("due", "bad", "missing"):
+            self.assertEqual(found[f"job:desk:{name}"].status, "fail")
+
+    def test_failed_build_cannot_turn_a_cool_machine_hot(self):
+        job = {"rc": 1, "end": NOW_S, "label": "compiler"}
+        machine = host(heavy=[job], samples=hot_samples(55), cool_c=90)
+        findings = rows({"hosts": {"desk": machine}})
+        self.assertEqual(findings["thermal:desk"].status, "pass")
+        self.assertEqual(findings["compute:desk:jobs"].status, "warn")
+        self.assertIn("compiler", findings["compute:desk:jobs"].detail)
+        machine["samples"] = hot_samples(95, hours=7)
+        self.assertEqual(rows({"hosts": {"desk": machine}})["thermal:desk"].status, "fail")
+
+    def test_live_pool_shape_legacy_fields_and_invalid_readings(self):
+        def read(pools, code=0):
+            def run(args, **kw):
+                return subprocess.CompletedProcess(args, code, json.dumps({
+                    "services": {"example": {"pools": pools}}}))
+            with tempfile.TemporaryDirectory() as tmp, patch.object(collect.shutil, "which", return_value="/tool"):
+                capacity = collect._capacity(Path(tmp), config(), NOW_S, run)
+            return rows({"capacity": capacity})
+
+        real = {"pool": "week", "asOf": NOW.isoformat(), "remainingPct": 40,
+                "freshness": "fresh", "resetAt": "2026-11-07T10:00:00.000Z",
+                "estimate": {"jobsLeft": 2}}
+        key = "capacity:example:week"
+        low = read([real])[key]
+        self.assertEqual((low.status, low.value, low.datum), ("warn", "2 jobs", "resets 10:00"))
+        for override in ({"freshness": "stale"}, {"freshness": "unknown"},
+                         {"resetAt": 0}, {"asOf": "bad"}, {"asOf": 0},
+                         {"resetAt": NOW_S - 1}, {"asOf": NOW_S + 3600}, {"resetAt": "bad"}):
+            self.assertEqual(read([dict(real, **override)])[key].value, "stale")
+        old = {"pool": "week", "remaining_pct": 40, "reset": NOW_S + HOUR, "jobs_left": 77}
+        self.assertEqual(read([old])[key].status, "pass")
+        self.assertEqual(read([{"pool": "week", "remainingPct": "nan"}])[key].status, "warn")
+        self.assertEqual(read([real], 1)["capacity:capacity:read"].value, "unread")
 
 
 class ThermalLine(unittest.TestCase):
@@ -338,6 +402,7 @@ class UtcJobs(unittest.TestCase):
             self.assertEqual(waiting["exit"], 143)
             live = gather("1400 2026-11-07 4242 1794000000 2\n")
             self.assertEqual(live["state"], "running")
+            self.assertEqual(gather("1400 2026-11-07 4242 unknown 1\n")["state"], "running")
             self.assertNotIn("retry_pending", live)
             # A pid from before this boot, or one that is gone, is not a run.
             self.assertEqual(gather("1400 2026-11-07 4242 1793000000 2\n")["state"], "not running")

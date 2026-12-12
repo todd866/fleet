@@ -344,7 +344,7 @@ def _agent_bin(name, host, now):
     status, problems = "pass", []
     if trash > 5e9:
         status = "warn"
-        problems.append(f"the owner's Bin holds {trash / 1e9:.1f} GB: an agent used `trash` for its own data; move it with agent-bin")
+        problems.append(f"the owner's Bin holds {trash / 1e9:.1f} GB. Only the owner should review and empty it.")
     if age_h is not None and age_h > 48:
         status = "warn"
         problems.append(f"no purge for {_hours(age_h)}: check {site.SITE['agent_bin_purge_label']}")
@@ -442,6 +442,9 @@ def _updates(name, host):
 def _jobs(name, host, config, now, tz, registry=None, prefixes=("com.example.",)):
     if "jobs" not in host:
         return []
+    # A snapshot can only prove a missed slot up to the time it was taken.
+    observed = min(now, _int(host.get("collected_at")) or now)
+    boot = _int(host.get("boot_epoch"))
     grace_h = float((config.get("jobs") or {}).get("overdue_h", 2))
     rows = []
     for job in host.get("jobs") or []:
@@ -479,10 +482,15 @@ def _jobs(name, host, config, now, tz, registry=None, prefixes=("com.example.",)
             status, value, datum = "fail", f"exit {exit_code}", short
         elif state == "running":
             status, value, datum = "pass", "ran", when or "running"
+        elif (0 < boot <= observed and str(runs) == "0"
+              and observed - boot < _interval_seconds(when)):
+            # Launchd resets run counts at boot. Neither a missing log nor
+            # an old one proves that the first interval was missed.
+            status, value, datum = "pass", "pending", "first interval after boot"
         else:
             # A job on the utc-daily wrapper keeps its slot in UTC; anything still on launchd's
             # calendar is in the Mac's own zone.
-            missed, datum = _missed(when, last, now, grace_h, timezone.utc if utc else tz, runs)
+            missed, datum = _missed(when, last, observed, grace_h, timezone.utc if utc else tz, runs)
             if utc and datum:
                 datum += "Z"
             if missed:
@@ -490,6 +498,8 @@ def _jobs(name, host, config, now, tz, registry=None, prefixes=("com.example.",)
             else:
                 status, value, datum = "pass", "ran", datum or when or "ok"
         detail = f"{label}; when {when or '—'}; exit {exit_code}; loaded {bool(loaded)}"
+        if now - observed > SNAPSHOT_INFO_S:
+            detail += f"; last observed {_hours((now - observed) / 3600)} ago"
         rows.append(_row(f"job:{name}:{short}", status, "job", f"{name} {short}", value, datum, detail))
     return rows
 
@@ -579,26 +589,36 @@ def _thermal(name, host, config, now):
     # warning for whoever ran it, never a machine fault.
     fails = [job for job in recent if _bad_exit(job.get("rc")) and int(job.get("rc") or 0) not in (75, 130, 137, 143, -2, -9, -15)]
     starved = [job for job in recent if int(job.get("rc") or 0) == 75 or int(job.get("waited") or 0) >= float(cfg.get("wait_warn_s", 600))]
+    rows = []
+    if recent:
+        # Exit codes do not establish heat as a cause. Keep these actionable
+        # even when there are no temperature samples.
+        counts = {}
+        for job in fails:
+            label = str(job.get("label") or "job")
+            counts[label] = counts.get(label, 0) + 1
+        by_label = ", ".join(f"{label} ({n})" for label, n in sorted(counts.items(), key=lambda x: -x[1]))
+        detail = f"{len(recent)} jobs in {_hours((now - window) / 3600)}, {len(fails)} failed"
+        if by_label:
+            detail += f" ({by_label})"
+        detail += f", {len(starved)} deferred or waited at least {_num(cfg.get('wait_warn_s', 600))} s"
+        rows.append(_row(f"compute:{name}:jobs", "warn" if fails or starved else "pass", "compute",
+                         f"{name} jobs", f"{len(fails)} failed", f"{len(starved)} long waits or deferrals", detail))
+    samples = [sample for sample in samples if window <= _int(sample.get("t")) <= now]
+    if not samples:
+        return rows
     hot_c = _hot_line(host, cfg)
     line = f"≥{_num(hot_c)}C" if hot_c is not None else "no cool target"
     hours = _hot_hours(samples, now, hot_c, float(cfg.get("gap_s", 900)))
     status = "pass"
     if hours >= float(cfg.get("hot_hours_fail", 6)):
         status = "fail"
-    elif fails or starved or hours >= float(cfg.get("hot_hours_warn", 2)):
+    elif hours >= float(cfg.get("hot_hours_warn", 2)):
         status = "warn"
-    if hours >= float(cfg.get("hot_hours_warn", 2)):
-        # heat is what makes this row red; say so rather than naming someone's failed test run
-        value, datum = _hours(hours), line
-    elif fails:
-        value, datum = f"{len(fails)} fail", str(fails[0].get("label") or "job")
-    elif starved:
-        value, datum = "wait", str(starved[0].get("label") or "slot")
-    else:
-        value, datum = _hours(hours), line
-    basis = f"{line} or thermal pressure" if hot_c is not None else "thermal pressure only; this Mac sent no cool target"
-    detail = f"failed jobs {len(fails)}; slot waits {len(starved)}; hot {_hours(hours)} ({basis})"
-    return [_row(f"thermal:{name}", status, "thermal", name, value, datum, detail)]
+    basis = f"{line} or thermal pressure" if hot_c is not None else "thermal pressure only, no cool target"
+    rows.append(_row(f"thermal:{name}", status, "thermal", name, _hours(hours), line,
+                     f"hot {_hours(hours)} ({basis})"))
+    return rows
 
 
 def _hot_line(host, cfg):
@@ -677,7 +697,7 @@ def _compute_queue(name, host, config, now):
     warn_live = int(cfg.get("queue_live_warn", 5))
     status = "warn" if (waited_min > warn_min or live_waiting > warn_live) else "pass"
     value = _hours(waited_min / 60.0) if waited_min >= 60 else f"{int(round(waited_min))}m"
-    datum = f"{live_waiting} waiting"
+    datum = f"total over 24 h, {live_waiting} waiting now"
     detail = (
         f"24h heavy-slot wait {waited_min:.0f} min ({waited_jobs}/{jobs} jobs, max {max_min:.0f}m); "
         f"{live_waiting} live waiting (warn > {_num(warn_min)} min or > {warn_live} waiting)"
@@ -767,7 +787,6 @@ def _capacity(capacity, config, now, tz):
         pct = pool.get("remaining_pct")
         jobs = pool.get("jobs_left")
         reset = pool.get("reset_epoch")
-        fresh = not pool.get("stale") and (reset is None or int(reset) > now)
         key = f"capacity:{engine}:{name}"
         label = f"{engine} {name}"
         if pool.get("paused") or engine.lower() in paused:
@@ -778,12 +797,13 @@ def _capacity(capacity, config, now, tz):
             rows.append(_row(key, "pass", "capacity", label, "none", "no such window",
                              "the provider reports no such window for this account"))
             continue
-        if pool.get("stale") or (reset is not None and int(reset) <= now):
-            value = "unread" if pct is None else "stale"
-            rows.append(_row(key, "warn", "capacity", label, value, "reset" if reset else "unread", "reading is stale or the window has reset"))
+        if pct is None and jobs is None:
+            rows.append(_row(key, "warn", "capacity", label, "unread", "unknown", "no usable capacity reading"))
             continue
-        if not fresh:
-            rows.append(_row(key, "warn", "capacity", label, "unread", "unknown", "no fresh capacity reading"))
+        expired = reset is not None and int(reset) <= now
+        if pool.get("stale") or expired:
+            rows.append(_row(key, "warn", "capacity", label, "stale", "reset" if expired else "unread",
+                             "the window has reset" if expired else "reading is stale or invalid"))
             continue
         status = "pass"
         if pct is not None and float(pct) <= 0:
@@ -797,11 +817,12 @@ def _capacity(capacity, config, now, tz):
         if jobs is not None and (pct is None or float(jobs) <= near_jobs) and status != "pass":
             value = f"{_num(jobs)} jobs"
         elif pct is None:
-            value = "unread"
+            value = f"{_num(jobs)} jobs"
         else:
             value = _pct(pct)
         datum = _resets(reset, now, tz) if reset else "no reset"
-        detail = f"{value}; {datum}; near { _num(near_pct) }% or {_num(near_jobs)} jobs"
+        estimate = f"; {_num(jobs)} jobs estimated" if jobs is not None and value.endswith("%") else ""
+        detail = f"{value}{estimate}; {datum}; near {_num(near_pct)}% or {_num(near_jobs)} jobs"
         rows.append(_row(key, status, "capacity", label, value, datum, detail))
     return rows
 
@@ -1899,6 +1920,11 @@ def _home_mirror(name, status, cfg, now):
     return rows
 
 
+def _space_gap(rec):
+    gap = rec.get("shortfall_gb")
+    return f" ({float(gap):.1f} GB short at destination)" if gap else ""
+
+
 def _home_mirror_personal(key, label, personal, cfg, now):
     """Green only when every personal data set has a recent good copy. A set waiting for space is
     amber whatever its age, with the room it needs; so is one never copied, or stopped part-way.
@@ -1916,14 +1942,16 @@ def _home_mirror_personal(key, label, personal, cfg, now):
         if state.startswith("waiting for space"):
             mark = "warn"
             waiting.append(f"{item.get('name')} needs {_num(item.get('required_free_gb') or 0)} GB free "
-                           f"({_num((item.get('planned_bytes') or 0) / 1e9)} GB to copy)")
+                           f"({_num((item.get('planned_bytes') or 0) / 1e9)} GB to copy)" + _space_gap(item))
+        elif item.get("shortfall_gb"):
+            mark = _worse(mark, "warn")
         elif state.startswith("failed"):
             mark = "fail" if age is None else _worse(mark, "warn")
         if mark == "pass":
             fresh += 1
             ages.append(age)
         elif not state.startswith("waiting for space"):
-            others.append(f"{item.get('name')}: {state or 'not run'}"
+            others.append(f"{item.get('name')}: {state or 'not run'}" + _space_gap(item)
                           + (f", last copied {_hours(age)} ago" if age is not None else ""))
         word = _worse(word, mark)
     state = str(personal.get("state") or "")
@@ -1951,7 +1979,7 @@ def _home_mirror_row(key, label, status, cfg, now, what=""):
     """One pass's row from that pass's own record: its last good copy, its last state."""
     warn_h = float(cfg.get("home_mirror_warn_h", 48))
     fail_h = float(cfg.get("home_mirror_fail_h", 168))
-    state = str(status.get("state") or "")
+    state = str(status.get("state") or "") + _space_gap(status)
     last = status.get("last_success_epoch")
     if last is None:
         word = "fail" if state.startswith("failed") else "warn"
@@ -1999,13 +2027,16 @@ def _runs(runs):
         return 0
 
 
+def _interval_seconds(when):
+    match = re.fullmatch(r"every (\d+)([hms])", when.strip())
+    return int(match[1]) * {"h": 3600, "m": 60, "s": 1}[match[2]] if match else 0
+
+
 def _missed(when, last, now, grace_h, tz, runs=None):
     text = (when or "").strip()
-    interval = re.fullmatch(r"every (\d+)([hms])", text)
+    interval = _interval_seconds(text)
     if interval:
-        count = int(interval.group(1))
-        mult = {"h": 3600, "m": 60, "s": 1}[interval.group(2)]
-        limit = 2 * count * mult
+        limit = 2 * interval
         # launchctl's run count is the scheduler. A quiet log is not a missed
         # interval when the job has actually been started and last exited 0.
         if _runs(runs) > 0:
@@ -2295,6 +2326,16 @@ def _free_space_guard(name, status, now):
     if status.get("deferred"):
         detail += f" Deferred: {status['deferred']}."
     level = "pass"
+    if status.get("plain_free_bytes") is not None:
+        plain = gb(status["plain_free_bytes"])
+        value = f"{plain:.1f} GB now"
+        detail += f" {plain:.1f} GB immediately free."
+        if free > plain:
+            datum = f"{free:.1f} GB including purgeable, " + datum
+            detail += f" {free - plain:.1f} GB potentially reclaimable."
+        if plain < floor:
+            level = "warn"
+            detail += " Immediate free space is below the floor."
     if status.get("state") == "below-floor":
         level = "fail"
         grew = "; ".join(f"{g.get('path')} +{gb(g.get('grew_bytes')):.0f} GB" for g in (status.get("growers") or [])[:5])

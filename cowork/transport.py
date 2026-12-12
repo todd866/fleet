@@ -3,11 +3,13 @@
 `observe` and `hook` never call this on the request path. `flush` does,
 in another process.
 """
+import fcntl
 import shlex
 import json
 import os
 import subprocess
 import sys
+from contextlib import contextmanager
 from pathlib import Path
 
 from cowork.store import default_state_dir, load_config
@@ -89,14 +91,28 @@ def queue_path(root=None):
     return (Path(root) if root else default_state_dir()) / "queue.jsonl"
 
 
+@contextmanager
+def _queue_lock(path):
+    # Hold for local file operations only. Hooks must never wait on ssh.
+    with path.with_suffix(".lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        yield
+
+
 def enqueue(argv, root=None, stdin=""):
     path = queue_path(root)
-    path.parent.mkdir(parents=True, exist_ok=True)
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     item = {"argv": list(argv)}
     if stdin:
         item["stdin"] = stdin
-    with path.open("a", encoding="utf-8") as handle:
-        handle.write(json.dumps(item, sort_keys=True) + "\n")
+    with _queue_lock(path):
+        with path.open("ab+") as handle:
+            os.fchmod(handle.fileno(), 0o600)
+            if handle.tell():
+                handle.seek(-1, os.SEEK_END)
+                if handle.read(1) != b"\n":
+                    handle.write(b"\n")  # isolate a partial record from the next claim
+            handle.write(json.dumps(item, sort_keys=True).encode() + b"\n")
 
 
 def spawn_flush():
@@ -106,7 +122,7 @@ def spawn_flush():
     env["COWORK_LOCAL"] = "1"
     env["COWORK_FLUSH"] = "0"
     subprocess.Popen(
-        [sys.executable, "-m", "cowork", "flush"],
+        [sys.executable, "-P", "-m", "cowork", "flush"],
         env=env,
         stdin=subprocess.DEVNULL,
         stdout=subprocess.DEVNULL,
@@ -120,24 +136,57 @@ def flush(config=None, root=None):
     if not path.is_file():
         return 0
     config = config if config is not None else effective_config()
-    keep = []
-    away = False
-    for line in path.read_text().splitlines():
-        if not line.strip():
-            continue
-        if away:
-            keep.append(line)
-            continue
+    # A second background flush must not send the same batch. The owner
+    # picks up claims appended while it was away, without locking out writers.
+    with path.with_suffix(".flush.lock").open("a") as owner:
         try:
-            item = json.loads(line)
-        except ValueError:
-            continue
-        delivered, _result = forward(item.get("argv") or [], config, stdin=item.get("stdin") or "")
-        if not delivered:
-            away = True
-            keep.append(line)
-    if keep:
-        path.write_text("\n".join(keep) + "\n")
-    else:
-        path.unlink()
-    return 0
+            fcntl.flock(owner, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return 0
+        while True:
+            with _queue_lock(path):
+                if not path.exists():
+                    return 0
+                batch = path.read_bytes()
+            consumed = 0
+            rc = 0
+            for line in batch.splitlines(keepends=True):
+                if line.strip():
+                    try:
+                        item = json.loads(line)
+                        argv = item["argv"]
+                        stdin = item.get("stdin", "")
+                        if (not isinstance(argv, list) or not argv or
+                                not all(isinstance(a, str) for a in argv) or not isinstance(stdin, str)):
+                            raise ValueError
+                    except (KeyError, TypeError, ValueError):
+                        print(f"cowork: malformed record retained in {path}", file=sys.stderr)
+                        rc = 65
+                        break
+                    delivered, result = forward(argv, config, stdin=stdin)
+                    if not delivered:
+                        rc = 75
+                        break
+                    if result.returncode:
+                        print(f"cowork: hub rejected queued command (exit {result.returncode}), "
+                              f"retained in {path}", file=sys.stderr)
+                        rc = result.returncode
+                        break
+                consumed += len(line)
+            with _queue_lock(path):
+                current = path.read_bytes()
+                if not current.startswith(batch):
+                    print(f"cowork: queue changed during delivery: {path}", file=sys.stderr)
+                    return 75
+                remaining = current[consumed:]
+                if remaining and consumed:
+                    temp = path.with_suffix(".tmp")
+                    with temp.open("wb") as handle:
+                        os.fchmod(handle.fileno(), 0o600)
+                        handle.write(remaining)
+                    temp.replace(path)
+                elif not remaining:
+                    path.unlink()
+                if rc or not remaining:
+                    fcntl.flock(owner, fcntl.LOCK_UN)
+                    return rc

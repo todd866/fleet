@@ -4,4 +4,4 @@ set -euo pipefail
 self=$(readlink -f "$0" 2>/dev/null || /opt/homebrew/opt/python@3.15/bin/python3.15 -c 'import os,sys;print(os.path.realpath(sys.argv[1]))' "$0")
 root=$(CDPATH= cd -- "$(dirname "$self")/.." && pwd)
 export PYTHONPATH="$root${PYTHONPATH:+:$PYTHONPATH}"
-exec "${COWORK_PYTHON:-/opt/homebrew/opt/python@3.15/bin/python3.15}" -m cowork "$@"
+exec "${COWORK_PYTHON:-/opt/homebrew/opt/python@3.15/bin/python3.15}" -P -m cowork "$@"

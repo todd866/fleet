@@ -27,6 +27,10 @@ owner is at the keyboard, until it exits; stderr says whether focus-guard took t
 named job at a time. `HEAVY_SLOT_LOCAL=1` is different: it only skips the offload check, and the job still waits its
 turn and yields to the owner.
 
+### Read-only access to existing slots
+
+On a local filesystem the exclusive lock can use a read-only file descriptor. A restricted client shares the same slot files and limits as every other client. Creating missing files still requires write access. If the client cannot update holder details it prints a warning. The lock continues to exclude other jobs, but the queue and job log may omit the run. Status reports a busy slot without a name when the stored process can no longer be verified.
+
 ### Lost jobs leave a record
 
 A job's `jobs.jsonl` line is written when it ends, so a job whose Mac restarted, or whose heavy-slot was killed

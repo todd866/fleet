@@ -645,7 +645,8 @@ class FleetDataStore:
                     str(row.get("key", "")).startswith(f"job:{hid}:")
                     or str(row.get("key", "")).startswith(f"disk:{hid}:")
                     or str(row.get("key", "")).startswith(f"storage:{hid}:")
-                    or str(row.get("key", "")).startswith(f"thermal:{hid}")
+                    or str(row.get("key", "")) == f"thermal:{hid}"
+                    or str(row.get("key", "")).startswith(f"compute:{hid}:")
                     or str(row.get("key", "")).startswith(f"backup:{hid}:")
                     or str(row.get("key", "")).startswith(f"kit:{hid}:")
                 )

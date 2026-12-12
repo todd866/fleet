@@ -53,7 +53,7 @@ cowork update FILE                  # migrate a fleet-board dump, or replace a b
 cowork open                         # refuses unless config names a hub; no dashboard in this tree
 ```
 
-`taskhub` with no arguments prints the board (`status`). `taskhub json` is `cowork board --json`. `taskhub update` and `taskhub report` are the old client verbs. `bin/taskhub` is the alias to install later; this build does not put it on `PATH`.
+`taskhub` with no arguments prints the board (`status`). `taskhub json` is `cowork board --json`. `taskhub update` and `taskhub report` are the old client verbs. A symlink to `bin/taskhub` resolves the matching `bin/cowork` from any working directory.
 
 ### Board
 
@@ -179,7 +179,9 @@ An event has `id`, `event_id`, `engine`, `host`, `project`, `event` (`start`, `a
 | `COWORK_NOW` | Clock override, for tests. |
 | `COWORK_PLAIN`, `NO_COLOR` | No ANSI colour. |
 
-With no config file, the hub is the ssh alias `hub` and the aliases are `hub`, `hub-lan`: example names. Name your own in `~/.config/cowork/config.json`: `{"hub": "<alias>", "hub_aliases": ["<alias>", "<alias>-lan"]}`. A config file that names a hub uses that hub; a config file with no hub stays local. `cowork claim` and `cowork check` try the aliases in order (`BatchMode`, 2 second connect). The remote command is `env COWORK_LOCAL=1 cowork …`, so the hub does not ssh to itself. If every alias is away (ssh status 255 or no route), the command is appended to `$COWORK_STATE/queue.jsonl`, applied on this Mac, and `cowork flush` retries in the background.
+With no config file, the hub is the ssh alias `hub` and the aliases are `hub`, `hub-lan`: example names. Name your own in `~/.config/cowork/config.json`: `{"hub": "<alias>", "hub_aliases": ["<alias>", "<alias>-lan"]}`. A config file that names a hub uses that hub; a config file with no hub stays local. `cowork claim` and `cowork check` try the aliases in order (`BatchMode`, 2 second connect). The remote command is `env COWORK_LOCAL=1 cowork …`, so the hub does not ssh to itself. If every alias is away, queries such as `board`, `check`, `doctor` and `item list` read the local snapshot and warn on stderr. An empty offline board cannot establish that a resource is free on the hub. Mutations are queued in `$COWORK_STATE/queue.jsonl` and applied locally.
+
+One background `cowork flush` sends queued mutations in order. It acknowledges only the successful prefix and preserves new arrivals. A malformed entry (exit 65), unreachable hub (75) or rejected operation (the hub exit code) leaves that entry and everything behind it in place. Inspect the original queue and compare the first entry with hub state before retrying. A crash between delivery and acknowledgement can still cause a replay.
 
 `cowork observe` and `cowork hook` never wait on that ssh. They write locally and queue the same claim; flush delivers it. `cowork --host hub board` is the explicit form (`ConnectTimeout` 8 seconds) and still refuses a name that is not the hub or an alias. `--host` after the subcommand is the machine that owns the claim, not an SSH target.
 

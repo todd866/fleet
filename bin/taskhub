@@ -2,17 +2,16 @@
 # taskhub is the fleet-board client name. It runs cowork.
 # status, json, update, and report are the old client commands.
 set -euo pipefail
-root=$(CDPATH= cd -- "$(dirname "$0")/.." && pwd)
-export PYTHONPATH="$root${PYTHONPATH:+:$PYTHONPATH}"
-py="${COWORK_PYTHON:-/opt/homebrew/opt/python@3.15/bin/python3.15}"
+self=$(readlink -f "$0" 2>/dev/null || /opt/homebrew/opt/python@3.15/bin/python3.15 -c 'import os,sys;print(os.path.realpath(sys.argv[1]))' "$0")
+cowork="$(dirname "$self")/cowork"
 if [ "$#" -eq 0 ]; then
   set -- status
 fi
 cmd="$1"
 shift
 case "$cmd" in
-  status|report) exec "$py" -m cowork board "$@" ;;
-  json) exec "$py" -m cowork board --json "$@" ;;
-  open) exec "$py" -m cowork open "$@" ;;
-  *) exec "$py" -m cowork "$cmd" "$@" ;;
+  status|report) exec "$cowork" board "$@" ;;
+  json) exec "$cowork" board --json "$@" ;;
+  open) exec "$cowork" open "$@" ;;
+  *) exec "$cowork" "$cmd" "$@" ;;
 esac

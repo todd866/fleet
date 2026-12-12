@@ -68,16 +68,29 @@ window=${UTC_DAILY_CATCHUP:-64800}
 day0=$(( now - now % 86400 ))
 boot=$(/usr/sbin/sysctl -n kern.boottime 2>/dev/null)
 boot=${${boot#*sec = }%%,*}
+# A restricted process may not be able to read kern.boottime. Keep the
+# running record at five fields and defer to a live pid when boot is unknown.
+[[ $boot == <-> ]] || boot=unknown
 
 dir=$root/$label
 mkdir -p $dir || exit 73
+# Two simultaneous ticks can both see an unclaimed slot. Hold this lock
+# through the child and final record. zsystem closes it on exec.
+zmodload zsh/system || exit 73
+: >> "$dir/tick.lock" || exit 73
+zsystem flock -t 0.1 -f tick_fd "$dir/tick.lock"
+case $? in
+  0) ;;
+  2) exit 0 ;;  # another tick owns this label
+  *) exit 73 ;;
+esac
 
 # An earlier run that never finished. Still going: leave it alone. Cut short (a restart, a power
 # loss, a kill): its slot opens again, once. A run that is cut twice stays done for the day.
 prevkey='' prevdate='' prevtry=0
 if [[ -s $dir/running ]]; then
   read -r rkey rdate rpid rboot rtry < $dir/running
-  if [[ $rboot == $boot && $rpid == <-> ]] && kill -0 $rpid 2>/dev/null; then
+  if [[ ( $rboot == $boot || $rboot == unknown || $boot == unknown ) && $rpid == <-> ]] && kill -0 $rpid 2>/dev/null; then
     exit 0
   fi
   prevkey=$rkey prevdate=$rdate prevtry=${rtry:-1}
@@ -119,8 +132,15 @@ try=1
 [[ $duekey == $prevkey && $duedate == $prevdate ]] && try=$(( prevtry + 1 ))
 print -r -- "$duekey $duedate $$ $boot $try" > $dir/running
 
+# launchd supplies only system directories unless a job sets PATH. Keep
+# every explicit choice ahead of these fallbacks, including system tools.
+# Limit this to the child so the scheduler's own commands are unaffected.
 cut=0
-"$@" &
+child_path=$PATH
+if [[ $PATH == /usr/bin:/bin:/usr/sbin:/sbin || $PATH == /usr/bin:/bin ]]; then
+  child_path+=":$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin"
+fi
+PATH=$child_path "$@" &
 child=$!
 trap 'cut=1; kill -TERM $child 2>/dev/null' TERM INT HUP
 wait $child; rc=$?

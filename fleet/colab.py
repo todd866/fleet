@@ -67,6 +67,7 @@ DEFAULT_EST_MIN_THRESHOLD = 10.0
 DEFAULT_MAX_RESTARTS = 2
 DEFAULT_POLL_INTERVAL_S = 30
 DEFAULT_HEARTBEAT_INTERVAL_S = 300
+SNAPSHOT_PACK_TIMEOUT_S = 60
 DEFAULT_STATUS_TIMEOUT_S = 30.0
 DEFAULT_PS_TIMEOUT_S = 30.0
 DEFAULT_STOP_PROBE_TIMEOUT_S = 20.0
@@ -595,6 +596,9 @@ class ColabCLI:
 
     def download(self, session: str, remote_path: str, local_path: str, timeout: int = 1800) -> CmdResult:
         return self._transfer("download", session, remote_path, local_path, timeout)
+
+    def ls(self, session: str, remote_path: str, timeout: int | float = 60) -> CmdResult:
+        return self.run("ls", "-s", session, remote_path, timeout=timeout)
 
     def _transfer(self, verb: str, session: str, src: str, dst: str, timeout: int) -> CmdResult:
         deadline = time.monotonic() + timeout
@@ -2055,7 +2059,6 @@ def watch_job(
     # Snapshot outputs while the job runs: a reclaimed runtime with no Drive mirror loses everything not yet
     # fetched (11 Dec 2026: a T4 station run was reclaimed at ~40 min and lost all its output).
     last_fetch_mono = last_hb_mono
-    last_probe: dict[str, Any] = {}
     last_log_line = ""
 
     def save_watch_status(status: str, **updates: Any) -> dict[str, Any]:
@@ -2068,7 +2071,7 @@ def watch_job(
                 save_manifest(cfg.state_dir, job_id, current)
             return current
 
-    def _emit_heartbeat(probe: dict[str, Any], *, alive_override: bool | None = None) -> None:
+    def _emit_heartbeat(probe: dict[str, Any]) -> None:
         usage_now: UsageInfo | None = None
         try:
             usage_now = cli.usage(timeout=15)
@@ -2076,7 +2079,7 @@ def watch_job(
             usage_now = None
         cu_now = compute_live_cu_spent(manifest, usage_now)
         elapsed_s = elapsed_seconds_from_manifest(manifest)
-        alive_val = alive_override if alive_override is not None else probe.get("alive")
+        alive_val = probe.get("alive")
         gpu_val = probe.get("gpu_util")
         newest_out = probe.get("newest_out")
         newest_ckpt = probe.get("newest_ckpt")
@@ -2092,6 +2095,9 @@ def watch_job(
             last_log=log_line,
         )
         print(line, file=out, flush=True)
+        if not probe:
+            # Keep the last successful observation and its timestamp for status and safe stop.
+            return
         snap = dict(probe)
         snap.update(
             {
@@ -2132,8 +2138,6 @@ def watch_job(
                             if isinstance(parsed, dict):
                                 poll_probe.clear()
                                 poll_probe.update(parsed)
-                                last_probe.clear()
-                                last_probe.update(parsed)
                                 if parsed.get("last_log"):
                                     last_log_line = str(parsed["last_log"])[:160]
                         except json.JSONDecodeError:
@@ -2157,6 +2161,8 @@ def watch_job(
             if res.stderr:
                 print(redact_url_queries(res.stderr)[-500:], file=sys.stderr, flush=True)
 
+            if res.timed_out:
+                poll_probe.clear()
             if poll_probe:
                 snap = dict(poll_probe)
                 snap.update(
@@ -2184,35 +2190,33 @@ def watch_job(
                 current = save_watch_status("failed")
                 return current.get("exit_code") is not None, current.get("exit_code")
 
-            if saw_poll_alive and res.returncode == 0:
+            poll_alive = saw_poll_alive and res.returncode == 0 and not res.timed_out
+            now_m = monotonic_fn()
+            if hb_interval > 0 and (now_m - last_hb_mono) >= hb_interval:
+                _emit_heartbeat(poll_probe or ({"alive": True} if poll_alive else {}))
+                last_hb_mono = now_m
+
+            if poll_alive:
                 reattach_failures = 0
-                now_m = monotonic_fn()
-                if hb_interval > 0 and (now_m - last_hb_mono) >= hb_interval:
-                    _emit_heartbeat(poll_probe or last_probe)
-                    last_hb_mono = now_m
-                # Each snapshot re-downloads the whole output tarball; skip them on a metered link.
-                metered = (Path.home() / ".local/state/METERED_LINK").exists()
-                if fetch_every_s > 0 and not metered and (now_m - last_fetch_mono) >= fetch_every_s:
+            else:
+                reattach_failures += 1
+                st = cli.status(session, timeout=20)
+                combined = (st.stdout + st.stderr).lower()
+                if st.returncode != 0 or "not found" in combined or "no active" in combined or "disconnected" in combined:
+                    session_lost = True
+                    break
+
+            # The files can still be available when the poll's exec times out.
+            if fetch_every_s > 0 and (now_m - last_fetch_mono) >= fetch_every_s:
+                if not (Path.home() / ".local/state/METERED_LINK").exists():
                     last_fetch_mono = now_m
                     try:
-                        snap = fetch_job(job_id, cfg, cli)
+                        snap = fetch_job(job_id, cfg, cli, pack_timeout_s=SNAPSHOT_PACK_TIMEOUT_S)
                         print(f"[colab-run] snapshot of outputs saved to {snap}", file=out, flush=True)
                     except (ColabError, OSError, tarfile.TarError) as exc:
                         print(f"[colab-run] snapshot failed (job keeps running): {exc}", file=out, flush=True)
+            if poll_alive:
                 sleep_fn(max(0.0, float(poll_s)))
-                continue
-
-            reattach_failures += 1
-            now_m = monotonic_fn()
-            if hb_interval > 0 and (now_m - last_hb_mono) >= hb_interval:
-                _emit_heartbeat(poll_probe or last_probe, alive_override=None)
-                last_hb_mono = now_m
-
-            st = cli.status(session, timeout=20)
-            combined = (st.stdout + st.stderr).lower()
-            if st.returncode != 0 or "not found" in combined or "no active" in combined or "disconnected" in combined:
-                session_lost = True
-                break
 
         if not session_lost:
             return False, None
@@ -2749,7 +2753,7 @@ def fetch_job(
     pack_timeout_s: float = 600.0,
     download_timeout_s: float = 1800.0,
 ) -> Path:
-    """Pack and download ``/content/out`` and checkpoints into ``~/.local/state/colab-runs/<job>/``."""
+    """Download outputs and checkpoints into ``~/.local/state/colab-runs/<job>/``."""
     with _job_lock(cfg, job_id) as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         return _fetch_job_locked(job_id, cfg, cli, pack_timeout_s, download_timeout_s)
@@ -2767,22 +2771,112 @@ class _OutputArchive(gzip.GzipFile):
         return super().read(size)
 
 
+_OUTPUT_TREES = ("out", "checkpoints", "drive_checkpoints")
+_OUTPUT_SKIP = (".watch_offset", "child_pid")
+
+
+def _check_output_destination(path: Path, root: Path) -> None:
+    # Only output trees may be written. The manifest alongside them controls the lease.
+    resolved = path.resolve()
+    if not any(resolved.is_relative_to(root / tree) for tree in _OUTPUT_TREES):
+        raise ColabError(f"unsafe output path {str(path)!r}: outside the job outputs")
+
+
+def _output_path(name: str, root: Path) -> Path | None:
+    rel = Path(name)
+    if rel.is_absolute() or ".." in rel.parts or not rel.parts or rel.parts[0] not in _OUTPUT_TREES:
+        raise ColabError(f"unsafe output path {name!r}")
+    if rel.name in _OUTPUT_SKIP:
+        return None
+    path = root / rel
+    _check_output_destination(path, root)
+    return path
+
+
 def _output_member(member: tarfile.TarInfo, destination: str) -> tarfile.TarInfo | None:
-    # Only output trees belong in a job archive. The manifest alongside them controls the lease.
+    root = Path(destination).resolve()
+    path = _output_path(member.name, root)
+    if path is None:
+        return None
     member = tarfile.data_filter(member, destination)
     if member is None:
         return None
-    root = Path(destination)
-    paths = [root / member.name]
     if member.issym():
-        paths.append(paths[0].parent / member.linkname)
+        _check_output_destination(path.parent / member.linkname, root)
     elif member.islnk():
-        paths.append(root / member.linkname)
-    for path in paths:
-        rel = path.resolve().relative_to(root.resolve())
-        if not rel.parts or rel.parts[0] not in ("out", "checkpoints", "drive_checkpoints"):
-            raise ColabError("output archive contains a path outside the job outputs")
+        _check_output_destination(root / member.linkname, root)
     return member
+
+
+def _fetch_output_files(
+    cli: ColabCLI, manifest: dict[str, Any], jdir: Path, deadline: float,
+) -> bool:
+    session = str(manifest["session"])
+    remote_root = _remote_job_root(manifest)
+    root = jdir.resolve()
+
+    def remaining() -> int:
+        seconds = int(deadline - time.monotonic())
+        if seconds < 1:
+            raise ColabError("output file collection deadline reached")
+        return seconds
+
+    def list_entries(remote_dir: str, *, optional: bool = False) -> list[str] | None:
+        res = cli.ls(session, remote_dir, timeout=min(60, remaining()))
+        if res.returncode or res.timed_out:
+            detail = cli_detail(res)
+            if optional and not res.timed_out and re.search(
+                r"\b(404 client error|404 not found|no such file or directory|directory not found)\b", detail, re.I,
+            ):
+                return None
+            reason = "timed out" if res.timed_out else f"exit {res.returncode}"
+            raise ColabError(f"could not list {remote_dir!r} on {session!r}: {detail or reason}")
+        return res.stdout.removesuffix("\n").split("\n") if res.stdout else []
+
+    top = list_entries(remote_root) or []
+    pending = [
+        (f"{remote_root}/{tree}", tree, False)
+        for tree in ("out", "checkpoints") if f"{tree}/" in top
+    ]
+    if remote_root == "/content" and (drive_dir := manifest.get("drive_checkpoint_dir")):
+        drive_dir = posixpath.normpath(drive_dir)
+        if (posixpath.isabs(drive_dir) and drive_dir != f"{remote_root}/checkpoints"
+                and not drive_dir.startswith(f"{remote_root}/out/") and drive_dir != f"{remote_root}/out"):
+            local_name = "drive_checkpoints" if "checkpoints/" in top else "checkpoints"
+            pending.append((drive_dir, local_name, True))
+    pending.reverse()
+
+    has_exit = False
+    with tempfile.TemporaryDirectory(prefix=".fetch-", dir=root) as tmp:
+        staged_file = Path(tmp) / "download"
+        while pending:
+            remote_dir, rel_dir, optional = pending.pop()
+            entries = list_entries(remote_dir, optional=optional)
+            if entries is None:
+                continue
+            directory = root / rel_dir
+            _check_output_destination(directory, root)
+            directory.mkdir(parents=True, exist_ok=True)
+            for entry in entries:
+                name = entry.removesuffix("/")
+                if name in ("", ".", "..") or "/" in name or "\x00" in name:
+                    raise ColabError(f"unsafe output path {entry!r} in {remote_dir!r}")
+                rel = f"{rel_dir}/{name}"
+                local_file = _output_path(rel, root)
+                if local_file is None:
+                    continue
+                remote_path = f"{remote_dir}/{name}"
+                if entry.endswith("/"):
+                    pending.append((remote_path, rel, False))
+                    continue
+                res = cli.download(session, remote_path, str(staged_file), timeout=remaining())
+                if res.returncode or res.timed_out:
+                    reason = "timed out" if res.timed_out else f"exit {res.returncode}"
+                    raise ColabError(f"download of {remote_path!r} failed: {cli_detail(res) or reason}")
+                os.replace(staged_file, local_file)
+                if rel == "out/exit_code":
+                    has_exit = True
+    return has_exit
 
 
 def _fetch_job_locked(
@@ -2806,29 +2900,42 @@ def _fetch_job_locked(
     if tick_deadline is None:
         pack_res = _exec_code_bounded(cli, session, code, pack_timeout_s)
     else:
+        # Reserve time for the file fallback within the caller's collection budget.
+        pack_timeout_s = min(pack_timeout_s, (tick_deadline - time.monotonic()) / 2)
         pack_res = cli.exec_code(session, code, timeout=pack_timeout_s, hard_timeout=pack_timeout_s)
-    if pack_res.returncode != 0:
-        raise ColabError(f"could not pack outputs on {session!r}: {cli_detail(pack_res)}")
 
     jdir = job_dir(cfg.state_dir, job_id)
     jdir.mkdir(parents=True, exist_ok=True)
-    local_tar = jdir / "out.tar.gz"
-    remote_tar = f"{_remote_job_root(manifest)}/out.tar.gz"
-    if tick_deadline is not None:
-        download_timeout_s = min(download_timeout_s, tick_deadline - time.monotonic())
-        if download_timeout_s < 1:
-            raise ColabError("pool tick collection deadline reached")
-    dl_res = cli.download(session, remote_tar, str(local_tar), timeout=max(1, int(download_timeout_s)))
-    if dl_res.returncode != 0:
-        raise ColabError(f"download from {session!r} failed: {cli_detail(dl_res)}")
+    if pack_res.returncode or pack_res.timed_out:
+        fetch_method = "ls-download"
+        deadline = time.monotonic() + download_timeout_s
+        if tick_deadline is not None:
+            deadline = min(deadline, tick_deadline)
+        try:
+            has_exit = _fetch_output_files(cli, manifest, jdir, deadline)
+        except (ColabError, OSError) as exc:
+            reason = f"timed out after {pack_timeout_s:g}s" if pack_res.timed_out else f"exit {pack_res.returncode}"
+            detail = cli_detail(pack_res) or reason
+            raise ColabError(f"could not pack outputs on {session!r}: {detail}; file fetch failed: {exc}") from exc
+    else:
+        fetch_method = "tar"
+        local_tar = jdir / "out.tar.gz"
+        remote_tar = f"{_remote_job_root(manifest)}/out.tar.gz"
+        if tick_deadline is not None:
+            download_timeout_s = min(download_timeout_s, tick_deadline - time.monotonic())
+            if download_timeout_s < 1:
+                raise ColabError("pool tick collection deadline reached")
+        dl_res = cli.download(session, remote_tar, str(local_tar), timeout=max(1, int(download_timeout_s)))
+        if dl_res.returncode != 0:
+            raise ColabError(f"download from {session!r} failed: {cli_detail(dl_res)}")
 
-    with _OutputArchive(local_tar, tick_deadline) as archive, tarfile.open(fileobj=archive, mode="r:") as tf:
-        tf.extractall(jdir, filter=_output_member)
-        has_exit = any(m.name == "out/exit_code" and m.isfile() for m in tf.getmembers())
-    try:
-        local_tar.unlink()
-    except OSError:
-        pass
+        with _OutputArchive(local_tar, tick_deadline) as archive, tarfile.open(fileobj=archive, mode="r:") as tf:
+            tf.extractall(jdir, filter=_output_member)
+            has_exit = any(m.name == "out/exit_code" and m.isfile() for m in tf.getmembers())
+        try:
+            local_tar.unlink()
+        except OSError:
+            pass
 
     out_dir = jdir / "out"
     rc_file = out_dir / "exit_code"
@@ -2843,6 +2950,7 @@ def _fetch_job_locked(
         manifest["exit_code"] = fetched_rc
     manifest["fetched_at"] = utc_now_iso()
     manifest["fetched_exit_code"] = fetched_rc
+    manifest["fetch_method"] = fetch_method
     manifest["out_dir"] = str(out_dir)
     save_manifest(cfg.state_dir, job_id, manifest)
     append_ledger(cfg.state_dir, {"event": "fetch", "job": job_id, "session": session, "out_dir": str(out_dir)})

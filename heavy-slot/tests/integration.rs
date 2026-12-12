@@ -70,6 +70,26 @@ fn hold_lock_until_released(lock_path: PathBuf, release: Arc<Barrier>) {
 use std::os::unix::io::AsRawFd;
 
 #[test]
+fn read_only_lock_still_serializes_jobs_and_preserves_contents() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = temp_state_dir();
+    let path = dir.join("slot1.lock");
+    fs::write(&path, b"preserve").unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o444)).unwrap();
+    let holder = heavy_slot::try_lock_nonblocking(&path).expect("existing read-only slot");
+    assert!(!heavy_slot::probe_lock_free(&path));
+    let info = dir.join("slot1.info");
+    fs::write(&info, "previous · pid 999999999 · 00:00:00 · old command").unwrap();
+    let (code, out, _) = run_hs(&dir, &[], &["status"]);
+    assert_eq!(code, 0);
+    assert!(out.contains("slot 1: busy") && !out.contains("previous"), "{out}");
+    drop(holder);
+    assert!(heavy_slot::probe_lock_free(&path));
+    assert_eq!(fs::read(&path).unwrap(), b"preserve");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn status_all_free() {
     let dir = temp_state_dir();
     let (code, stdout, _) = run_hs(&dir, &[], &["status"]);

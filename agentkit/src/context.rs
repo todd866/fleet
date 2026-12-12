@@ -166,76 +166,46 @@ fn capacity_block() -> String {
 
 fn capacity_from_value(v: &Value) -> String {
     let services = v.get("services").cloned().unwrap_or_else(|| v.clone());
-    let mut provider_bits = Vec::new();
-    for name in ["codex", "claude", "cursor", "zai", "gemini"] {
-        if let Some(bit) = provider_capacity(name, services.get(name)).0 {
-            provider_bits.push(bit);
-        }
-    }
-    if provider_bits.is_empty() {
-        return "unavailable".into();
-    }
-    provider_bits.join(" · ")
-}
-
-struct PoolSnap {
-    label: String,
-}
-
-fn provider_capacity(name: &str, node: Option<&Value>) -> (Option<String>, Option<i64>) {
-    let Some(pools) = node.and_then(|n| n.get("pools")).and_then(|p| p.as_array()) else {
-        return (None, None);
-    };
-    let mut best: Option<PoolSnap> = None;
-    let mut best_score = -1i64;
-    for pool in pools {
-        let id = pool.get("pool").and_then(|p| p.as_str()).unwrap_or("");
-        if name == "gemini" && !matches!(id, "week" | "5h") {
+    // A full short window cannot compensate for an exhausted weekly one.
+    // Show independent pools separately, including the second Antigravity group.
+    let mut bits = Vec::new();
+    for (service, label, ids) in [
+        ("codex", "codex", &["codex:primary", "primary"][..]),
+        ("claude", "claude", &["7d", "5h"][..]),
+        ("cursor", "cursor", &["cursor", "api"][..]),
+        ("zai", "zai", &["week", "5h"][..]),
+        ("gemini", "gemini", &["week", "5h"][..]),
+        ("gemini", "agy Claude/GPT", &["claude-gpt-week", "claude-gpt-5h"][..]),
+    ] {
+        let Some(pools) = services[service]["pools"].as_array() else {
             continue;
+        };
+        let mut windows = Vec::new();
+        for id in ids {
+            let Some(pool) = pools.iter().find(|p| p["pool"].as_str() == Some(*id)) else {
+                continue;
+            };
+            let short = match *id {
+                "codex:primary" => "primary",
+                "cursor" => "composer",
+                other => other.trim_start_matches("claude-gpt-"),
+            };
+            let pct = pool["remainingPct"]
+                .as_f64()
+                .filter(|p| (0.0..=100.0).contains(p) && pool["freshness"] == "fresh");
+            let mut value = pct.map_or_else(|| "?".into(), |p| format!("{p:.1}%").replace(".0%", "%"));
+            if service == "cursor" && pct.is_some() {
+                if let Some(jobs) = pool.pointer("/estimate/jobsLeft").and_then(Value::as_u64) {
+                    value.push_str(&format!(" (~{jobs} jobs)"));
+                }
+            }
+            windows.push(format!("{short} {value}"));
         }
-        let fresh = pool.get("freshness").and_then(|p| p.as_str()).unwrap_or("unknown");
-        let short = id.rsplit(':').next().unwrap_or(id);
-        let detail = if fresh != "fresh" {
-            format!("{short} ?")
-        } else if let Some(jobs) = pool
-            .pointer("/estimate/jobsLeft")
-            .and_then(|n| n.as_i64())
-            .or_else(|| {
-                pool.pointer("/estimate/jobsLeft")
-                    .and_then(|n| n.as_f64())
-                    .map(|f| f as i64)
-            })
-        {
-            format!("{short} {jobs} jobs")
-        } else if let Some(pct) = pool.get("remainingPct").and_then(|n| n.as_f64()) {
-            format!("{short} {pct:.0}%")
-        } else {
-            format!("{short} ?")
-        };
-        let score = if fresh != "fresh" {
-            0
-        } else {
-            pool.get("remainingPct")
-                .and_then(|n| n.as_f64())
-                .map(|p| p as i64)
-                .or_else(|| {
-                    pool.pointer("/estimate/jobsLeft")
-                        .and_then(|n| n.as_i64())
-                })
-                .unwrap_or(0)
-        };
-        if score > best_score {
-            best_score = score;
-            best = Some(PoolSnap { label: detail });
+        if !windows.is_empty() {
+            bits.push(format!("{label} {}", windows.join(", ")));
         }
     }
-    let Some(best) = best else {
-        return (None, None);
-    };
-    (
-        Some(format!("{name} {}", best.label)),
-        Some(best_score),
-    )
+    if bits.is_empty() { "unavailable".into() } else { bits.join(" · ") }
 }
 
 fn mail_line() -> String {
@@ -510,9 +480,31 @@ mod tests {
     #[test]
     fn stale_pools_get_unknown_posture() {
         let pools = json!({"pools":[{"pool":"primary","freshness":"stale","remainingPct":50.0}]});
-        let (bit, score) = provider_capacity("codex", Some(&pools));
-        assert!(bit.unwrap().contains('?'));
-        assert_eq!(score, Some(0));
+        assert_eq!(capacity_from_value(&json!({"codex": pools})), "codex primary ?");
+    }
+
+    #[test]
+    fn full_short_windows_do_not_hide_limits_or_merge_accounts() {
+        let v = json!({
+            "zai": {"pools": [
+                {"pool":"5h","freshness":"fresh","remainingPct":100},
+                {"pool":"week","freshness":"fresh","remainingPct":0}
+            ]},
+            "gemini": {"pools": [
+                {"pool":"5h","freshness":"fresh","remainingPct":100},
+                {"pool":"week","freshness":"fresh","remainingPct":3},
+                {"pool":"claude-gpt-week","freshness":"fresh","remainingPct":48},
+                {"pool":"claude-gpt-5h","freshness":"stale","remainingPct":99}
+            ]},
+            "cursor": {"pools": [
+                {"pool":"api","freshness":"fresh","remainingPct":44.8,"estimate":{"jobsLeft":137}},
+                {"pool":"cursor","freshness":"fresh","remainingPct":36}
+            ]}
+        });
+        assert_eq!(
+            capacity_from_value(&v),
+            "cursor composer 36%, api 44.8% (~137 jobs) · zai week 0%, 5h 100% · gemini week 3%, 5h 100% · agy Claude/GPT week 48%, 5h ?"
+        );
     }
 
     #[test]

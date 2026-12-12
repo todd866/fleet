@@ -117,7 +117,11 @@ pub fn decide_all(value: &Value, cfg: &GuardConfig, enabled: &[&str]) -> Decisio
             .map(|name| decide_value(name, value, cfg));
         return combine_decisions(decisions);
     }
-    let decisions = enabled.iter().map(|name| decide_value(name, value, cfg));
+    let adjusted = call_dir(value, cfg);
+    let cfg = adjusted.as_ref().unwrap_or(cfg);
+    let command = command_of(value);
+    let shell = ShellText::new(&command);
+    let decisions = enabled.iter().map(|name| decide_shell(name, &shell, cfg));
     combine_decisions(decisions)
 }
 
@@ -153,22 +157,28 @@ pub fn decide_value(name: &str, value: &Value, cfg: &GuardConfig) -> Decision {
         };
     }
     let command = command_of(value);
+    decide_shell(name, &ShellText::new(&command), cfg)
+}
+
+fn decide_shell(name: &str, shell: &ShellText, cfg: &GuardConfig) -> Decision {
+    let command = shell.normal.as_str();
     match name {
-        "hard-delete" => hard_delete(&command, cfg),
-        "icloud" => icloud(&command),
-        "offload-heavy" => offload(&command, cfg),
-        "cd-outside" => cd_outside(&command, cfg),
-        "push" => push(&command, cfg),
-        "disk-slot" => disk_slot(&command, cfg),
-        "metered-link" => metered_link(&command, cfg),
-        "agent-yolo" => agent_yolo(&command),
-        "test-audio" => test_audio(&command),
-        "slot-holder" => slot_holder(&command, cfg),
-        "slot-files" => slot_files(&command, cfg),
-        "approval-files" => approval_files(&command, cfg),
-        "idrive-cleanup" => idrive_cleanup(&command, cfg),
-        "secrets" => secrets(&command, cfg),
-        "guard-config" => guard_config(&command, cfg),
+        // Keep the stricter legacy readings of echo, printf and compound git commands.
+        "hard-delete" => hard_delete(&shell.delete, cfg),
+        "icloud" => icloud(command),
+        "offload-heavy" => offload(command, cfg),
+        "cd-outside" => cd_outside(command, cfg),
+        "push" => push(command, cfg),
+        "disk-slot" => disk_slot(command, cfg),
+        "metered-link" => metered_link(command, cfg),
+        "agent-yolo" => agent_yolo(command),
+        "test-audio" => test_audio(&shell.audio),
+        "slot-holder" => slot_holder(command, cfg),
+        "slot-files" => slot_files(command, cfg),
+        "approval-files" => approval_files(command, cfg),
+        "idrive-cleanup" => idrive_cleanup(command, cfg),
+        "secrets" => secrets(command, cfg),
+        "guard-config" => guard_config(command, cfg),
         _ => Decision::allow(),
     }
 }
@@ -830,19 +840,50 @@ fn hard_delete_statements(cmd: &str, cfg: &GuardConfig, air: &mut AirCache, dept
     }
     // The earlier stages of the current pipeline: `echo ... | cat | sh` feeds sh from echo.
     let mut pipeline: Vec<Vec<String>> = Vec::new();
+    // A loop can probe several installed interpreters. Keep the binding only across
+    // a lookup and status output, never past a reassignment, nested loop or done.
+    let mut python_loop = None;
+    let mut in_test = false;
     for st in &stmts {
         let whole = st.text.trim();
         let first_raw = whole.split_whitespace().next().unwrap_or("").to_string();
         // Leading `NAME=value` words are dropped as whole shell words first: shlex would split
         // `L=$(ls -td /x/* | head -1)` into pieces and leave `/x/*` where the program goes.
-        let text = skip_assignments(whole);
+        let mut text = whole;
+        while let Some((keyword, rest)) = text.split_once(char::is_whitespace)
+            && matches!(keyword, "then" | "do" | "if" | "else" | "elif" | "while" | "until")
+        {
+            text = rest.trim_start();
+        }
+        let text = skip_assignments(text);
         let mut argv = shlex::split(text).unwrap_or_else(|| text.split_whitespace().map(str::to_string).collect());
+        let lookup = argv.first().is_some_and(|p| p == "command")
+            && argv.get(1).is_some_and(|a| matches!(a.as_str(), "-v" | "-V"));
+        let test_operand = in_test && matches!(st.before.as_str(), "&&" | "||")
+            && argv.len() == 4 && argv[3] == "]]"
+            && argv.get(1).is_some_and(|op| matches!(op.as_str(), "==" | "!=" | "="));
+        in_test = argv.first().is_some_and(|p| p == "[[") && !argv.iter().any(|w| w == "]]");
+        let probe = python_loop.take();
+        if argv.first().is_some_and(|p| p == "for") && argv.len() >= 4 && argv[2] == "in"
+            && compiled(r"^[A-Za-z_][A-Za-z0-9_]*$").is_match(&argv[1])
+            && argv[3..].iter().all(|p| compiled(r"^(?:[~/\w.*-]+/)?python(?:[23](?:\.\d+)?)?$").is_match(p))
+        {
+            python_loop = Some(format!("${}", argv[1]));
+        } else if whole.is_empty() || matches!(whole, "do" | "then") || lookup
+            || (whole.starts_with("echo ") && !text.contains(['{', '(', '`']))
+        {
+            python_loop = probe.clone();
+        }
+        let python_probe = probe.is_some() && argv.first() == probe.as_ref() && argv.get(1).is_some_and(|a| a == "-c");
         strip_wrappers(&mut argv);
         if !matches!(st.before.as_str(), "|" | "|&") {
             pipeline.clear();
         }
         let feeders = pipeline.clone();
         pipeline.push(argv.clone());
+        if lookup || test_operand || python_probe {
+            continue;
+        }
         let Some(word) = argv.first() else { continue };
         if first_raw == "case" || matches!(word.as_str(), "in" | "esac" | "for" | "select" | "function") {
             continue;
@@ -1430,6 +1471,165 @@ fn neutralize_text_args(cmd: &str) -> String {
         .join(" ")
 }
 
+/// The legacy delete check deliberately reads even printed shell snippets. Audio
+/// checks can ignore a prompt printed to a file. Parse the shell once for all three.
+struct ShellText {
+    normal: String,
+    delete: String,
+    audio: String,
+}
+
+impl ShellText {
+    fn new(input: &str) -> Self {
+        let cmd = literal_briefs(input);
+        let mut out = Self { normal: cmd.clone(), delete: cmd.clone(), audio: cmd.clone() };
+        if !cmd.contains(['\'', '"']) || has_dollar_quote(&cmd) {
+            return out;
+        }
+        let mut nested = 0usize;
+        let mut backtick = false;
+        let mut start = 0;
+        let mut messages = Vec::new();
+        for part in pieces(&cmd) {
+            if part.closed && nested == 0 && !backtick && !matches!(part.sep, "$(" | "`" | "(") {
+                message_ranges(&part, start, &mut messages);
+            }
+            start += part.text.len() + part.sep.len();
+            match part.sep {
+                "$(" | "(" => nested += 1,
+                ")" => nested = nested.saturating_sub(1),
+                "`" => backtick = !backtick,
+                _ => {}
+            }
+        }
+        for (range, kind) in messages.into_iter().rev() {
+            if matches!(kind, Message::Literal) {
+                out.delete.replace_range(range.clone(), "''");
+            }
+            if !matches!(kind, Message::FileOutput) {
+                out.normal.replace_range(range.clone(), "''");
+            }
+            out.audio.replace_range(range, "''");
+        }
+        out
+    }
+}
+
+enum Message {
+    Literal,
+    PrintedOrCommit,
+    FileOutput,
+}
+
+/// Mark only complete, quoted message words. Preserve the original spelling of
+/// every file option, redirect, command substitution and surrounding command.
+fn message_ranges(part: &Piece<'_>, start: usize, out: &mut Vec<(std::ops::Range<usize>, Message)>) {
+    let text = part.text;
+    let Some(mut words) = shlex::split(text) else { return };
+    let count = words.len();
+    let wrappers = strip_wrappers(&mut words);
+    let Some(program) = words.first() else { return };
+    let prog = base_name(program);
+    if !wrappers.iter().all(|w| matches!(w.as_str(), "timeout" | "env" | "nohup"))
+        || !matches!(prog, "codex-opinion" | "cursor-opinion" | "agent-mail" | "echo" | "printf" | "git" | "osascript")
+    {
+        return;
+    }
+    let tokens = compiled(r#"(?:'[^']*'|"(?:\\.|[^"\\])*"|\\.|[^\s'"\\])+"#).captures_iter(text);
+    if tokens.len() != count {
+        return;
+    }
+    let offset = count - words.len();
+    // Printed words can become a script through a pipe, a group, or a file
+    // consumed by a later command. An opinion prompt is never its stdout.
+    let printing = matches!(prog, "echo" | "printf");
+    if printing && (part.sep == "|" || text.trim_start().starts_with('{')) {
+        return;
+    }
+    let to_file = printing && !part.sep.is_empty() && !live_redirect_targets(text).is_empty();
+    for (n, cap) in tokens.iter().skip(offset).enumerate().skip(1) {
+        let Some(m) = cap.get(0) else { continue };
+        let raw = m.as_str();
+        let prev = words[n - 1].as_str();
+        if !compiled(r#"^(?:'[^']*'|"(?:\\.|[^"\\])*")$"#).is_match(raw)
+            || (raw.starts_with('"') && (raw.contains("$(") || raw.contains('`')))
+            || prev.ends_with(['>', '<'])
+        {
+            continue;
+        }
+        let kind = match prog {
+            "codex-opinion" | "cursor-opinion" if prev == "--" || (n == 1 && !words[n].starts_with('-')) => Message::Literal,
+            "agent-mail" if n >= 3 && words[1] == "send" => Message::Literal,
+            "git" if words[1] == "commit" && matches!(prev, "-m" | "--message") => Message::PrintedOrCommit,
+            "osascript" if prev == "-e" && compiled(
+                r#"(?i)^\s*(?:text returned of \()?display (?:dialog|alert) "(?:\\.|[^"\\])*"(?: default answer ""| with hidden answer| giving up after \d+)*\)?\s*$"#
+            ).is_match(&words[n]) => Message::Literal,
+            "echo" | "printf" if to_file => Message::FileOutput,
+            "echo" | "printf" => Message::PrintedOrCommit,
+            _ => continue,
+        };
+        out.push((start + m.start()..start + m.end(), kind));
+    }
+}
+
+/// A worker reads a brief on stdin. A quoted delimiter makes the body literal.
+/// Keep the complete command line (including redirects) and any following commands.
+/// A shell, ssh or unquoted substitution still needs the ordinary executable walk.
+fn literal_briefs(cmd: &str) -> String {
+    if !cmd.contains("<<") {
+        return cmd.to_string();
+    }
+    let lines: Vec<_> = cmd.split('\n').collect();
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < lines.len() {
+        let line = lines[i];
+        i += 1;
+        out.push(line);
+        let Some((start, end, delim)) = find_heredoc(line) else { continue };
+        let head = &line[..start];
+        let tail = &line[end..];
+        // A commented, escaped or partial delimiter does not start a literal body.
+        if head.contains('#') || head.ends_with('\\') || has_dollar_quote(head)
+            || tail.starts_with(|c: char| !c.is_whitespace() && !";&|<>".contains(c))
+        {
+            continue;
+        }
+        let Some(len) = lines[i..].iter().position(|s| {
+            (if line[start..].starts_with("<<-") { s.trim_start_matches('\t') } else { *s }) == delim
+        }) else { continue };
+        let close = i + len;
+        let parts = pieces(head);
+        let part = parts.last().unwrap();
+        let commit = part.text.trim_end().ends_with("\"$(cat")
+            && compiled(r#"^\s*git\s+commit\s+.*(?:-m|--message)\s+"\$\(cat\s*$"#).is_match(part.text)
+            && tail.trim().is_empty() && lines.get(close + 1).is_some_and(|s| s.starts_with(")\""));
+        let worker = part.closed && shlex::split(part.text).is_some_and(|mut argv| {
+            let wrappers = strip_wrappers(&mut argv);
+            wrappers.iter().all(|w| matches!(w.as_str(), "timeout" | "env" | "nohup"))
+                && argv.first().is_some_and(|p| matches!(base_name(p), "codex-worker" | "cursor-worker" | "codex-opinion" | "cursor-opinion"))
+        });
+        // { cat <<'EOF' ... EOF; grep ...; } > brief.md
+        // Only the literal body is removed. The other commands and the group's
+        // destination remain visible. A group piped to a shell isn't a brief.
+        let to_file = part.closed && matches!(part.text.trim(), "{ cat" | "cat")
+            && tail.trim().is_empty() && head.contains("{ cat")
+            && lines.get(close + 1).is_some_and(|next| {
+                pieces(next).iter().any(|p| p.closed && p.text.trim_start().starts_with("} >")
+                    && !live_redirect_targets(p.text).is_empty())
+            });
+        if (worker || commit || to_file || heredoc_is_data(head, tail)) && !tail.contains("<<") && !head.contains("<<")
+            && (line[start..end].contains(['\'', '"']) || !lines[i..close].iter().any(|s| s.contains("$(") || s.contains('`')))
+        {
+            out.push(lines[close]);
+        } else {
+            out.extend_from_slice(&lines[i..=close]);
+        }
+        i = close + 1;
+    }
+    out.join("\n")
+}
+
 /// One command the shell would run.
 struct Unit {
     /// Its words after wrappers; empty for a bare assignment or `disk-slot status`.
@@ -1597,6 +1797,7 @@ fn collect_units(cmd: &str, remote: Option<&str>, inherited: &[String], depth: u
         let prog = argv.first().map(|a| base_name(a).to_string()).unwrap_or_default();
         let mut carrier = false;
         let mut carried: Option<String> = None;
+        let mut local_words = argv.len();
         if SHELLS.contains(&prog.as_str()) {
             if let Some(inner) = shell_c_arg(&argv) {
                 carrier = true;
@@ -1611,6 +1812,9 @@ fn collect_units(cmd: &str, remote: Option<&str>, inherited: &[String], depth: u
             && !rest.is_empty()
         {
             carrier = true;
+            // ssh joins these words into one remote command. They must not also be
+            // guessed as local commands when a redirect follows the quoted script.
+            local_words -= rest.len();
             let inner = rest.join(" ");
             collect_units(&inner, Some(&host), &wrappers, depth + 1, walk, out);
             carried = Some(inner);
@@ -1622,7 +1826,7 @@ fn collect_units(cmd: &str, remote: Option<&str>, inherited: &[String], depth: u
                 "echo" | "printf" if walk.sole && depth == 0 => Some(vec![true; argv.len()]),
                 _ => inert_tokens(&argv),
             };
-            for (i, word) in argv.iter().enumerate() {
+            for (i, word) in argv[..local_words].iter().enumerate() {
                 if inert.as_ref().is_some_and(|marks| marks[i]) || carried.as_deref() == Some(word.as_str()) {
                     continue;
                 }
@@ -2055,7 +2259,10 @@ fn ssh_parts_argv(argv: &[String]) -> Option<(String, Vec<String>)> {
     let mut i = 1;
     while i < argv.len() && argv[i].starts_with('-') {
         let flag = &argv[i];
-        i += if flag.chars().count() == 2 && SSH_OPTS_WITH_ARG.contains(flag.chars().nth(1)?) {
+        // In a cluster the first option taking a value consumes the rest of the
+        // word, or the next word when last (e.g. -qo HostName=...).
+        let mut flags = flag.chars().skip(1);
+        i += if flags.any(|f| SSH_OPTS_WITH_ARG.contains(f)) && flags.next().is_none() {
             2
         } else {
             1
@@ -3361,7 +3568,7 @@ fn same_inode_as_ledger(path: &str, cfg: &GuardConfig) -> bool {
 /// Programs that only read and have no option that writes a file or runs a program. Every
 /// other program given the ledger, its key, its folder (or an ancestor, or the ledger's inode)
 /// in any argument is treated as a write. (`rg` is not here: `--pre` runs a program.)
-const LEDGER_READERS: &[&str] = &["cat", "head", "tail", "wc", "ls", "stat", "grep", "jq"];
+const LEDGER_READERS: &[&str] = &["cat", "head", "tail", "wc", "ls", "stat", "grep", "jq", "cut"];
 
 fn is_readonly_ledger_unit(u: &Unit) -> bool {
     let prog = u.prog();
@@ -3428,16 +3635,6 @@ fn without_data_heredocs(cmd: &str) -> String {
     out.join("\n")
 }
 
-/// A command whose structure the cwd tracking cannot follow: subshells, groups, compound
-/// statements, functions, substitutions, here-docs. Any cd in it leaves the folder unknown.
-fn cwd_untrackable(cmd: &str) -> bool {
-    if cmd.contains(['(', ')', '{', '}', '`', '<']) {
-        return true;
-    }
-    cmd.split(|c: char| c.is_whitespace() || c == ';' || c == '&' || c == '|')
-        .any(|w| matches!(w, "if" | "then" | "else" | "elif" | "fi" | "while" | "until" | "for" | "do" | "done" | "case" | "esac" | "function" | "select"))
-}
-
 /// Programs whose arguments are files they change, move, remove or replace. A word that is
 /// only guessed to be a command (text in a quoted argument, a string in a script, a later word
 /// of another program) counts as a write to the ledger only when it starts with one of these:
@@ -3445,7 +3642,7 @@ fn cwd_untrackable(cmd: &str) -> bool {
 const CHANGERS: &[&str] = &[
     "rm", "rmdir", "unlink", "mv", "cp", "gcp", "ln", "link", "truncate", "tee", "dd", "shred", "chmod", "chflags",
     "chown", "touch", "mkfifo", "mknod", "install", "rsync", "ditto", "sed", "gsed", "perl", "srm", "trash", "patch",
-    "ed", "ex", "sponge", "xattr", ":",
+    "ed", "ex", "sponge", "xattr",
 ];
 
 /// A glob the shell itself expands: the word has a glob character and is not quoted whole in
@@ -3455,6 +3652,25 @@ fn shell_glob(word: &str, text: &str) -> bool {
     word.contains(['*', '?', '['])
         && !text.contains(&format!("'{word}'"))
         && !text.contains(&format!("\"{word}\""))
+}
+
+/// Test discovery and compiler input globs do not name output files. Keep the
+/// normal path, key, output option and redirect checks for these programs.
+fn source_glob(u: &Unit, index: usize) -> bool {
+    let arg = &u.argv[index];
+    if arg.starts_with('-') || !shell_glob(arg, &u.text)
+        || matches!(u.argv[index - 1].as_str(), "-o" | "--output" | "--out-dir" | "--junitxml" | "--log-file")
+    {
+        return false;
+    }
+    let prog = u.prog();
+    if prog == "pytest" || (prog.starts_with("python")
+        && u.argv.windows(2).any(|a| a[0] == "-m" && matches!(a[1].as_str(), "pytest" | "unittest")))
+    {
+        return arg.ends_with(".py");
+    }
+    matches!(prog, "cc" | "clang" | "clang++" | "gcc" | "g++" | "rustc" | "swiftc" | "lean")
+        && matches!(arg.rsplit('.').next(), Some("c" | "cc" | "cpp" | "rs" | "swift" | "lean"))
 }
 
 /// Stat-only check, before any fast path: every word of every unit (and every redirect target),
@@ -3472,11 +3688,8 @@ fn shell_glob(word: &str, text: &str) -> bool {
 /// and the archive host's sequence check is the real control.
 fn ledger_write_hit(cmd: &str, cfg: &GuardConfig) -> Option<(String, String)> {
     let units = units_deep(cmd);
-    // Judged on the line's own structure: a parenthesis in a quoted search pattern, or in the
-    // text of a here-document written to a file, is not a subshell.
-    let untrackable = cwd_untrackable(&blank_quotes(&without_data_heredocs(cmd)));
-    // A cd, at any depth, into the ledger's folder or one above it: with any program that is
-    // not a reader (or any redirect) the command is refused. Listing or reading there is fine.
+    // A cd at any depth into the ledger's folder or one above it remains risky
+    // with an opaque writer. Judge plain output commands by their redirects.
     let mut risky: Option<String> = None;
     for u in units.iter().filter(|u| u.remote.is_none() && matches!(u.prog(), "cd" | "pushd")) {
         if u.text.contains('`') || u.text.contains("$(") || u.sep == "$(" || u.sep == "`" {
@@ -3495,15 +3708,19 @@ fn ledger_write_hit(cmd: &str, cfg: &GuardConfig) -> Option<(String, String)> {
     }
     let is_writer = |u: &Unit| {
         let prog = u.prog();
-        !prog.is_empty() && !is_readonly_ledger_unit(u) && !matches!(prog, "cd" | "pushd" | "popd")
+        !prog.is_empty() && !is_readonly_ledger_unit(u) && !matches!(prog, "cd" | "pushd" | "popd" | "echo" | "printf" | ":")
     };
     if let Some(dir) = risky {
-        let redirect = units.iter().find_map(|u| live_redirect_targets(&u.text).into_iter().next());
+        // Absolute paths and literal names beside the ledger folder go through
+        // the ordinary resolved-path and inode checks below.
+        let redirect = units.iter().filter(|u| u.remote.is_none() && !u.later)
+            .flat_map(|u| live_redirect_targets(&u.text))
+            .find(|t| !t.starts_with('/') && (in_ledger_dir(&dir, cfg) || t.contains(['$', '`', '*', '?', '['])));
         if let Some(t) = redirect {
             return Some((dir, format!("the line changes into that folder and redirects output to `{t}`")));
         }
         // A word that is only guessed to be a command counts when it is a file-changing one.
-        if let Some(u) = units.iter().find(|u| is_writer(u) && (!(u.guessed || u.later) || CHANGERS.contains(&u.prog()))) {
+        if let Some(u) = units.iter().find(|u| u.remote.is_none() && is_writer(u) && (!(u.guessed || u.later) || CHANGERS.contains(&u.prog()))) {
             return Some((dir, format!("the line changes into that folder and runs `{}`, which is not known only to read", u.prog())));
         }
     }
@@ -3566,19 +3783,39 @@ fn ledger_write_hit(cmd: &str, cfg: &GuardConfig) -> Option<(String, String)> {
     };
     let where_now = |known: bool| if known { "" } else { " (the working folder is only known at run time here, so a relative name may be the ledger's)" };
     let mut prev_sep = String::new();
+    let mut assigned_dir = None;
     for u in &units {
-        let sep_before = std::mem::replace(&mut prev_sep, u.sep.clone());
         if u.remote.is_some() {
             continue;
         }
+        let sep_before = std::mem::replace(&mut prev_sep, u.sep.clone());
         let prog = u.prog();
+        // Trust a literal directory assignment immediately before cd, never a value
+        // inferred from a quoted argument, a later assignment or a nested command.
+        let previous = assigned_dir.take();
+        if u.argv.is_empty() && !u.guessed && !u.unparsed && matches!(sep_before.as_str(), "" | ";" | "\n" | "&&")
+            && let Some((name, dir)) = u.text.split_once('=')
+            && is_assignment(&u.text) && dir.starts_with('/') && !dir.contains(char::is_whitespace)
+            && !dir.contains(['$', '`', '*', '?', '[', '>', '<', '\\', '"', '\''])
+        {
+            assigned_dir = Some((format!("${name}"), dir));
+        }
         if matches!(prog, "cd" | "pushd" | "popd") {
-            // Tracked only as a plain top-level unit joined by ; && or a newline; anything else
-            // (carried by sh -c/eval/ssh, wrapped, inside any compound syntax) fails closed.
-            let unconditional = !untrackable && !u.guessed && !u.later && !u.carrier && u.wrappers.is_empty()
+            if u.guessed || u.later {
+                // A quoted example is not a change to the caller's directory.
+                // The separate protected-directory check above still covers it.
+                continue;
+            }
+            // Judge this change, not the syntax of unrelated commands on the line.
+            // A later loop, input redirect or here-document cannot invalidate a literal cd.
+            let unconditional = !u.carrier && u.wrappers.is_empty()
                 && matches!(sep_before.as_str(), "" | ";" | "&&" | "\n")
-                && matches!(u.sep.as_str(), "" | ";" | "&&" | "\n");
-            let target = u.argv.get(1).map(String::as_str);
+                && matches!(u.sep.as_str(), "" | ";" | "&&" | "\n")
+                && u.text.split_whitespace().next() == Some(prog);
+            let target = u.argv.get(1).map(|t| match &previous {
+                Some((var, dir)) if var == t => *dir,
+                _ => t.as_str(),
+            });
             let plain = |t: &str| !(t == "-" || t.starts_with('+') || (t.starts_with('-') && t.len() > 1) || t.contains(['$', '`', '*', '?']));
             if !unconditional {
                 cwd_known = false;
@@ -3602,7 +3839,11 @@ fn ledger_write_hit(cmd: &str, cfg: &GuardConfig) -> Option<(String, String)> {
             continue;
         }
         let speculative = u.guessed || u.later;
-        let changer = CHANGERS.contains(&prog);
+        let changer = CHANGERS.contains(&prog) && !(u.later && prog == "install" && u.parent == "uv");
+        let argv = match ssh_parts_argv(&u.argv) {
+            Some((_, rest)) => &u.argv[..u.argv.len() - rest.len()],
+            None => &u.argv[..],
+        };
         // A redirect in text that is only guessed to be a command is judged with a changer's
         // strength, as before; the text of a later unit is its parent's, already judged.
         if !u.later
@@ -3615,8 +3856,7 @@ fn ledger_write_hit(cmd: &str, cfg: &GuardConfig) -> Option<(String, String)> {
         // `cat` on its HMAC key was too, since the key sat under the same reader allowance.)
         // Listing or sizing a key is not reading it.
         if !speculative && !matches!(prog, "" | "ls" | "stat" | "wc" | "test" | "[" | "[[") {
-            let named = u
-                .argv
+            let named = argv
                 .iter()
                 .skip(1)
                 .flat_map(|w| {
@@ -3634,7 +3874,10 @@ fn ledger_write_hit(cmd: &str, cfg: &GuardConfig) -> Option<(String, String)> {
             continue;
         }
         let writes = if changer { Writes::Surely } else { Writes::Maybe };
-        if let Some(w) = u.argv.iter().skip(1).find(|w| hit(w, &local, cwd_known, writes, &u.text)) {
+        if let Some((_, w)) = argv.iter().enumerate().skip(1).find(|(i, w)| {
+            let source = !cwd_known && source_glob(u, *i);
+            hit(w, &local, cwd_known || source, writes, &u.text)
+        }) {
             return Some((
                 w.clone(),
                 format!("`{prog}` was given it and is not a program known only to read{}", where_now(cwd_known)),
@@ -4302,6 +4545,18 @@ fn guard_config_patch(paths: &[String], cfg: &GuardConfig) -> Decision {
     Decision::allow()
 }
 
+/// Remote commands do not inherit the caller's working tree or site overrides.
+/// Keep checks for explicit hook paths and key names under the standard layout.
+fn remote_paths(cfg: &GuardConfig) -> GuardConfig {
+    let mut remote = cfg.clone();
+    remote.cwd = remote.home.clone();
+    remote.config_dir = None;
+    remote.state_dir = None;
+    remote.ledger_file = None;
+    remote.guard_bins.clear();
+    remote
+}
+
 /// Shell writes to the guard config, the hook files and the programs the hooks run. The rule
 /// is by what is touched: a command that is not known only to read, given a protected path in
 /// any word, option value or assignment in front of it, is refused. On top of that the
@@ -4364,16 +4619,20 @@ fn guard_config(cmd: &str, cfg: &GuardConfig) -> Decision {
         vars.iter().fold(t.to_string(), |acc, (n, v)| acc.replace(&format!("${{{n}}}"), v).replace(&format!("${n}"), v))
     }
     let mut local = cfg.clone();
+    let mut remote = remote_paths(cfg);
     let mut stack: Vec<PathBuf> = Vec::new();
     // A part of the line that could not be read (a quote that never closes, `$'…'` quoting,
     // nesting too deep): refused when that part names a protected path, or the shell is in a
     // hook or config folder. Other parts of the line, and file content, do not count.
     for u in all.iter().filter(|u| u.unparsed) {
+        let local = if u.remote.is_some() { &remote } else { &local };
         const WHY: &str = "this part of the line cannot be read (a quote that never closes, `$'…'` quoting, or nesting too deep) and names it";
         if let Some(path) = file_words(&u.text, &vars).iter().find_map(|w| guarded_shell_path(w, &local)) {
             return config_deny(&path, WHY);
         }
-        if in_root(&here) {
+        // Cursor launches shells under .cursor/worktrees. Those projects do not
+        // inherit the hook file in .cursor itself. Explicit paths still count.
+        if u.remote.is_none() && in_root(&here) && !here.starts_with(&format!("{home}/.cursor/worktrees/")) {
             return config_deny(&here, "part of the line cannot be read and the shell's working folder is this hook or config folder");
         }
         if without_quoting(&u.text).contains("accept-guards") {
@@ -4384,6 +4643,7 @@ fn guard_config(cmd: &str, cfg: &GuardConfig) -> Decision {
     // What an earlier command in a pipe printed for `xargs` to hand on.
     let mut fed: Option<String> = None;
     for u in &all {
+        let local = if u.remote.is_some() { &mut remote } else { &mut local };
         let prog = u.prog();
         let operands = u.operands();
         let certain = !u.guessed && !u.later && !u.unparsed;
@@ -4418,7 +4678,7 @@ fn guard_config(cmd: &str, cfg: &GuardConfig) -> Decision {
                 "`agentkit doctor --accept-guards` is the owner's step: it accepts guards switched off in site config. Do not run it; tell the owner what doctor reports and that the acceptance is his to give.",
             );
         }
-        if matches!(prog, "cd" | "pushd" | "popd") && u.remote.is_none() {
+        if matches!(prog, "cd" | "pushd" | "popd") && u.remote.is_none() && !u.guessed && !u.later {
             if prog == "popd" {
                 if let Some(back) = stack.pop() {
                     local.cwd = back;
@@ -4766,12 +5026,12 @@ fn read_target(value: &Value) -> Option<String> {
     match tool {
         "Read" => get("file_path"),
         "view_file" | "read_file" => get("AbsolutePath").or_else(|| get("Path")),
-        // A Grep whose glob aims at ssh's folder or a key name reads keys wherever it starts.
-        // Grep (ripgrep) skips dot folders unless its glob reaches into one. A glob with a
-        // segment that can match a dot name, or a key name, is judged as a search of ~/.ssh.
+        // A relative "./" or an unrelated hidden directory isn't an SSH search.
+        // Keep explicit key patterns and globs capable of selecting the SSH directory.
         "Grep" => match get("glob") {
             Some(g) if g.split(['/', ',', '{', '}']).any(|seg| {
-                seg.starts_with(['.', '[', '?']) || seg.contains("id_") || seg.contains("ssh")
+                seg.contains("id_") || (seg.starts_with(['.', '[', '?']) || seg.contains("ssh"))
+                    && seg_match(&seg.chars().collect::<Vec<_>>(), &['.', 's', 's', 'h'])
             }) => Some("~/.ssh".into()),
             _ => Some(get("path").unwrap_or_else(|| ".".into())),
         },
@@ -5188,11 +5448,19 @@ fn secrets(cmd: &str, cfg: &GuardConfig) -> Decision {
     let all = units(cmd);
     let vars = assignments(&without_quoting(cmd));
     let mut local = cfg.clone();
+    let mut remote = remote_paths(cfg);
     if any_unparsed(&all) && file_words(cmd, &vars).iter().any(|w| names_secret(w, cfg)) {
         return deny();
     }
     for u in &all {
+        let local = if u.remote.is_some() { &mut remote } else { &mut local };
         if u.carrier {
+            // SSH's stdin comes from the caller even when its command is remote.
+            if u.prog() == "ssh" && redirect_sources(&u.text).iter().any(|w| {
+                file_words(w, &vars).iter().any(|x| names_secret(x, local))
+            }) {
+                return deny();
+            }
             continue;
         }
         let prog = u.prog();

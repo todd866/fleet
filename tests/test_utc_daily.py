@@ -1,4 +1,5 @@
 import calendar
+import fcntl
 import importlib.machinery
 import importlib.util
 import os
@@ -6,6 +7,7 @@ import pathlib
 import subprocess
 import tempfile
 import unittest
+from unittest.mock import patch
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 PREFIXES = ("com.example.",)
@@ -45,6 +47,21 @@ class Wrapper(unittest.TestCase):
 
     def runs(self):
         return len(self.ran.read_text().splitlines()) if self.ran.exists() else 0
+
+    def test_launchd_children_can_find_user_tools_without_reordering_path(self):
+        home = pathlib.Path(self.tmp.name) / "home with spaces"
+        tools = home / ".local/bin"
+        tools.mkdir(parents=True)
+        for folder, marker in ((tools, "fallback"), (home, "explicit")):
+            tool = folder / "example-worker"
+            tool.write_text(f"#!/bin/sh\necho {marker}\n")
+            tool.chmod(0o700)
+        for day, prefix, expected in (("14", "", "fallback"), ("15", f"{home}:", "explicit")):
+            with patch.dict(os.environ, HOME=str(home), PATH=prefix + "/usr/bin:/bin:/usr/sbin:/sbin"):
+                out = self.tick(f"2026-11-{day} 10:00", "--at", "09:00",
+                                command=["/bin/sh", "-c", "example-worker"])
+            self.assertEqual(out.returncode, 0, out.stderr)
+            self.assertEqual(out.stdout.strip(), expected)
 
     def test_runs_once_per_utc_day_after_the_slot(self):
         self.assertEqual(self.tick("2026-11-14 22:29", "--at", "22:30").returncode, 0)
@@ -147,9 +164,20 @@ class Wrapper(unittest.TestCase):
         self.tick("2026-11-14 10:05", "--at", "09:00")
         self.assertEqual(self.runs(), 1)
 
+    def test_concurrent_tick_cannot_claim_the_same_slot(self):
+        folder = self.state / "job"
+        folder.mkdir(parents=True)
+        with (folder / "tick.lock").open("a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            tick = self.tick("2026-11-14 10:00", "--at", "09:00")
+            self.assertEqual(tick.returncode, 0, tick.stderr)
+            self.assertEqual(self.runs(), 0)
+        self.assertEqual(self.tick("2026-11-14 10:01", "--at", "09:00").returncode, 0)
+        self.assertEqual(self.runs(), 1)
+
     def test_a_tick_while_the_run_is_still_going_does_nothing(self):
         boot = subprocess.run(["/usr/sbin/sysctl", "-n", "kern.boottime"], capture_output=True, text=True).stdout
-        boot = boot.split("sec = ")[1].split(",")[0]
+        boot = boot.split("sec = ")[1].split(",")[0] if "sec = " in boot else "unknown"
         self.running("0900", "2026-11-14", os.getpid(), boot, 1)
         (self.state / "job" / "done-0900").write_text("")   # even with the slot open
         self.assertEqual(self.tick("2026-11-14 10:00", "--at", "09:00").returncode, 0)

@@ -63,6 +63,31 @@ class Rsync(unittest.TestCase):
         self.assertIn("'/Volumes/D'", remote)
         self.assertEqual(args[-1], "hub:/Volumes/D/laptop-home/")
 
+    @unittest.skipUnless(os.path.isfile(M.RSYNC), "requires modern rsync")
+    def test_transient_cache_is_hidden_and_receiver_protected(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            src, dst = root / "source", root / "mirror"
+            for rel in [".agent-bin", "Projects/demo/.worktrees/worker/p/.lake.seeding",
+                        "Projects/demo/.worktrees/worker/.next/cache"]:
+                for directory in (src, dst):
+                    (directory / rel).mkdir(parents=True)
+                (src / rel / "new").write_text("cache")
+                (dst / rel / "saved").write_text("original")
+            (src / "Projects/demo/.worktrees/worker/proof.lean").write_text("work in progress")
+            args = M.rsync_args(CFG, root / "exclude", "stamp")
+            filters = [arg for arg in args if arg.startswith("--filter=")]
+            subprocess.run([M.RSYNC, "-a", "--delete-excluded", *filters, str(src) + "/", str(dst)],
+                           capture_output=True, check=True)
+            self.assertEqual(len(list(dst.rglob("saved"))), 3)
+            self.assertFalse(list(dst.rglob("new")))
+            self.assertEqual((dst / "Projects/demo/.worktrees/worker/proof.lean").read_text(), "work in progress")
+
+    def test_a_floor_shortfall_has_no_stale_plan(self):
+        rec = {"state": "ok", "paths": ["Documents"]}
+        M.personal_walk(CFG, {}, [rec], 12.5, None, 100, False, False, {})
+        self.assertEqual(rec["shortfall_gb"], 27.5)
+
     def test_stats_are_read(self):
         text = "Number of regular files transferred: 1,234\nTotal transferred file size: 5,000 bytes\n"
         self.assertEqual(M.stats(text), {"files": 1234, "bytes": 5000})
@@ -265,7 +290,7 @@ class CapacityFigures(unittest.TestCase):
     def test_the_reserve_recheck_inside_the_disk_slot_reads_the_same_figure(self):
         plain = self.hub_free()
         # Needs 20 GB more than df shows: not copied without the helper, copied with 51 GB of purgeable room.
-        cfg = dict(self.cfg, required_free_gb=plain + 20)
+        cfg = dict(self.cfg, required_free_gb=plain + 20, slice_s=1800)
         sender = self.home / "rsync"
         sender.write_text('#!/bin/sh\nprintf "%s\\n" "$@"\n')
         sender.chmod(0o755)
@@ -284,6 +309,7 @@ class CapacityFigures(unittest.TestCase):
         self.assertEqual((held.returncode, held.stderr.strip()), (75, "destination reserve changed"))
         self.install_helper()
         copied = received()
+        self.assertEqual(copied.stderr.strip(), M.SLOT_READY)
         self.assertEqual((copied.returncode, copied.stdout.splitlines()), (0, ["--server", "-sender", "."]))
 
     def test_a_destination_with_purgeable_room_is_not_skipped(self):
@@ -325,6 +351,38 @@ class BackupScheduling(unittest.TestCase):
                 self.assertIn('waiting for space',M.cached_capacity(dict(CFG,min_free_gb=150),500,1100)['state'])
                 self.assertIsNone(M.cached_capacity(dict(CFG,min_free_gb=150),1200,1100))
                 self.assertIsNone(M.cached_capacity(dict(CFG,min_free_gb=150),500,30000))
+
+    def simulated_receiver(self, script):
+        cfg = dict(CFG, require_ac=False, slice_s=1)
+        args = M.rsync_args(cfg, Path("/tmp/ex"), "stamp")
+        remote = args[args.index("--rsync-path") + 1]
+        with tempfile.TemporaryFile(mode="w+") as buf, patch.object(M, "METERED", M.HOME / "metered"):
+            res = M.guarded_copy([sys.executable, "-c", script, "--rsync-path", remote], buf, cfg)
+            buf.seek(0)
+            return res.returncode, buf.read()
+
+    def test_slot_queue_does_not_spend_copy_slice(self):
+        code, text = self.simulated_receiver(
+            f"import sys,time; time.sleep(1.35); print({M.SLOT_READY!r},file=sys.stderr,flush=True); time.sleep(.3)")
+        self.assertEqual(code, 0, text)
+        self.assertIn(M.SLOT_READY, text)
+
+    def test_slow_receiver_still_yields_after_acquisition(self):
+        code, text = self.simulated_receiver(
+            f"import time; print({M.SLOT_READY!r},flush=True); time.sleep(5)")
+        self.assertEqual(code, 75)
+        self.assertIn("Slice used (1s)", text)
+
+    def test_slot_queue_is_bounded_and_still_checks_activity(self):
+        with patch.object(M, "SLOT_WAIT_S", .5):
+            code, text = self.simulated_receiver("import time; time.sleep(5)")
+        self.assertEqual(code, 75)
+        self.assertIn("not started", text)
+        self.assertNotIn("Slice used", text)
+        with patch.object(M, "idle_allowed", return_value=False):
+            code, text = self.simulated_receiver("import time; time.sleep(5)")
+        self.assertEqual(code, 75)
+        self.assertIn("Deferred:", text)
 
     def test_guarded_copy_stops_cleanly_on_slice(self):
         import sys
@@ -510,6 +568,8 @@ class PersonalPass(unittest.TestCase):
         big, small = personal["sets"][0], personal["sets"][1]
         self.assertEqual((big["name"], big["paths"], big["planned_bytes"]), ("Projects", ["Projects"], 400 * GB))
         self.assertAlmostEqual(big["required_free_gb"], 480.0)
+        self.assertAlmostEqual(big["shortfall_gb"], 380.0)
+        self.assertEqual(big["destination_free_gb"], 100)
         self.assertNotIn("last_success_epoch", big)
         self.assertTrue(small["last_success_epoch"])
         self.assertEqual((personal["planned_bytes"], round(personal["required_free_gb"])), (400 * GB, 480))
@@ -604,6 +664,7 @@ class PersonalPass(unittest.TestCase):
         self.assertEqual(self.steps(), [("Documents", "plan"), ("Documents", "copy")])
         self.assertEqual(self.states(st)["Documents"], "ok")
         self.assertIn("recent plan needs 480.0 GB", self.states(st)["Projects"])
+        self.assertAlmostEqual(st["personal"]["sets"][0]["shortfall_gb"], 415.0)
         self.assertIn("45.0 GB free, recent plan needs 51.0 GB", self.states(st)["Music"])
         # A plan older than the cache is made again, for that set only.
         doc = json.loads((self.state / "status.json").read_text())

@@ -56,8 +56,9 @@ def load_config():
 
 
 class Board:
-    def __init__(self, root=None, now=None, volumes=None, host=None, hostname=None, pid=None):
+    def __init__(self, root=None, now=None, volumes=None, host=None, hostname=None, pid=None, *, read_only=False):
         config = load_config()
+        self.read_only = read_only
         self.root = Path(root) if root else default_state_dir()
         self.now = int(now if now is not None else _now())
         volume = volumes or os.environ.get("COWORK_VOLUME_ROOT") or config.get("volume_root") or "/Volumes"
@@ -363,6 +364,10 @@ class Board:
                     current.update(row)
 
     def _prepare(self):
+        if self.read_only:
+            # State is atomically replaced. Offline queries must also work on
+            # read-only clients, without releasing a lease or creating a lock.
+            return _read(self.root / "state.json")
         with self._edit() as state:
             self._expire(state)
             return json.loads(json.dumps(state))
@@ -708,12 +713,16 @@ def _legacy_events(payload):
 
 
 def _read(path):
-    if not path.is_file():
-        return json.loads(json.dumps(EMPTY))
     try:
         data = json.loads(path.read_text())
-    except (OSError, ValueError):
+    except FileNotFoundError:
         return json.loads(json.dumps(EMPTY))
+    except (OSError, ValueError) as exc:
+        raise ClaimError(f"cannot read {path}: {exc}") from exc
+    if not isinstance(data, dict) or any(
+        not isinstance(data.get(field, []), list) for field in ("claims", "presence", "items", "seen_event_ids")
+    ):
+        raise ClaimError(f"invalid board state in {path}")
     data.setdefault("version", 1)
     data.setdefault("claims", [])
     data.setdefault("presence", [])
@@ -729,11 +738,10 @@ def _write(root, state, snapshot):
     os.chmod(temporary, 0o600)
     temporary.replace(target)
     board = root / "board.json"
-    board.write_text(json.dumps(snapshot, indent=2, sort_keys=True) + "\n")
-    try:
-        os.chmod(board, 0o644)
-    except OSError:
-        pass
+    temporary = root / ".board.json.tmp"
+    temporary.write_text(json.dumps(snapshot, indent=2, sort_keys=True) + "\n")
+    os.chmod(temporary, 0o644)
+    temporary.replace(board)
 
 
 def _now():

@@ -468,6 +468,8 @@ def _host_snapshot(name, raw, registry_host, config, health, now, registered=Non
     if not disks and not raw.get("disks_authoritative"):
         disks = _disks_from_summary((health_host.get("diskmap") or {}))
     row = {"ok": True, "disks": disks or [], "owner_active": bool(raw.get("owner_active"))}
+    if str(raw.get("boot_epoch")).isdigit():
+        row["boot_epoch"] = int(raw["boot_epoch"])
     if not row["disks"] and raw.get("disk_error"):
         row["disk_error"] = raw["disk_error"]
     backups = config.get("backups") or {}
@@ -478,7 +480,7 @@ def _host_snapshot(name, raw, registry_host, config, health, now, registered=Non
             idrive = int(latest["observed_mtime"])
     if "idrive" in raw or name in (backups.get("idrive_hosts") or []) or idrive is not None or _has_kind(health_host, "idrive"):
         row["idrive"] = raw.get("idrive") if "idrive" in raw else (None if idrive is None else {"last_epoch": idrive})
-    for key in ("idrive_ingest", "server_health", "lulu_audit", "data_map", "signatures", "home_mirror", "ai_transcripts", "ai_transcripts_web", "offload_queue", "free_space_guard", "mac_setup", "placement", "unclaimed", "cloud", "diskmap_access", "gdrive_backup", "vpn_gateway"):
+    for key in ("idrive_ingest", "server_health", "lulu_audit", "data_map", "signatures", "home_mirror", "ai_transcripts", "ai_transcripts_web", "offload_queue", "agent_bin", "free_space_guard", "mac_setup", "placement", "unclaimed", "cloud", "diskmap_access", "gdrive_backup", "vpn_gateway"):
         if isinstance(raw.get(key), dict) and raw[key]:
             row[key] = raw[key]
     if isinstance(raw.get("placement_datasets"), list) and raw["placement_datasets"]:
@@ -554,18 +556,31 @@ def _local_name():
     return (result.stdout or "").strip()
 
 
+def _capacity_number(value):
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        number = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return number if math.isfinite(number) else None
+
+
 def _capacity(home, config, now, run):
     binary = shutil.which("ai-capacity") or str(home / ".local/bin/ai-capacity")
     if not Path(binary).is_file() and shutil.which("ai-capacity") is None:
         return None
+    unread = {"pools": [{"engine": "capacity", "pool": "read", "remaining_pct": None,
+                         "jobs_left": None, "reset_epoch": None, "stale": True}]}
     try:
         result = run([binary, "--json"], capture_output=True, text=True, timeout=20)
-    except (OSError, subprocess.TimeoutExpired):
-        return {"pools": [{"engine": "capacity", "pool": "read", "remaining_pct": None, "jobs_left": None, "reset_epoch": None, "stale": True}]}
-    try:
+        if getattr(result, "returncode", 0):
+            return unread
         document = json.loads(result.stdout or "")
-    except ValueError:
-        return {"pools": [{"engine": "capacity", "pool": "read", "remaining_pct": None, "jobs_left": None, "reset_epoch": None, "stale": True}]}
+    except (OSError, subprocess.TimeoutExpired, ValueError):
+        return unread
+    if not isinstance(document, dict):
+        return unread
     stale_h = float((config.get("capacity") or {}).get("stale_h") or 3)
     paused = set()
     paused_file = home / ".config/agentkit/paused-providers"
@@ -580,20 +595,34 @@ def _capacity(home, config, now, run):
     pools = []
     services = document.get("services") or {}
     if not isinstance(services, dict):
-        return None
+        return unread
     for engine, service in services.items():
+        if not isinstance(service, dict) or not isinstance(service.get("pools"), list):
+            continue
         is_paused = str(engine).lower() in paused
-        for pool in (service or {}).get("pools") or []:
+        for pool in service["pools"]:
             if not isinstance(pool, dict):
                 continue
-            as_of = _epoch(pool.get("asOf") or pool.get("as_of"))
-            stale = bool(pool.get("stale")) or (as_of is not None and now - as_of > stale_h * 3600)
+            observed = pool.get("asOf", pool.get("as_of"))
+            as_of = _epoch(observed)
+            freshness = pool.get("freshness")
+            stale = (bool(pool.get("stale")) or freshness not in (None, "fresh", "none")
+                     or (observed not in (None, "") and as_of is None)
+                     or (as_of is not None and not -300 <= now - as_of <= stale_h * 3600))
+            estimate = pool.get("estimate")
+            jobs = pool.get("jobsLeft", pool.get("jobs_left"))
+            if jobs is None and isinstance(estimate, dict):
+                jobs = estimate.get("jobsLeft")
+            reset = pool.get("resetAt", pool.get("reset_at", pool.get("reset")))
+            reset_epoch = _epoch(reset)
+            if reset not in (None, "") and reset_epoch is None:
+                stale = True
             entry = {
                 "engine": engine,
                 "pool": pool.get("pool") or "",
-                "remaining_pct": pool.get("remainingPct", pool.get("remaining_pct")),
-                "jobs_left": pool.get("jobsLeft", pool.get("jobs_left")),
-                "reset_epoch": _epoch(pool.get("reset")),
+                "remaining_pct": _capacity_number(pool.get("remainingPct", pool.get("remaining_pct"))),
+                "jobs_left": _capacity_number(jobs),
+                "reset_epoch": reset_epoch,
                 "stale": stale,
                 "absent": pool.get("freshness") == "none",
             }
@@ -601,7 +630,7 @@ def _capacity(home, config, now, run):
                 entry["paused"] = True
             pools.append(entry)
     if not pools:
-        return None
+        return unread
     out = {"pools": pools}
     if paused:
         out["paused"] = sorted(paused)
@@ -1251,12 +1280,13 @@ def _registry(home, config):
 def _epoch(value):
     if value is None or value == "":
         return None
-    if isinstance(value, (int, float)) and not isinstance(value, bool):
-        return int(value)
-    text = str(value).replace("Z", "+00:00")
     try:
+        if isinstance(value, (int, float)) and not isinstance(value, bool):
+            datetime.fromtimestamp(value)  # reject non-finite or out-of-range epochs
+            return int(value)
+        text = str(value).replace("Z", "+00:00")
         return int(datetime.fromisoformat(text).timestamp())
-    except ValueError:
+    except (OSError, OverflowError, ValueError):
         return None
 
 

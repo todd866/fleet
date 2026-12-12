@@ -14,6 +14,7 @@ from fleet.colab import (
     CmdResult,
     ColabCLI,
     ColabConfig,
+    ColabError,
     JobSpec,
     UsageInfo,
     append_ledger,
@@ -23,6 +24,7 @@ from fleet.colab import (
     load_ledger,
     load_manifest,
     main as colab_main,
+    save_manifest,
     stop_job,
     submit_job,
     watch_job,
@@ -57,7 +59,10 @@ class FakeColabCLI(ColabCLI):
         self._bal_idx = 0
         self.watch_responses: list[CmdResult] = []
         self.status_responses: list[CmdResult] = []
+        self.pack_response = CmdResult(0, "packed\n", "")
         self.download_payload: dict[str, bytes] = {"out/run.log": b"hello\n", "out/exit_code": b"0\n"}
+        self.ls_entries: dict[str, list[str]] = {}
+        self.remote_files: dict[str, bytes] = {}
 
     def usage(self, timeout: int = 120) -> UsageInfo:
         self.calls.append(("usage",))
@@ -89,12 +94,23 @@ class FakeColabCLI(ColabCLI):
 
     def download(self, session: str, remote_path: str, local_path: str, timeout: int = 1800) -> CmdResult:
         self.calls.append(("download", "-s", session, remote_path))
+        if remote_path in self.remote_files:
+            Path(local_path).write_bytes(self.remote_files[remote_path])
+            return CmdResult(0, "downloaded", "")
+        if not remote_path.endswith("/out.tar.gz"):
+            return CmdResult(1, "", "file not found")
         with tarfile.open(local_path, "w:gz") as tf:
             for name, data in self.download_payload.items():
                 info = tarfile.TarInfo(name=name)
                 info.size = len(data)
                 tf.addfile(info, io.BytesIO(data))
         return CmdResult(0, "downloaded", "")
+
+    def ls(self, session: str, remote_path: str, timeout: int | float = 60) -> CmdResult:
+        self.calls.append(("ls", "-s", session, remote_path))
+        if remote_path not in self.ls_entries:
+            return CmdResult(1, "", "directory not found")
+        return CmdResult(0, "".join(f"{name}\n" for name in self.ls_entries[remote_path]), "")
 
     def exec_code(self, session: str, code: str, timeout: int = 600) -> CmdResult:
         tag = "exec_other"
@@ -112,7 +128,7 @@ class FakeColabCLI(ColabCLI):
         if "out.tar.gz" in code:
             tag = "exec_pack"
             self.calls.append((tag, session))
-            return CmdResult(0, "packed\n", "")
+            return self.pack_response
         self.calls.append((tag, session))
         return CmdResult(0, "ok\n", "")
 
@@ -514,6 +530,7 @@ class TestDryRunAndLifecycle(unittest.TestCase):
             out_dir = fetch_job("smoke-res", cfg, fake)
             self.assertTrue((out_dir / "run.log").is_file())
             self.assertEqual((out_dir / "exit_code").read_text().strip(), "0")
+            self.assertEqual(load_manifest(state, "smoke-res")["fetch_method"], "tar")
 
             stop_info = stop_job("smoke-res", cfg, fake)
             self.assertGreater(stop_info["cu_spent"], 0.0)
@@ -2068,10 +2085,106 @@ class TestColabRobustness(unittest.TestCase):
             assert hb is not None
             self.assertEqual(hb["gpu_util"], 88.0)
 
+    def test_watch_probe_timeout_reports_unknown_liveness(self) -> None:
+        from fleet.colab import HEARTBEAT_PREFIX, WATCH_POLL_ALIVE, load_heartbeat
+
+        with tempfile.TemporaryDirectory() as td:
+            cfg = ColabConfig(state_dir=Path(td))
+            fake = FakeColabCLI()
+            fake.watch_responses = [
+                CmdResult(0, f'{HEARTBEAT_PREFIX}{{"alive":true,"gpu_util":88}}\n{WATCH_POLL_ALIVE}\n', ""),
+                CmdResult(124, "", "", timed_out=True),
+                CmdResult(0, "JOB FINISHED exit_code=0\n", ""),
+            ]
+            save_manifest(cfg.state_dir, "quiet", {"session": "quiet", "status": "running"})
+            clock = iter([1000.0, 1120.0, 1305.0])
+            seen = []
+            buf = io.StringIO()
+            finished, rc = watch_job(
+                "quiet", cfg, fake, stream=buf, heartbeat_interval_s=300,
+                sleep_fn=lambda _s: seen.append(load_heartbeat(cfg.state_dir, "quiet")),
+                monotonic_fn=lambda: next(clock),
+            )
+
+            self.assertEqual((finished, rc), (True, 0))
+            self.assertIn("alive=unknown gpu_util=n/a", buf.getvalue())
+            self.assertNotIn("alive=yes", buf.getvalue())
+            self.assertEqual(len(seen), 1)
+            self.assertIs(seen[0]["alive"], True)
+            self.assertEqual(load_heartbeat(cfg.state_dir, "quiet"), seen[0])
+
+    def test_fetch_pack_timeout_downloads_outputs_and_checkpoints(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            cfg = ColabConfig(state_dir=Path(td))
+            fake = FakeColabCLI()
+            fake.pack_response = CmdResult(124, "", "", timed_out=True)
+            drive_dir = "/content/drive/example/checkpoints"
+            fake.ls_entries = {
+                "/content": ["work/", "out/", "out.tar.gz", "checkpoints/", "drive/"],
+                "/content/out": ["station/", ".meta.json", "child_pid", "exit_code", "pid", "run.log"],
+                "/content/out/station": [".watch_offset", "deep/", "empty/"],
+                "/content/out/station/deep": ["measurements.csv"],
+                "/content/out/station/empty": [],
+                "/content/checkpoints": ["step.pt"],
+                drive_dir: ["drive.pt"],
+            }
+            expected = {
+                "out/.meta.json": b"{}",
+                "out/exit_code": b"7\n",
+                "out/pid": b"1234",
+                "out/run.log": b"completed\n",
+                "out/station/deep/measurements.csv": b"x,y\n1,2\n",
+                "checkpoints/step.pt": b"local checkpoint",
+                "drive_checkpoints/drive.pt": b"durable checkpoint",
+            }
+            fake.remote_files = {
+                f"/content/{name}": data for name, data in expected.items()
+                if not name.startswith("drive_checkpoints/")
+            }
+            fake.remote_files[f"{drive_dir}/drive.pt"] = expected["drive_checkpoints/drive.pt"]
+            save_manifest(cfg.state_dir, "station", {"session": "station", "drive_checkpoint_dir": drive_dir})
+
+            dest = fetch_job("station", cfg, fake)
+
+            self.assertEqual(dest, cfg.state_dir / "station/out")
+            self.assertTrue((dest / "station/empty").is_dir())
+            self.assertEqual(
+                {str(path.relative_to(dest.parent)): path.read_bytes()
+                 for path in dest.parent.rglob("*") if path.is_file() and path.name != "manifest.json"},
+                expected,
+            )
+            self.assertEqual(
+                {args[-1] for args in fake.calls if args[0] == "download"}, set(fake.remote_files),
+            )
+            manifest = load_manifest(cfg.state_dir, "station")
+            self.assertEqual(manifest["fetch_method"], "ls-download")
+            self.assertEqual(manifest["fetched_exit_code"], 7)
+            self.assertEqual(manifest["exit_code"], 7)
+
+            # A previous snapshot's exit marker must never count as freshly downloaded.
+            fake.ls_entries["/content/out"].remove("exit_code")
+            fetch_job("station", cfg, fake)
+            self.assertIsNone(load_manifest(cfg.state_dir, "station")["fetched_exit_code"])
+
+    def test_fetch_listing_refuses_traversal_and_absolute_names(self) -> None:
+        for name in ("../", "../manifest.json", "/tmp/escape"):
+            with self.subTest(name=name), tempfile.TemporaryDirectory() as td:
+                cfg = ColabConfig(state_dir=Path(td))
+                fake = FakeColabCLI()
+                fake.pack_response = CmdResult(1, "", "kernel unavailable")
+                fake.ls_entries = {"/content": ["out/"], "/content/out": [name]}
+                save_manifest(cfg.state_dir, "station", {"session": "station"})
+
+                with self.assertRaisesRegex(ColabError, "unsafe output path"):
+                    fetch_job("station", cfg, fake)
+
+                self.assertEqual(load_manifest(cfg.state_dir, "station"), {"session": "station"})
+                self.assertFalse(any(args[0] == "download" for args in fake.calls))
+
     def test_watch_fetch_every_snapshots_outputs_while_running(self) -> None:
         from unittest import mock
 
-        from fleet.colab import WATCH_POLL_ALIVE, ColabError
+        from fleet.colab import WATCH_POLL_ALIVE
 
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
@@ -2081,7 +2194,7 @@ class TestColabRobustness(unittest.TestCase):
             fake.watch_responses = [
                 CmdResult(0, f"{WATCH_POLL_ALIVE}\n", ""),  # +120 s: under the interval, no snapshot
                 CmdResult(0, f"{WATCH_POLL_ALIVE}\n", ""),  # +605 s: snapshot, which fails; the job goes on
-                CmdResult(0, f"{WATCH_POLL_ALIVE}\n", ""),  # +1210 s: second snapshot succeeds
+                CmdResult(124, "", "", timed_out=True),  # +1210 s: second snapshot succeeds despite poll timeout
                 CmdResult(0, "JOB FINISHED exit_code=0\n", ""),
             ]
             spec = JobSpec(job_id="snap-t4", command=["python", "run.py"], source_dir=src,
@@ -2089,13 +2202,14 @@ class TestColabRobustness(unittest.TestCase):
             submit_job(spec, cfg, fake)
             clock = iter([1000.0, 1120.0, 1605.0, 2210.0, 2300.0])
             buf = io.StringIO()
-            with mock.patch("fleet.colab.fetch_job", side_effect=[ColabError("pack failed"), root / "out"]) as fj:
+            with (mock.patch("fleet.colab.fetch_job", side_effect=[ColabError("pack failed"), root / "out"]) as fj,
+                  mock.patch("fleet.colab.Path.home", return_value=root)):
                 finished, rc = watch_job("snap-t4", cfg, fake, stream=buf, heartbeat_interval_s=0,
                                          fetch_every_s=600, sleep_fn=lambda _s: None,
                                          monotonic_fn=lambda: next(clock, 2400.0))
             self.assertTrue(finished)
             self.assertEqual(rc, 0)
-            self.assertEqual(fj.call_count, 2)
+            self.assertEqual(fj.call_args_list, [mock.call("snap-t4", cfg, fake, pack_timeout_s=60)] * 2)
             self.assertIn("snapshot failed (job keeps running): pack failed", buf.getvalue())
             self.assertIn(f"snapshot of outputs saved to {root / 'out'}", buf.getvalue())
 

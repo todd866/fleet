@@ -63,6 +63,8 @@ CONFIG = pathlib.Path(os.environ.get("HOME_MIRROR_CONFIG", HOME / ".config/fleet
 STATE = pathlib.Path(os.environ.get("HOME_MIRROR_STATE", HOME / ".local/state/home-mirror"))
 RSYNC = next((p for p in ("/opt/homebrew/bin/rsync", "/usr/local/bin/rsync") if os.path.exists(p)), "rsync")
 REMOTE_RSYNC = "/opt/homebrew/bin/rsync"
+SLOT_WAIT_S = 7200
+SLOT_READY = "home-mirror: receiver acquired disk slot"
 METERED = HOME / ".local/state/METERED_LINK"
 WILD = re.compile(r"([*?\[\]\\])")
 # The fleet's one reader of placement.toml data sets is the morning probe's. TOML needs Python 3.11
@@ -177,6 +179,14 @@ def needed_gb(cfg, planned_bytes):
     return planned_bytes / 1e9 * 1.10 + float(cfg["min_free_gb"])
 
 
+def capacity(rec, free, needed):
+    """Record the shortfall for this plan on its own destination, including its reserve."""
+    rec.pop("destination_free_gb", None)
+    rec.pop("shortfall_gb", None)
+    if free is not None:
+        rec.update(destination_free_gb=free, shortfall_gb=max(0, needed - free))
+
+
 def still_waiting(cfg, rec, free, now):
     """True when this set's own recent plan still does not fit, so it is not planned again: that
     would hold the hub's disk slot to learn the same thing. Only that set is put off; a plan older
@@ -186,6 +196,7 @@ def still_waiting(cfg, rec, free, now):
     age, needed = now - int(rec.get("attempt_epoch") or 0), needed_gb(cfg, rec["planned_bytes"])
     if age < 0 or age > float(cfg.get("preflight_cache_h", 6)) * 3600 or free >= needed:
         return False
+    capacity(rec, free, needed)
     rec.update(required_free_gb=needed,
                state=f"waiting for space: {free:.1f} GB free, recent plan needs {needed:.1f} GB including reserve")
     return True
@@ -269,15 +280,37 @@ def idle_allowed(cfg):
 def guarded_copy(args, handle, cfg, slice_s=None):
     """End our process group cleanly if the shared laptop becomes active, loses mains, or uses its disk slice."""
     limit = int(cfg.get("slice_s") or 0) if slice_s is None else int(slice_s)
-    poll_s = min(15.0, max(0.05, float(limit))) if limit > 0 else 15.0
-    started = time.monotonic()
+    poll_s = min(15.0, max(0.05, limit / 4)) if limit > 0 else 15.0
+    waiting = (limit > 0 and "--rsync-path" in args
+               and SLOT_READY in args[args.index("--rsync-path") + 1])
+    offset, tail = 0, b""
+    started = previous = time.monotonic()
     child = subprocess.Popen(args, stdout=handle, stderr=subprocess.STDOUT, start_new_session=True)
     try:
         while True:
             try:
-                return subprocess.CompletedProcess(args, child.wait(timeout=poll_s))
+                timeout = poll_s
+                if limit > 0:
+                    deadline = started + (SLOT_WAIT_S if waiting else limit)
+                    timeout = min(timeout, max(0, deadline - time.monotonic()))
+                return subprocess.CompletedProcess(args, child.wait(timeout=timeout))
             except subprocess.TimeoutExpired:
-                if limit > 0 and (time.monotonic() - started) >= limit:
+                now = time.monotonic()
+                if waiting:
+                    # SSH relays the receiver's stderr outside the rsync protocol.
+                    # pread leaves the child's shared log offset untouched.
+                    chunk = os.pread(handle.fileno(), 65536, offset)
+                    offset += len(chunk)
+                    if SLOT_READY.encode() in tail + chunk:
+                        waiting = False
+                        started = previous  # charge the last polling interval conservatively
+                    elif now - started >= SLOT_WAIT_S:
+                        handle.write("\ndisk-slot: home-mirror not started before the wait limit.\n")
+                        handle.flush()
+                        return subprocess.CompletedProcess(args, 75)
+                    tail = (tail + chunk)[-len(SLOT_READY):]
+                    previous = now
+                if limit > 0 and not waiting and now - started >= limit:
                     handle.write(f"\nSlice used ({limit}s); partial copy retained, continues next pass.\n")
                     handle.flush()
                     return subprocess.CompletedProcess(args, 75)
@@ -370,21 +403,31 @@ def rsync_args(cfg, exclude_file, stamp, dry=False, verify=False, sources=None):
     --relative puts each at the same path under the destination as the whole-home copy would, so
     anchored excludes still match, and nothing outside those paths is sent, deleted or replaced."""
     dest = cfg["dest"].rstrip("/")
-    remote = (f"$HOME/.local/bin/disk-slot --label home-mirror --wait 7200 {sh(os.path.dirname(dest))} -- "
-              f"{REMOTE_RSYNC}")
+    receiver = f"$HOME/.local/bin/disk-slot --label home-mirror --wait {SLOT_WAIT_S} {sh(os.path.dirname(dest))} -- "
+    ready = f'echo "{SLOT_READY}" >&2; ' if cfg.get("slice_s") and not (dry or verify) else ""
+    script = ""
+    extra = ""
     if cfg.get("required_free_gb") and not dry:
         floor = int(float(cfg["required_free_gb"]) * 1e9 / 1024)
         check_path = cfg.get("free_path") or os.path.dirname(dest)
-        # The same two figures as remote_free_gb, read again inside the disk slot, right before the copy.
+        # Announce the start only after the receiver has rechecked the reserve.
         script = (CAPACITY_SH
                   + f'[ "${{avail:-0}}" -ge {floor} ] || {{ echo \'destination reserve changed\' >&2; exit 75; }}; '
-                  + f'shift; exec {REMOTE_RSYNC} "$@"')
-        remote = (f"$HOME/.local/bin/disk-slot --label home-mirror --wait 7200 {sh(os.path.dirname(dest))} -- "
-                  f"/bin/sh -c {sh(script)} home-mirror {sh(check_path)}")
+                  + 'shift; ')
+        extra = " " + sh(check_path)
+    remote = receiver + REMOTE_RSYNC
+    if script or ready:
+        script += ready + f'exec {REMOTE_RSYNC} "$@"'
+        remote = receiver + f"/bin/sh -c {sh(script)} home-mirror{extra}"
     keep = dataless_filter(exclude_file)
+    # Hide retired data and temporary builds from the sender. Explicit receiver
+    # protection also keeps earlier mirror copies safe under --delete-excluded.
+    transient = ("/.agent-bin/", "/Projects/*/.worktrees/**/.lake.seeding/",
+                 "/Projects/*/.worktrees/**/.next/cache/")
     args = [RSYNC, "-aHX", "--delete", "--delete-excluded", "--partial", "--stats",
             "--backup", f"--backup-dir={dest}-versions/{stamp}",
             *([f"--filter=merge {keep}"] if keep.exists() else []),   # first: protect evicted files' copies
+            *(f"--filter={rule} {pattern}" for pattern in transient for rule in ("H", "P")),
             "--exclude-from", str(exclude_file), "--rsync-path", remote,
             "-e", "ssh -o BatchMode=yes -o ConnectTimeout=20 -o ServerAliveInterval=30"]
     if cfg.get("bwlimit_kib"):
@@ -571,6 +614,7 @@ def copy_pass(cfg, rec, save, now, dry, shared, sources=None, promised=0.0):
         free = remote_free_gb(cfg)
         free = free - promised if free is not None and promised else free
         needed = needed_gb(cfg, planned["bytes"])
+        capacity(rec, free, needed)
         rec.update(planned_bytes=planned["bytes"], required_free_gb=needed)
         if free is None or free < needed:
             rec["state"] = (f"waiting for space: {free} GB free, {'incremental pass' if sources is None else 'this set'} "
@@ -582,7 +626,7 @@ def copy_pass(cfg, rec, save, now, dry, shared, sources=None, promised=0.0):
         cfg = dict(cfg, required_free_gb=needed)
     rec.update(state="running", attempt_epoch=now)
     save()
-    with open(log, "w") as handle:
+    with open(log, "w+") as handle:
         done = guarded_copy(["/usr/bin/caffeinate", "-is",
                              *rsync_args(cfg, exclude_file, stamp, dry, sources=sources)], handle, cfg)
     text = log.read_text(errors="replace")[-20000:]
@@ -633,6 +677,7 @@ def personal_walk(cfg, personal, todo, free, save, now, dry, force, shared):
     promised = 0.0
     for index, rec in enumerate(todo):
         if free - promised < float(cfg["min_free_gb"]):
+            capacity(rec, free - promised, float(cfg["min_free_gb"]))
             rec["state"] = f"skipped: {free - promised:.0f} GB free at the destination (floor {cfg['min_free_gb']})"
             continue
         if not force and not dry and still_waiting(cfg, rec, free, now):
@@ -694,6 +739,8 @@ def passes(cfg, status, sets, previous, save, now, force, dry, full):
         return force or not done or now - int(done) >= float(cfg["every_h"]) * 3600
 
     todo = order_personal_todo([s for s in sets if due(s)], cfg)
+    for rec in [status, *sets]:
+        capacity(rec, None, 0)
     for s in sets:
         s["state"] = s.get("state") or "not run yet" if s in todo else "ok"
     do_personal, do_full = bool(todo), full and due(previous)
@@ -749,6 +796,7 @@ def passes(cfg, status, sets, previous, save, now, force, dry, full):
     free = remote_free_gb(cfg)
     if free is None:
         return stop("skipped: hub unreachable or destination missing")
+    capacity(status, free, float(cfg["min_free_gb"]))
     shared = {}
     if do_personal:
         personal.update(attempt_epoch=now)
@@ -766,7 +814,9 @@ def passes(cfg, status, sets, previous, save, now, force, dry, full):
     if free is None:
         status["state"] = "skipped: hub unreachable or destination missing"
         return status
+    capacity(status, free, float(cfg["min_free_gb"]))
     if last is None and not cfg.get("preflight_space") and free < float(cfg.get("first_pass_free_gb") or 0):
+        capacity(status, free, float(cfg["first_pass_free_gb"]))
         status["state"] = f"waiting for space: {free:.0f} GB free, first pass needs {cfg.get('first_pass_free_gb')}"
         return status
     if free < float(cfg["min_free_gb"]):
@@ -775,6 +825,7 @@ def passes(cfg, status, sets, previous, save, now, force, dry, full):
     if cfg.get('preflight_space') and not force and not dry:
         cached = cached_capacity(cfg, free, now)
         if cached:
+            capacity(status, free, cached["required_free_gb"])
             status.update(cached)
             return status
     copy_pass(cfg, status, save, now, dry, shared)

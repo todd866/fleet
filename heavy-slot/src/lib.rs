@@ -395,13 +395,23 @@ pub fn run_glancebar_sample() -> Option<String> {
 }
 
 pub fn try_lock_nonblocking(lock_path: &Path) -> Option<std::fs::File> {
-    let file = OpenOptions::new()
-        .create(true)
-        .truncate(true)
-        .read(true)
-        .write(true)
-        .open(lock_path)
-        .ok()?;
+    // Local flock works on a read-only descriptor. A sandbox may be able to
+    // lock the shared inode but lack permission to rewrite the state directory.
+    // Only a missing file needs creation. Never truncate a live holder's file.
+    let file = match fs::File::open(lock_path) {
+        Ok(file) => file,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(lock_path)
+            .ok()?,
+        Err(_) => return None,
+    };
+    if !file.metadata().ok()?.is_file() {
+        return None;
+    }
     let fd = file.as_raw_fd();
     let rc = unsafe { flock(fd, LOCK_EX | LOCK_NB) };
     if rc == 0 { Some(file) } else { None }
@@ -641,6 +651,19 @@ pub fn unix_now() -> i64 {
         .as_secs() as i64
 }
 
+// A read-only client can take the lock without replacing a previous
+// holder's description. Never attribute a busy slot to a dead process.
+fn live_slot_info(path: &Path) -> Option<(i32, String)> {
+    let info = fs::read_to_string(path).ok()?;
+    let (_, rest) = info.split_once(" · pid ")?;
+    let (number, _) = rest.split_once(" · ")?;
+    let pid = number.parse::<i32>().ok()?;
+    if pid <= 0 || unsafe { libc::kill(pid, 0) } != 0 {
+        return None;
+    }
+    Some((pid, info.trim_end().to_string()))
+}
+
 pub fn cmd_status(_args: &[String]) -> i32 {
     let dir = state_dir();
     fs::create_dir_all(&dir).ok();
@@ -660,9 +683,8 @@ pub fn cmd_status(_args: &[String]) -> i32 {
                 println!("slot {i}: free");
             }
         } else {
-            let info = fs::read_to_string(&info_path)
-                .ok()
-                .map(|s| s.trim_end().to_string())
+            let info = live_slot_info(&info_path)
+                .map(|(_, info)| info)
                 .unwrap_or_else(|| "busy".to_string());
             println!("slot {i}: {info}");
         }
@@ -1147,10 +1169,9 @@ fn cmd_release(args: &[String]) -> i32 {
     };
     let dir = state_dir();
     let slots = heavy_slots();
-    let needle = format!(" · pid {pid} · ");
     let held = (1..=slots).find(|i| {
         !probe_lock_free(&dir.join(format!("slot{i}.lock")))
-            && fs::read_to_string(dir.join(format!("slot{i}.info"))).is_ok_and(|s| s.contains(&needle))
+            && live_slot_info(&dir.join(format!("slot{i}.info"))).is_some_and(|(p, _)| p == pid)
     });
     let Some(slot) = held else {
         eprintln!("heavy-slot: pid {pid} does not hold a slot");
@@ -1337,7 +1358,9 @@ pub fn run_job_opts(args: Vec<String>, now_flag: bool, colab_ok_flag: bool) -> i
 
             let info =
                 format_info_line(&label, std::process::id() as i32, &local_time_hms(), &args);
-            fs::write(dir.join(format!("slot{i}.info")), &info).ok();
+            if let Err(error) = fs::write(dir.join(format!("slot{i}.info")), &info) {
+                eprintln!("heavy-slot: holding slot {i}, cannot record holder ({error})");
+            }
 
             if waited > 0 {
                 eprintln!("heavy-slot: got slot {i} after {waited}s");

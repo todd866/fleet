@@ -393,17 +393,17 @@ class Thresholds(unittest.TestCase):
     def test_heavy_slot_failures_starvation_and_hot_hours(self):
         self.assertEqual(self.status(
             {"hosts": {"hub": host(heavy=[{"label": "sim", "rc": 1, "waited": 0, "end": NOW_S}])}},
-            "thermal:hub"), "warn")
+            "compute:hub:jobs"), "warn")
         # stopped on purpose: not a failure at all
         self.assertEqual(self.status(
             {"hosts": {"hub": host(heavy=[{"label": "sim", "rc": 143, "waited": 0, "end": NOW_S}])}},
-            "thermal:hub"), "pass")
+            "compute:hub:jobs"), "pass")
         self.assertEqual(self.status(
             {"hosts": {"hub": host(heavy=[{"label": "sim", "rc": 75, "waited": 3, "end": NOW_S}])}},
-            "thermal:hub"), "warn")
+            "compute:hub:jobs"), "warn")
         self.assertEqual(self.status(
             {"hosts": {"hub": host(heavy=[{"label": "sim", "rc": 0, "waited": 900, "end": NOW_S}])}},
-            "thermal:hub"), "warn")
+            "compute:hub:jobs"), "warn")
         hot = [{"t": NOW_S - (180 - i) * 60, "chipC": 71, "thermal": "nominal"} for i in range(181)]
         self.assertEqual(self.status(
             {"hosts": {"hub": host(samples=hot)}}, "thermal:hub"), "warn")
@@ -1605,7 +1605,7 @@ class ProbeJobsResilience(unittest.TestCase):
         busy = {"waited_s_24h": 0.0, "jobs_24h": 0, "waited_jobs_24h": 0, "max_waited_s_24h": 0.0, "live_waiting": 6}
         row_busy = by_key(evaluate({"hosts": {"primary": {**host(), "heavy_queue": busy}}}, config(), NOW_S))["compute:primary:queue"]
         self.assertEqual(row_busy.status, "warn")
-        self.assertEqual(row_busy.datum, "6 waiting")
+        self.assertEqual(row_busy.datum, "total over 24 h, 6 waiting now")
 
     def test_compute_colab_parse_hourly_cache_and_evaluation(self):
         from fleet.morning import collect as morning_collect
