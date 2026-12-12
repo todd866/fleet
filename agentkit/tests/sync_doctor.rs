@@ -280,7 +280,7 @@ fn context_prints_one_row_per_instrument() {
     let cap = home.root.join(".local/bin/ai-capacity");
     fs::write(
         &cap,
-        "#!/bin/sh\nprintf '%s\\n' '{\"services\":{\"codex\":{\"pools\":[{\"pool\":\"primary\",\"remainingPct\":8,\"freshness\":\"fresh\"}]},\"claude\":{\"pools\":[{\"pool\":\"7d\",\"remainingPct\":4,\"freshness\":\"fresh\"}]},\"cursor\":{\"pools\":[{\"pool\":\"api\",\"freshness\":\"fresh\",\"estimate\":{\"jobsLeft\":250}}]}}}'\n",
+        "#!/bin/sh\nprintf '%s\\n' '{\"services\":{\"codex\":{\"pools\":[{\"pool\":\"primary\",\"remainingPct\":8,\"freshness\":\"fresh\"}]},\"claude\":{\"pools\":[{\"pool\":\"7d\",\"remainingPct\":4,\"freshness\":\"fresh\"}]},\"cursor\":{\"pools\":[{\"pool\":\"api\",\"remainingPct\":56,\"freshness\":\"fresh\",\"estimate\":{\"jobsLeft\":250}}]}}}'\n",
     ).unwrap();
     #[cfg(unix)]
     {
