@@ -2590,7 +2590,10 @@ sys.exit(0)
             "the failure; never wait more than 20 minutes without new output from it."
         )
         for rel in ("bin/agy-worker", "bin/glm-worker", "bin/codex-worker", "docs/worker-preamble-liveness.md"):
-            text = (repo_root / rel).read_text(encoding="utf-8")
+            path = repo_root / rel
+            if not path.exists() and not (repo_root / "tools" / "public-export").is_dir():
+                continue  # the public mirror does not ship every worker wrapper
+            text = path.read_text(encoding="utf-8")
             with self.subTest(file=rel):
                 self.assertIn(rule, text)
 

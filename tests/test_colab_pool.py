@@ -1889,7 +1889,9 @@ class PoolScheduleTests(PoolCase):
         sample_pool_hours(self.cfg, now=start)
         sample_pool_hours(self.cfg, now=start + dt.timedelta(hours=2))
         today = json.loads((self.state / "pool" / "today.json").read_text())
-        today["at"] = dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds")
+        real_now = dt.datetime.now(dt.timezone.utc)
+        today["at"] = real_now.isoformat(timespec="seconds")
+        today["day"] = real_now.strftime("%Y-%m-%d")  # status samples at the real clock; keep the same day
         (self.state / "pool" / "today.json").write_text(json.dumps(today))
         (self.state / "pool").mkdir(parents=True, exist_ok=True)
         (self.state / "pool" / "profile.json").write_text(
