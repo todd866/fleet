@@ -1902,8 +1902,11 @@ def _submit_pool_skip_reason(spec: JobSpec, gpu: str, use_drive: bool, retry: bo
     return None
 
 
-def report_pool_fallback(subcommand: str, reason: str, err: Any) -> None:
+def report_pool_fallback(cfg: ColabConfig, subcommand: str, reason: str, err: Any) -> None:
+    from fleet.colab_pool import record_fallback
+
     reason = " ".join(redact_url_queries(reason).splitlines())
+    record_fallback(cfg, subcommand, reason)
     print(f"colab-run {subcommand}: not using the warm pool: {reason}; starting a fresh runtime",
           file=err, flush=True)
 
@@ -1985,7 +1988,7 @@ def _submit_job_locked(
                 reason = str(exc)
         if res_exec is None:
             if reason is not None:
-                report_pool_fallback("submit", reason, err_out)
+                report_pool_fallback(cfg, "submit", reason, err_out)
             res_exec = _launch_dedicated_submit(spec, cfg, cli, manifest, tar_path, force_resume=force_resume)
     finally:
         if tmpdir is not None:
@@ -3308,9 +3311,10 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_pool = sub.add_parser(
         "pool",
-        help="Warm Colab sessions: up, status, down, or tick (bring the pool up around demand)",
+        help="Warm Colab sessions: up, status, report, down, or tick (bring the pool up around demand)",
     )
-    p_pool.add_argument("action", choices=("up", "status", "down", "tick"))
+    p_pool.add_argument("action", choices=("up", "status", "report", "down", "tick"))
+    p_pool.add_argument("--days", type=int, default=7, help="report: UTC days including today (default 7)")
     p_pool.add_argument(
         "--size",
         type=int,
@@ -3407,6 +3411,14 @@ def main(argv: Sequence[str] | None = None) -> int:
     ap = build_parser()
     args = ap.parse_args(raw_argv)
     cfg = ColabConfig.load(args.config)
+    if args.subcmd == "pool" and args.action == "report":
+        from fleet.colab_pool import format_pool_report, pool_report
+
+        if not 1 <= args.days <= dt.date.today().toordinal():
+            ap.error("--days must be a positive number of calendar days")
+        payload = pool_report(cfg, days=args.days)
+        print(json.dumps(payload, indent=2) if args.json else format_pool_report(payload))
+        return 0
     cli = ColabCLI(cfg.resolved_colab_bin(), auth=cfg.auth)
     # Imported here: fleet.colab_guard imports this module.
     from fleet.colab_guard import UploadGuardError

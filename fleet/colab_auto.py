@@ -1484,7 +1484,7 @@ def run_auto_job(
         )
         remote_cmd = normalize_remote_command(cmd_list)
 
-        report_pool_fallback("auto", fallback_reason, err)
+        report_pool_fallback(cfg, "auto", fallback_reason, err)
         res_new = cli.new_session(session, gpu=norm_gpu, high_mem=high_mem)
         if res_new.returncode != 0:
             raise ColabUnavailableError(

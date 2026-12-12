@@ -592,6 +592,9 @@ class PoolJobTests(PoolCase):
         res = self._job(self.lean, ["lake", "build"], job_id="mine")
         self.assertFallback(res.stderr, "auto", "named session requested")
         self.assertNotEqual(res.session, "pool-1")
+        events = [json.loads(line) for line in (self.state / "pool/events.jsonl").read_text().splitlines()]
+        self.assertEqual([(e["command"], e["reason"]) for e in events],
+                         [("auto", "GPU requested"), ("auto", "named session requested")])
         self.assertEqual(load_manifest(self.state, "mine")["watcher_pid"], os.getpid())
         self.assertEqual(load_state(self.cfg)["sessions"]["pool-1"]["jobs"], 0)
 
@@ -1051,6 +1054,9 @@ raise SystemExit(17)
         with mock.patch.object(self.cli, "upload", upload):
             manifest, message = self._submit("fallback")
         self.assertFallback(message, "submit", "upload or launch failed (upload interrupted connection closed)")
+        event = json.loads((self.state / "pool/events.jsonl").read_text())
+        self.assertEqual((event["command"], event["event"]), ("submit", "fallback"))
+        self.assertEqual(event["reason"], "upload or launch failed (upload interrupted connection closed)")
         self.assertEqual(manifest["session"], "fallback")
         self.assertEqual(self.cli.names().count("exec:launch"), 1)
         self.assertIsNotNone(free_session(self.cfg))
@@ -1276,6 +1282,125 @@ class PoolRoutingTests(PoolCase):
         self.assertTrue(inputs.pool_free)
         self.assertEqual(decision.target, "colab")
         self.assertIn("warm pool session free", decision.reason)
+
+
+class PoolReportTests(PoolCase):
+    NOW = dt.datetime(2026, 12, 12, 6, tzinfo=dt.timezone.utc)
+
+    def _log(self, name, *rows):
+        path = self.state / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("".join(json.dumps(row) + "\n" for row in rows) + '{"interrupted":')
+
+    def _report(self, *args):
+        out = io.StringIO()
+        with (mock.patch("fleet.colab.ColabConfig.load", return_value=self.cfg),
+              mock.patch("fleet.colab.ColabCLI", side_effect=AssertionError("report must be offline")),
+              mock.patch.object(colab_pool, "_utcnow", return_value=self.NOW),
+              mock.patch("sys.stdout", out)):
+            self.assertEqual(colab_main(["pool", "report", *args]), 0)
+        return out.getvalue()
+
+    def test_report_clips_at_midnight_and_counts_charges_and_boots_once(self):
+        def event(at, kind, **fields):
+            return dict(at="2026-12-" + at + ":00Z", event=kind, pool=True, session="pool-1", **fields)
+
+        self._log("ledger.jsonl",
+                  event("10T22:00", "pool_end", uptime_s=7200, cu_spent=100),
+                  event("11T23:30", "pool_heartbeat", uptime_s=1800, cu_spent=0.5),
+                  event("11T23:45", "start", job="auto"),
+                  event("12T00:15", "pool_job", job="auto", uptime_s=4500, cu_spent=0.4),
+                  event("12T00:15", "run_end", job="auto", cu_spent=0.4),
+                  event("12T01:00", "pool_end", uptime_s=7200, cu_spent=0.6),
+                  event("12T03:00", "pool_end", uptime_s=3600, cu_spent=1),
+                  dict(event("12T03:15", "start", job="submit"), session="pool-2"),
+                  dict(event("12T04:00", "pool_job", job="submit", cu_spent=0.5), session="pool-2"),
+                  dict(event("12T04:10", "run_end", job="cold", cu_spent=80), pool=False),
+                  event("12T07:00", "pool_end", uptime_s=7200, cu_spent=100))
+        self._log("pool/decisions.jsonl",
+                  dict(at="2026-12-12T02:00:00Z", action="up", session="pool-1"),
+                  dict(at="2026-12-12T03:00:00Z", action="down", session="pool-1"))
+        save_state(self.cfg, {"sessions": {"pool-2": {
+            "state": "up", "created_at": "2026-12-12T03:00:00Z", "last_heartbeat_at": "2026-12-12T04:00:00Z",
+        }}})
+        _write(self.state, "submit/manifest.json", json.dumps({
+            "pool": True, "job_id": "submit", "status": "finished", "cu_spent": 0.5,
+            "created_at": "2026-12-12T03:05:00Z", "pool_released_at": "2026-12-12T04:00:00Z",
+            "pool_finished_epoch": int(self.NOW.replace(hour=3, minute=45).timestamp()),
+        }))
+        self._log("pool/events.jsonl", *[
+            dict(at=f"2026-12-12T0{i}:01:00Z", event="fallback", command="auto", reason=r)
+            for i, r in enumerate(["GPU requested", "no free pool session", "no free pool session"])
+        ])
+
+        def snapshot():
+            return {p: (p.stat().st_mtime_ns, p.read_bytes()) for p in self.state.rglob("*") if p.is_file()}
+
+        before = snapshot()
+        payload = json.loads(self._report("--days", "2", "--json"))
+        first, second = payload["days"]
+        self.assertEqual((first["day"], first["pool_hours"], first["busy_minutes"]), ("2026-12-11", 1, 15))
+        self.assertEqual((second["pool_hours"], second["busy_minutes"], second["jobs"]), (3, 45, 2))
+        self.assertEqual((first["cu_spent"], second["cu_spent"]), (0.5, 2.5))
+        self.assertIsNone(first["fallbacks"])
+        self.assertIn("pool/events.jsonl", str(first["missing"]))
+        total = payload["total"]
+        self.assertEqual((total["pool_hours"], total["busy_minutes"], total["utilisation_pct"]), (4, 60, 25))
+        self.assertEqual((total["cu_spent"], total["cu_per_hour"], total["cu_per_job"]), (3, 0.75, 1.5))
+        self.assertEqual((total["fallbacks"], total["top_reason"]), (3, "no free pool session"))
+        text = self._report("--days", "2").splitlines()
+        self.assertEqual(len(text), 4)
+        self.assertEqual(len({line.index(" CU/job") for line in text[:-1]}), 1)
+        self.assertTrue(text[2].startswith("total"))
+        self.assertTrue(text[2].endswith("3 fresh (no free pool session)"))
+        self.assertEqual(text[-1], "served 2 jobs / 4.00 pool-h; 0.75 CU per pool-hour; 1.50 CU per served job")
+        self.assertEqual(snapshot(), before)
+        today = json.loads(self._report("--days", "1", "--json"))["total"]
+        self.assertEqual((today["pool_hours"], today["busy_minutes"], today["cu_spent"]), (3, 45, 2.5))
+
+    def test_missing_history_is_not_zero_or_account_wide_spend(self):
+        self.assertFalse(self.state.exists())
+        lines = self._report().splitlines()
+        self.assertEqual(len(lines), 9)
+        self.assertIn("- CU/job", lines[0])
+        self.assertFalse(self.state.exists())
+        self._log("balance.jsonl", dict(at="2026-12-12T00:00:00Z", balance_cu=99),
+                  dict(at="2026-12-12T01:00:00Z", balance_cu=88))
+        self._log("ledger.jsonl", dict(at="2026-12-12T01:00:00Z", pool=True, event="pool_job", job="lost"))
+        total = json.loads(self._report("--json"))["total"]
+        self.assertEqual(total["jobs"], 1)
+        for key in ("busy_minutes", "utilisation_pct", "pool_hours", "cu_spent", "cu_per_job", "fallbacks"):
+            self.assertIsNone(total[key], key)
+        for record in ("created_at", "uptime_s", "cu_spent", "events.jsonl"):
+            self.assertIn(record, str(total["missing"]))
+        with mock.patch("sys.stderr", io.StringIO()), self.assertRaises(SystemExit):
+            self._report("--days", "0")
+
+    def test_manifest_and_sample_only_and_no_fallback_since_tracking(self):
+        self._log("pool/events.jsonl", dict(event="tracking", at="2026-12-11T01:00:00Z"))
+        _write(self.state, "pool/today.json", json.dumps({"day": "2026-12-12", "on_s": 7200, "idle_s": 0}))
+        _write(self.state, "job/manifest.json", json.dumps({
+            "job_id": "job", "pool": True, "status": "failed", "cu_spent": 0.25,
+            "created_at": "2026-12-12T03:00:00Z", "updated_at": "2026-12-12T03:30:00Z",
+        }))
+        total = json.loads(self._report("--json"))["total"]
+        self.assertEqual((total["pool_hours"], total["jobs"], total["busy_minutes"]), (2, 1, 30))
+        self.assertEqual((total["utilisation_pct"], total["fallbacks"]), (25, 0))
+        self.assertIsNone(total["top_reason"])
+
+    def test_unclosed_start_has_no_invented_finish_and_stale_heartbeat_stops_at_observation(self):
+        self._log("ledger.jsonl",
+                  dict(event="pool_heartbeat", pool=True, session="pool-1", uptime_s=3600,
+                       at="2026-12-12T01:00:00Z", cu_spent=0.7),
+                  dict(event="start", pool=True, session="pool-1", job="abandoned", at="2026-12-12T01:01:00Z"))
+        save_state(self.cfg, {"sessions": {"pool-1": {
+            "state": "up", "created_at": "2026-12-12T00:00:00Z", "last_heartbeat_at": "2026-12-12T01:10:00Z",
+        }}})
+        total = json.loads(self._report("--json"))["total"]
+        self.assertEqual((total["jobs"], total["busy_minutes"], total["unclosed_jobs"]), (0, 0, 1))
+        self.assertAlmostEqual(total["pool_hours"], 70 / 60, places=4)
+        self.assertIsNone(total["cu_per_job"])
+        self.assertIn("pool_job", str(total["missing"]))
 
 
 class PoolCliTests(PoolCase):
@@ -1698,6 +1823,70 @@ class PoolScheduleTests(PoolCase):
         self.launcher.assert_not_called()
         self.assertFalse(self.cli.alive)
         self.assertEqual(load_state(self.cfg)["sessions"]["pool-1"]["state"], "down")
+
+    def test_deadline_after_cli_saved_ready_session_continues_provisioning(self):
+        create = self.cli.new_session
+
+        def late(session, **kwargs):
+            create(session, **kwargs)
+            return CmdResult(124, f"[colab] Creating session '{session}'...\n[colab] Session READY.\n",
+                             "", timed_out=True)
+
+        with mock.patch.object(self.cli, "new_session", side_effect=late):
+            self._tick(routing_rows=[self._route()])
+            self._tick(routing_rows=[self._route()])
+        self.assertEqual(self.cli.names().count("new"), 1)
+        self.launcher.assert_called_once()
+        self.assertEqual(load_state(self.cfg)["sessions"]["pool-1"]["state"], "up")
+        self.assertFalse(self.cli.stopped)
+
+    def test_failed_boot_shows_one_aged_line_until_next_tick(self):
+        failed = CmdResult(1, "[colab] Creating session 'pool-1'...\n", "out of quota\ntry later")
+        with (mock.patch.object(self.cli, "new_session", return_value=failed),
+              mock.patch.object(colab_pool, "utc_now_iso", return_value=self.NOW.isoformat())):
+            self._tick(routing_rows=[self._route()])
+        later = self.NOW + dt.timedelta(minutes=5)
+        payload = pool_status(self.cfg, check=False, now=later)
+        row = payload["sessions"][0]
+        self.assertEqual((row["state"], row["error_age_min"]), ("down", 5))
+        self.assertNotIn("\n", row["note"])
+        self.assertRegex(format_pool_status(payload), r"pool-1 +down +error 5m ago .*out of quota try later")
+        self._tick(now=later, routing_rows=[])
+        self.assertFalse(load_state(self.cfg)["sessions"]["pool-1"].get("note"))
+        self.launcher.assert_not_called()
+
+    def test_nonzero_exit_after_ready_needs_a_live_runtime(self):
+        ready = CmdResult(1, "[colab] Session READY.\n", "cleanup failed")
+        with mock.patch.object(self.cli, "new_session", return_value=ready):
+            self._tick(routing_rows=[self._route()])
+            self.launcher.assert_not_called()
+            self.cli.alive.add("pool-1")
+            self._tick(routing_rows=[self._route()])
+        self.launcher.assert_called_once()
+        self.assertEqual(load_state(self.cfg)["sessions"]["pool-1"]["state"], "up")
+
+    def test_old_multiline_error_expires_without_a_tick_and_normal_down_note_survives(self):
+        old = (self.NOW - dt.timedelta(hours=13)).isoformat()
+        save_state(self.cfg, {"sessions": {
+            "pool-1": {"state": "down", "created_at": old, "note": "pool down"},
+            "pool-2": {"state": "down", "created_at": old,
+                       "note": "could not provision a runtime: [colab] Creating session 'pool-2'...\n[colab] Session READY."},
+        }})
+        payload = pool_status(self.cfg, check=False, now=self.NOW)
+        self.assertEqual([r["note"] for r in payload["sessions"]], ["pool down", ""])
+        self.assertNotIn("READY", format_pool_status(payload))
+        self._tick(routing_rows=[])
+        self.assertEqual(load_state(self.cfg)["sessions"]["pool-1"]["note"], "pool down")
+        self.assertFalse(load_state(self.cfg)["sessions"]["pool-2"].get("note"))
+
+    def test_timeout_without_final_ready_still_fences_the_slot(self):
+        failed = CmdResult(124, "[colab] Session READY.\ncreation failed", "", timed_out=True)
+        with mock.patch.object(self.cli, "new_session", return_value=failed):
+            self._tick(routing_rows=[self._route()])
+        rec = load_state(self.cfg)["sessions"]["pool-1"]
+        self.assertEqual(rec["state"], "stopping")
+        self.assertIn("timed out", rec["note"])
+        self.launcher.assert_not_called()
 
     def test_an_interrupted_boot_stops_and_discards_a_previous_boot_result(self) -> None:
         self._up(size=1)

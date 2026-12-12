@@ -23,23 +23,26 @@ What is here, and what is deliberately not:
   content the session already has. It returns changed files through the same manifest diff
   and leaves the session up. One job runs on a session at a time; when none is free the job
   takes the one-shot path.
-* No long-lived process: every ``colab-run pool`` command, and every pool job, is a
+* No long-lived process: every pool command except ``report``, and every pool job, is a
   heartbeat. A dead session is closed in the ledger. The tick stops a free session once it
   has been idle for the pace limit (PUSH 60 min, ON PACE 30, EASE 15) unless this hour or
   the next is busy. The heartbeat's older EASE rule (``ease_idle_min``, 30) still applies
-  when a command other than tick looks at the pool.
+  when a command other than tick looks at the pool. The historical report is read-only
+  and never runs a heartbeat.
 
 Site values (which repositories to cache, where the token-pool pacer lives, the plan's CU
 grant) come from ``colab.toml``. None is in this file.
 """
 from __future__ import annotations
 
-from dataclasses import asdict, dataclass
+from collections import Counter, defaultdict
+from dataclasses import asdict, dataclass, field
 from functools import wraps
 import datetime as dt
 import fcntl
 import hashlib
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -636,6 +639,249 @@ def pool_metrics(ledger_rows: Sequence[dict[str, Any]]) -> dict[str, Any]:
     }
 
 
+# --- read-only usage report ---
+
+@dataclass
+class _PoolDay:
+    up_s: float | None = None
+    cu: float | None = None
+    jobs: int = 0
+    busy_s: float = 0.0
+    reasons: Counter[str] = field(default_factory=Counter)
+    missing_start: bool = False
+    missing_cost: bool = False
+    unclosed_jobs: int = 0
+
+    def charge(self, value: Any) -> None:
+        if _nonnegative(value):
+            self.cu = (self.cu or 0) + value
+        else:
+            self.missing_cost = True
+
+    def row(self, day: str, *, ledger: bool, tracked: bool) -> dict[str, Any]:
+        missing = []
+        if self.missing_start:
+            missing.append("job start (ledger.jsonl start or manifest.json created_at)")
+        if self.unclosed_jobs:
+            missing.append("ledger.jsonl pool_job or terminal manifest for unclosed jobs")
+        if self.up_s is None:
+            missing.append("pool uptime (ledger.jsonl uptime_s, pool decisions or session times)")
+        if self.cu is None or self.missing_cost:
+            missing.append("ledger.jsonl pool cu_spent")
+        if not ledger and not self.jobs:
+            missing.append("ledger.jsonl pool jobs or completed pool manifests")
+        if not tracked:
+            missing.append("pool/events.jsonl fallback history")
+        hours = self.up_s / 3600 if self.up_s is not None else None
+        jobs = self.jobs if ledger or self.jobs else None
+        busy = self.busy_s if jobs is not None and not self.missing_start else None
+        cu = None if self.missing_cost else self.cu
+        return {
+            "day": day,
+            "pool_hours": round(hours, 4) if hours is not None else None,
+            "cu_spent": round(cu, 4) if cu is not None else None,
+            "jobs": jobs,
+            "busy_minutes": round(busy / 60, 3) if busy is not None else None,
+            "utilisation_pct": round(100 * busy / self.up_s, 2) if busy is not None and self.up_s else None,
+            "cu_per_hour": round(cu / hours, 4) if cu is not None and hours else None,
+            "cu_per_job": round(cu / jobs, 4) if cu is not None and jobs else None,
+            "fallbacks": sum(self.reasons.values()) if tracked else None,
+            "top_reason": self.reasons.most_common(1)[0][0] if self.reasons else None,
+            "unclosed_jobs": self.unclosed_jobs,
+            "missing": missing,
+        }
+
+
+def _nonnegative(value: Any) -> bool:
+    return type(value) in (int, float) and 0 <= value and math.isfinite(value)
+
+
+def pool_report(cfg: ColabConfig, days: int = 7, *, now: dt.datetime | None = None) -> dict[str, Any]:
+    """Recorded session-hours and completed pool leases, by UTC day. No probes, locks or writes."""
+    now = (now or _utcnow()).astimezone(dt.timezone.utc)
+    midnight = now.replace(hour=0, minute=0, second=0, microsecond=0)
+    first = midnight - dt.timedelta(days=days - 1)
+    buckets = {(first + dt.timedelta(days=i)).date(): _PoolDay() for i in range(days)}
+    directory = pool_dir(cfg)
+
+    def add_span(start: dt.datetime, end: dt.datetime, *, busy: bool = False) -> None:
+        start, end = max(first, start), min(now, end)
+        while start < end:
+            stop = min(end, start.replace(hour=0, minute=0, second=0, microsecond=0) + dt.timedelta(days=1))
+            bucket = buckets[start.date()]
+            seconds = (stop - start).total_seconds()
+            if busy:
+                bucket.busy_s += seconds
+            else:
+                bucket.up_s = (bucket.up_s or 0) + seconds
+            start = stop
+
+    # Each uptime is cumulative since boot. Union intervals per slot, so that
+    # heartbeat, job and stop observations overlap but successive boots add.
+    spans = defaultdict(list)
+    starts = {}
+    ends = {}
+    ledger_since = None
+    for row in _read_jsonl(cfg.state_dir / "ledger.jsonl"):
+        at = _parse(row.get("at"))
+        if not at or at > now:
+            continue
+        ledger_since = min(ledger_since or at.date(), at.date())
+        if not row.get("pool"):
+            continue
+        sid, job, event = row.get("session"), row.get("job"), row.get("event")
+        uptime = row.get("uptime_s")
+        if isinstance(sid, str) and _nonnegative(uptime):
+            try:
+                spans[sid].append((at - dt.timedelta(seconds=uptime), at))
+            except OverflowError:
+                pass
+        if event in ("pool_heartbeat", "pool_end") and at >= first:
+            buckets[at.date()].charge(row.get("cu_spent"))
+        elif isinstance(job, str):
+            if event == "start":
+                starts[job] = at
+            elif event == "pool_job":
+                ends[job] = (at, row.get("cu_spent"))
+            elif event == "run_end":
+                # Auto also writes a summary with the very same job charge.
+                ends.setdefault(job, (at, row.get("cu_spent")))
+
+    # A zero balance delta emits no heartbeat/end row. Tick decisions and
+    # the most recent slot record fill those gaps without extending a stale
+    # observation up to the time the report happens to be read.
+    opened = {}
+    for row in _read_jsonl(directory / "decisions.jsonl"):
+        sid, at = row.get("session"), _parse(row.get("at"))
+        if not isinstance(sid, str) or not at or at > now:
+            continue
+        if row.get("action") == "up":
+            opened[sid] = at
+        elif row.get("action") in ("down", "recycle") and sid in opened:
+            spans[sid].append((opened.pop(sid), at))
+    for sid, rec in load_state(cfg)["sessions"].items():
+        created = _parse(rec.get("created_at"))
+        if created and (rec.get("boot_seconds") is not None or rec.get("state") == "up" or rec.get("last_heartbeat_at")):
+            for key in ("last_heartbeat_at", "last_job_at", "ended_at"):
+                if (at := _parse(rec.get(key))) and at <= now:
+                    spans[sid].append((created, at))
+    for intervals in spans.values():
+        through = first
+        for start, end in sorted(intervals):
+            add_span(max(start, through), end)
+            through = max(through, end)
+    # today.json is a cumulative sample, not another session. Never call
+    # sample_pool_hours here: even a status sample advances its watermark.
+    try:
+        sample = json.loads((directory / "today.json").read_text())
+    except (OSError, ValueError):
+        sample = {}
+    if isinstance(sample, dict) and _nonnegative(sample.get("on_s")):
+        at = _parse(sample.get("day"))
+        if at and at.date() in buckets and buckets[at.date()].up_s is None:
+            buckets[at.date()].up_s = sample["on_s"]
+
+    # A submit's created_at precedes upload. Prefer the actual launch and,
+    # when available, the remote exit time over a later fetch/release.
+    finishes = {}
+    for m in list_jobs(cfg.state_dir):
+        job = m.get("job_id")
+        if not isinstance(job, str) or not m.get("pool"):
+            continue
+        if created := _parse(m.get("created_at")):
+            starts.setdefault(job, created)
+        if m.get("status") in ("finished", "failed", "finished-unfetched", "stopped"):
+            end = _parse(m.get("pool_released_at")) or _parse(m.get("updated_at"))
+            if end and end <= now:
+                posted, cost = ends.get(job, (end, None))
+                ends[job] = (posted, cost if cost is not None else m.get("cu_spent"))
+        if finished := _event_time({"start": m.get("pool_finished_epoch")}):
+            finishes[job] = finished
+
+    for job, (end, cost) in ends.items():
+        if end < first:
+            continue
+        bucket = buckets[end.date()]
+        bucket.jobs += 1
+        bucket.charge(cost)
+        start = starts.get(job)
+        if start is None or start > end:
+            bucket.missing_start = True
+        else:
+            finish = finishes.get(job, end)
+            add_span(start, finish if start <= finish <= end else end, busy=True)
+
+    for job, start in starts.items():
+        if first <= start <= now and job not in ends:
+            buckets[start.date()].unclosed_jobs += 1
+
+    tracking = None
+    for row in _read_jsonl(directory / "events.jsonl"):
+        at = _parse(row.get("at"))
+        if not at or at > now or row.get("event") not in ("tracking", "fallback"):
+            continue
+        tracking = min(tracking or at, at)
+        if at >= first and row["event"] == "fallback":
+            reason = " ".join(str(row.get("reason") or "-").split())
+            buckets[at.date()].reasons[reason] += 1
+
+    total = _PoolDay()
+    rows = []
+    for day, bucket in buckets.items():
+        rows.append(bucket.row(
+            day.isoformat(), ledger=ledger_since is not None and day >= ledger_since,
+            tracked=tracking is not None and day >= tracking.date(),
+        ))
+        if bucket.up_s is not None:
+            total.up_s = (total.up_s or 0) + bucket.up_s
+        if bucket.cu is not None:
+            total.cu = (total.cu or 0) + bucket.cu
+        total.jobs += bucket.jobs
+        total.busy_s += bucket.busy_s
+        total.reasons.update(bucket.reasons)
+        total.missing_start |= bucket.missing_start
+        total.missing_cost |= bucket.missing_cost
+        total.unclosed_jobs += bucket.unclosed_jobs
+    return {
+        "timezone": "UTC", "days": rows,
+        "total": total.row("total", ledger=ledger_since is not None, tracked=tracking is not None),
+        "fallbacks_since": tracking.isoformat() if tracking else None,
+    }
+
+
+def format_pool_report(payload: Mapping[str, Any]) -> str:
+    def number(value: float | None, places: int = 2) -> str:
+        return "-" if value is None else f"{value:.{places}f}"
+
+    total = payload["total"]
+    lines = []
+    for row in [*payload["days"], total]:
+        reason = row["top_reason"] or ""
+        if len(reason) > 40:
+            reason = reason[:39] + "…"
+        unit = "job" if row["jobs"] == 1 else "jobs"
+        lines.append(
+            f"{row['day']:<10} {number(row['pool_hours']):>6} h {number(row['cu_spent']):>6} CU "
+            f"{number(row['jobs'], 0):>3} {unit:<4} {number(row['busy_minutes'], 1):>6} min "
+            f"{number(row['utilisation_pct'], 1):>5} % {number(row['cu_per_job']):>6} CU/job "
+            f"{number(row['fallbacks'], 0):>3} fresh" + (f" ({reason})" if reason else "")
+        )
+    unit = "job" if total["jobs"] == 1 else "jobs"
+    lines.append(
+        f"served {number(total['jobs'], 0)} {unit} / {number(total['pool_hours'])} pool-h; "
+        f"{number(total['cu_per_hour'])} CU per pool-hour; {number(total['cu_per_job'])} CU per served job"
+    )
+    return "\n".join(lines)
+
+
+def _provision_error_time(rec: Mapping[str, Any]) -> dt.datetime | None:
+    # Older boots only saved a note. A timeout could also have gone through
+    # stopping before the slot went down.
+    if not str(rec.get("note", "")).startswith(("could not provision a runtime", "provisioning failed")):
+        return None
+    return _parse(rec.get("error_at")) or _parse(rec.get("ended_at")) or _parse(rec.get("created_at"))
+
+
 def pool_status(
     cfg: ColabConfig, cli: ColabCLI | None = None, *, check: bool = True, now: dt.datetime | None = None
 ) -> dict[str, Any]:
@@ -652,6 +898,11 @@ def pool_status(
         age = _minutes(rec.get("created_at"), now)
         idle = _minutes(max(str(rec.get("last_job_at") or ""), str(rec.get("created_at") or "")), now)
         free = rec.get("state") == "up" and age < cfg.pool_max_age_min and _lock_free(cfg, session_id)
+        note = " ".join(str(rec.get("note") or "").split())
+        error_at = _provision_error_time(rec)
+        error_age = max(0.0, (now - error_at).total_seconds() / 60) if error_at else None
+        if rec.get("state") == "down" and error_age is not None and error_age >= 60:
+            note, error_age = "", None
         rows.append(
             {
                 "id": session_id,
@@ -665,7 +916,8 @@ def pool_status(
                 "cu": rec.get("cu_total", 0.0),
                 "repos": sorted(rec.get("repos", {})),
                 "cache": sorted(rec.get("cache", {})),
-                "note": rec.get("note", ""),
+                "note": note,
+                "error_age_min": round(error_age, 1) if error_age is not None else None,
             }
         )
     pace = compute_pace(cfg, now=now)
@@ -683,7 +935,7 @@ def pool_status(
             {"key": s["key"], "archive": s["archive"], "toolchain": s["toolchain"], "repo": s["repo"]}
             for s in cache_entries(cfg)
         ],
-        "notes": notes,
+        "notes": [" ".join(note.split()) for note in notes],
         "today": sample_pool_hours(cfg, now=now),
         "profile": profile,
         "busy_line": format_busy_line(profile),
@@ -757,6 +1009,10 @@ def format_pool_status(payload: Mapping[str, Any]) -> str:
         state = row["state"] + (", free" if row["free"] else ", busy" if row["state"] == "up" else "")
         boot = f"{row['boot_seconds']:.0f}s" if isinstance(row.get("boot_seconds"), (int, float)) else "-"
         note = f"  {row['note']}" if row.get("note") and row["state"] != "up" else ""
+        if note and row.get("error_age_min") is not None:
+            detail = note if len(note) <= 78 else note[:36] + "…" + note[-41:]
+            lines.append(f"  {row['id']:<10} {state:<14} error {row['error_age_min']:.0f}m ago{detail}")
+            continue
         if row.get("drive") is False:
             note += "  no Drive: builds kept in memory only"
         lines.append(
@@ -882,14 +1138,23 @@ def _build_archive_path(cfg: ColabConfig, repo_id: str, key: str, now: dt.dateti
     return f"{_build_folder(cfg, repo_id)}/{key}-{stamp}.tar.gz"
 
 
-def _log_build(cfg: ColabConfig, row: dict[str, Any]) -> None:
-    path = pool_dir(cfg) / "build.jsonl"
+def _append_pool_log(path: Path, row: dict[str, Any]) -> None:
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
         with path.open("a", encoding="utf-8") as fh:
             fh.write(json.dumps(row, sort_keys=True) + "\n")
     except OSError:
         pass
+
+
+def _log_build(cfg: ColabConfig, row: dict[str, Any]) -> None:
+    _append_pool_log(pool_dir(cfg) / "build.jsonl", row)
+
+
+def record_fallback(cfg: ColabConfig, command: str, reason: str) -> None:
+    _append_pool_log(pool_dir(cfg) / "events.jsonl", {
+        "at": utc_now_iso(), "event": "fallback", "command": command, "reason": reason,
+    })
 
 
 def _pin_key(repo_root: str | None) -> str:
@@ -1407,13 +1672,7 @@ def _decide(cfg: ColabConfig, action: str, reason: str, **extra: Any) -> dict[st
         "reason": redact_url_queries(reason)[:500],
         **extra,
     }
-    path = pool_dir(cfg) / "decisions.jsonl"
-    try:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        with path.open("a", encoding="utf-8") as fh:
-            fh.write(json.dumps(row, sort_keys=True) + "\n")
-    except OSError:
-        pass
+    _append_pool_log(pool_dir(cfg) / "decisions.jsonl", row)
     return row
 
 
@@ -1440,7 +1699,8 @@ def _provision_boot(cfg: ColabConfig, cli: ColabCLI, rec: dict[str, Any]) -> Non
         rec["boot_seconds"] = round(time.monotonic() - started, 1)
         notes.append(f"{rec['id']} is up in {rec['boot_seconds']:.0f} s")
     except Exception as exc:
-        rec.update(state="stopping", note=f"provisioning failed: {redact_url_queries(str(exc))[:300]}")
+        detail = " ".join(redact_url_queries(str(exc)).split())[:300]
+        rec.update(state="stopping", note=f"provisioning failed: {detail}", error_at=utc_now_iso())
         notes.append(f"{rec['id']} {rec['note']}")
     _atomic_write_json(pool_dir(cfg) / f"{rec['id']}.boot.json", {"record": rec, "notes": notes})
 
@@ -1526,9 +1786,21 @@ def _boot_session(
             save_state(cfg, state)
             return False, usage
         state["sessions"][session_id] = rec
-        if res.returncode:
-            detail = f"could not provision a runtime: {cli_detail(res, 200)}"
-            rec.update(state="stopping" if res.timed_out else "down", note=detail)
+        # 'colab new' saves the named session before printing its final READY
+        # line. The tick's shared deadline can expire as the CLI exits. In
+        # that case continue normal provisioning, never start a second runtime.
+        ready = any(stream.rstrip().splitlines()[-1:] == ["[colab] Session READY."]
+                    for stream in (res.stdout, res.stderr))
+        if res.returncode and not (ready and (res.timed_out or _alive(cli, session_id) is True)):
+            message = " ".join(cli_detail(res, 200).split())
+            message = message.removeprefix(f"[colab] Creating session '{session_id}'...").strip()
+            if res.timed_out:
+                message = "timed out" + (f" ({message})" if message else "")
+            elif ready:
+                message = "could not confirm session after READY"
+            message = message or f"exit {res.returncode}"
+            detail = f"could not provision a runtime: {message}"
+            rec.update(state="stopping" if res.timed_out else "down", note=detail, error_at=utc_now_iso())
             notes.append(f"{session_id} not started: {detail}")
             save_state(cfg, state)
             return False, usage
@@ -1913,6 +2185,10 @@ def pool_tick(
     sweep_deadline = time.monotonic() + SWEEP_S
     now = now or _utcnow()
     today = sample_pool_hours(cfg, now=now)
+    events = pool_dir(cfg) / "events.jsonl"
+    if not events.exists():
+        # Distinguish a quiet day from a day before fallback logging existed.
+        _append_pool_log(events, {"at": now.isoformat(), "event": "tracking"})
     if routing_rows is None:
         routing_rows = _read_jsonl(routing_log)
     if jobs is None:
@@ -2084,6 +2360,11 @@ def pool_tick(
         cfg, cli, state, usage=usage, now=now, check_ease_idle=False,
         archive_deadline=archive_deadline, retry_stops=False,
     ))
+    for rec in state["sessions"].values():
+        error_at = _provision_error_time(rec)
+        if rec.get("state") == "down" and error_at and error_at < now.replace(microsecond=0):
+            rec.pop("note", None)
+            rec.pop("error_at", None)
     save_state(cfg, state)
     live = _live_sessions(state)
     free = [
