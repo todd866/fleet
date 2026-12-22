@@ -53,6 +53,7 @@ def collect(config, *, here, now, state=None, run=None, home=None, gather=None, 
     merged["upstream"] = _upstream(home)
     from fleet.ai_usage import read_summary
     merged["ai_usage"] = read_summary(home)
+    merged["utilization"] = _read_json(home/".local/state/mac-sync/fleet-morning/utilization.json")
     merged.update(_hub_context(home, config))
     merged["job_reviews"] = job_reviews(
         Path(config.get("registry") or Path(home) / ".local/state/mac-sync/registry"))

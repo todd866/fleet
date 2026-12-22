@@ -45,7 +45,9 @@ hub-attach` reads ~/.config/fleet/home-mirror-hub.json:
   {"image": "<drive>/laptop-home.sparsebundle", "volname": "Laptop-Home", "size": "1300g",
    "password_cmd": "a command that prints the image password"}
 and attaches the image, creating it (APFS, AES-256) on first use. The password goes from
-`password_cmd` to hdiutil on stdin; it is never printed or written.
+`password_cmd` to hdiutil on stdin; it is never printed or written. After an unclean stop macOS checks
+the image first, which can take many minutes on a busy drive. hub-attach waits "attach_wait_s"
+(default 600), then leaves the attach running for the next run to use.
 """
 import argparse
 import fcntl
@@ -422,7 +424,10 @@ def rsync_args(cfg, exclude_file, stamp, dry=False, verify=False, sources=None):
     keep = dataless_filter(exclude_file)
     # Hide retired data and temporary builds from the sender. Explicit receiver
     # protection also keeps earlier mirror copies safe under --delete-excluded.
-    transient = ("/.agent-bin/", "/Projects/*/.worktrees/**/.lake.seeding/",
+    # The tutor CI tests intentionally create unreadable mock files here.
+    # Keep normal agent history and the rest of each CI run in scope.
+    transient = ("/.agent-bin/", "/.local/state/*-local-ci/runs/*-local-ci-*/tmp/agent-files-*/",
+                 "/Projects/*/.worktrees/**/.lake.seeding/",
                  "/Projects/*/.worktrees/**/.next/cache/")
     args = [RSYNC, "-aHX", "--delete", "--delete-excluded", "--partial", "--stats",
             "--backup", f"--backup-dir={dest}-versions/{stamp}",
@@ -832,7 +837,38 @@ def passes(cfg, status, sets, previous, save, now, force, dry, full):
     return status
 
 
-def hub_attach(path=None, run=subprocess.run, ismount=os.path.ismount, exists=os.path.exists, stdin=None):
+def attach_running(image, run=subprocess.run):
+    """The pid of an `hdiutil attach` of this image that is still working, else None."""
+    listed = run(["/bin/ps", "-axo", "pid=,command="], capture_output=True, timeout=30).stdout or b""
+    for line in listed.decode(errors="replace").splitlines():
+        pid, _, command = line.strip().partition(" ")
+        if command.startswith("/usr/bin/hdiutil attach ") and command.endswith(" " + image):
+            return int(pid)
+    return None
+
+
+def start_attach(image, password, wait_s, log):
+    """Attach the image and wait up to wait_s. Returns (exit code, error text), or (None, "") while it still works.
+    It is never killed: ending hdiutil part-way leaves its diskimages-helper holding the image, and every later
+    attach then fails with "Resource temporarily unavailable". So it has its own session, and a file for its output."""
+    log.parent.mkdir(parents=True, exist_ok=True)
+    with open(log, "wb") as out:
+        proc = subprocess.Popen(["/usr/bin/hdiutil", "attach", "-nobrowse", "-stdinpass", image],
+                                stdin=subprocess.PIPE, stdout=out, stderr=out, start_new_session=True)
+    try:
+        proc.stdin.write(password)
+        proc.stdin.close()
+    except BrokenPipeError:
+        pass  # it ended before reading the password; its exit code and log say why
+    try:
+        code = proc.wait(timeout=wait_s)
+    except subprocess.TimeoutExpired:
+        return None, ""
+    return code, log.read_text(errors="replace")[-200:]
+
+
+def hub_attach(path=None, run=subprocess.run, ismount=os.path.ismount, exists=os.path.exists, stdin=None,
+               attach=start_attach):
     """On the hub: make sure the encrypted image is attached. Exit 0 when its volume is mounted.
     The password comes from stdin when the caller pipes one (a laptop sends its own keychain's value: the hub's
     keychain is locked to ssh sessions), else from password_cmd."""
@@ -840,6 +876,10 @@ def hub_attach(path=None, run=subprocess.run, ismount=os.path.ismount, exists=os
     mount = os.path.join(cfg.get("volumes_root", "/Volumes"), cfg["volname"])
     if ismount(mount):
         return 0
+    busy = attach_running(cfg["image"], run)
+    if busy:
+        print(f"hub-attach: an earlier attach is still working (pid {busy}); not starting another", file=sys.stderr)
+        return 1
     if stdin is None:
         stdin = b"" if sys.stdin is None or sys.stdin.isatty() else sys.stdin.buffer.read()
     password = stdin.rstrip(b"\n")
@@ -866,10 +906,14 @@ def hub_attach(path=None, run=subprocess.run, ismount=os.path.ismount, exists=os
         if made.returncode != 0:
             print(f"hub-attach: create failed: {(made.stderr or b'').decode(errors='replace')[-200:]}", file=sys.stderr)
             return 1
-    done = run(["/usr/bin/hdiutil", "attach", "-nobrowse", "-stdinpass", image],
-               input=password, capture_output=True, timeout=300)
-    if done.returncode != 0 or not ismount(mount):
-        print(f"hub-attach: attach failed: {(done.stderr or b'').decode(errors='replace')[-200:]}", file=sys.stderr)
+    wait_s = float(cfg.get("attach_wait_s", 600))
+    code, why = attach(image, password, wait_s, HOME / ".local/state/home-mirror/hub-attach.log")
+    if code is None:
+        print(f"hub-attach: still attaching after {wait_s:.0f} s (macOS checks the image after an unclean stop); "
+              "left running, the next run will use it", file=sys.stderr)
+        return 1
+    if code != 0 or not ismount(mount):
+        print(f"hub-attach: attach failed: {why}", file=sys.stderr)
         return 1
     return 0
 

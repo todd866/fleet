@@ -165,6 +165,11 @@ def staging_dir() -> Path:
 
 def sign_and_install(src: Path, tool: str, cfg: dict, identity: str, allow_adhoc: bool) -> int:
     dest = cfg["install_dir"] / tool
+    if dest.is_symlink() and dest.resolve().name == "box-entry":
+        # The name belongs to the launcher, which runs the binary from native/. Replacing the link here
+        # would switch off worker routing on every Mac.
+        dest = cfg["install_dir"] / "native" / tool
+        dest.parent.mkdir(exist_ok=True)
     before = designated_requirement(dest) if dest.exists() else ""
     tmp = staging_dir() / f"{tool}.{os.getpid()}"
     shutil.copy2(src, tmp)

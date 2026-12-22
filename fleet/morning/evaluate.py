@@ -63,6 +63,7 @@ def evaluate(snapshot, config, now):
     rows.extend(_colab(snapshot.get("colab"), config, now))
     rows.extend(_capacity(snapshot.get("capacity"), config, now, tz))
     rows.extend(_ai_usage(snapshot.get("ai_usage"), now))
+    rows.extend(_utilization(snapshot.get("utilization"), now))
     rows.extend(_agents(snapshot.get("board"), now))
     rows.extend(_projects(snapshot.get("projects") or [], _reported_jobs(snapshot.get("hosts") or {}), prefixes))
     # One map of copies, not two. When a Mac has a current data map, its data:map row (and map.md) is the
@@ -2419,3 +2420,33 @@ def _ai_usage(summary, now):
             rows.append(_row("api-grant:"+str(grant.get("id","unknown")), "warn" if days<=7 else "pass", "capacity", "API credit "+str(grant.get("provider") or "unconfirmed"), "balance unverified" if grant.get("balance") is None else str(grant["balance"])+" "+str(grant.get("currency") or ""), "expires "+grant["expires_on"], "Optional API grant, separate from subscription allowance and token usage; no balance inferred from expiry."))
         except (KeyError,ValueError,TypeError):continue
     return rows
+
+def _utilization(data, now):
+    """Show matched utilization only when there is enough common coverage."""
+    if not data:
+        return []
+    try:
+        r = data['windows']['1']
+        w, m = r['worker'], r['mac']
+        age = now - data['asof']
+        if age > 48 * 3600:
+            return [_row('compute:history', 'warn', 'compute', 'Usage history',
+                         f'{age/3600:.0f} h old', 'last sync', 'Check the laptop collector and worker timer.')]
+        covered = r['shared']/3600
+        paired = (f"{w['paired']:.1f}% vs {m['paired']:.1f}%" if covered >= 1 else "collecting")
+        activity = []
+        if w.get('covered') and 'low' in w:
+            activity.append(_row('compute:worker-time','info','compute','Hetzner CPU',
+                                 f"{w['cpu']:.1f}% avg · {w['covered']/3600:.1f} h observed",
+                                 f"{w['low']/3600:.1f} h below 10% · {w['hot']/3600:.1f} h at 80%+",
+                                 'Recorded intervals in the last 24 hours.'))
+        return activity + [_row('compute:history', 'info', 'compute', 'Hetzner vs laptop',
+                     paired, f"{covered:.1f} h matched · {age/3600:.1f} h ago",
+                     'CPU over common intervals in the last 24 hours.'),
+                _row('compute:offloads', 'info', 'compute', 'Jobs ended · server vs laptop',
+                     f"{w['jobs']:,} vs {m['jobs']:,}",
+                     f"{r['routed']} auto offloads · {m['wait_min']/60:.1f} h laptop queue",
+                     'Overlapping job waits add together.')]
+    except (KeyError, TypeError, ValueError):
+        return [_row('compute:history','warn','compute','Usage history','unreadable',
+                     'snapshot','Check the utilization summary.')]

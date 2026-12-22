@@ -495,7 +495,7 @@ class TestDryRunAndLifecycle(unittest.TestCase):
             src.mkdir()
             (src / "sim.py").write_text("print('step')\n")
             state = root / "state"
-            cfg = ColabConfig(state_dir=state, balance_floor_cu=600.0, daily_budget_cu=100.0)
+            cfg = ColabConfig(state_dir=state, balance_floor_cu=600.0, daily_budget_cu=100.0, max_runtimes=1)
             fake = FakeColabCLI(balances=[2400.0, 2399.9, 2399.9, 2399.85])
             # First watch drops and status reports session gone; second watch (after auto-resume) finishes.
             fake.watch_responses = [
@@ -1189,6 +1189,31 @@ class TestColabJobScope(unittest.TestCase):
         self.assertEqual((job / "out.jsonl").read_bytes(), b"{}\n")
         self.assertEqual(conflicts, ["runs/last.json.colab"])
 
+    def test_seed_snapshot_job(self) -> None:
+        from fleet.colab_auto import prepare_auto_bundle
+
+        # hel-job runs batch jobs in ~/remote-run/seed/<project>: snapshots without git history.
+        seed = self.home / "remote-run" / "seed" / "proj-abc123"
+        seed.mkdir(parents=True)
+        _write(seed, "run.py", "print(1)\n")
+        _write(seed, "node_modules/x.js", "x\n")
+        ok, why, _ = self._classify(["python3", "run.py"], seed)
+        self.assertTrue(ok, why)
+        bundle = prepare_auto_bundle(seed, self.cfg, command=["python3", "run.py"], home=self.home)
+        try:
+            self.assertEqual((bundle.kind, bundle.files), ("state", ["run.py"]))
+        finally:
+            bundle.cleanup()
+        # Deeper than a direct child is not a job root.
+        (seed / "sub").mkdir()
+        ok, why, _ = self._classify(["python3", "run.py"], seed / "sub")
+        self.assertFalse(ok)
+        # A stray credential stops the job, as for a state directory.
+        _write(seed, ".env", "TOKEN=x\n")
+        ok, why, _ = self._classify(["python3", "run.py"], seed)
+        self.assertFalse(ok)
+        self.assertIn("secret", why)
+
     def test_state_directory_refusals(self) -> None:
         from fleet.colab_auto import prepare_auto_bundle
 
@@ -1433,6 +1458,21 @@ class TestColabJobScope(unittest.TestCase):
         self.assertTrue(row["colab_ok"])
         self.assertIn("explicit opt-in", row["auto_reason"])
         self.assertIn("explicit opt-in", out["auto_reason"])
+        self.assertFalse(row["auto_eligible"])
+        self.assertIn("macOS-only", row["auto_reason"])
+
+        # An opted-in, guarded Lean command can use the same spare VM as
+        # the identical automatic command, but only with the switch on.
+        for config, expected in ((on, True), (off, False)):
+            _, row = run("--config", str(config), "--colab-ok", "--", "lake", "build", "Demo")
+            self.assertTrue(row["colab_ok"])
+            self.assertEqual(row["auto_eligible"], expected)
+            self.assertIn("explicit opt-in", row["auto_reason"])
+        outside = self.base / "outside.lean"
+        outside.write_text("#check Nat\n")
+        _, row = run("--config", str(on), "--colab-ok", "--", "lean", str(outside))
+        self.assertFalse(row["auto_eligible"])
+
 
         _, row = run("--config", str(off), "--", "python3", "main.py")
         self.assertIn("disabled in colab.toml", row["auto_reason"])
@@ -1747,6 +1787,7 @@ class TestColabAutoBundleAndReturn(unittest.TestCase):
             REMOTE_AUTO_LAUNCH_TEMPLATE,
             REMOTE_AUTO_SUPERVISOR_SRC,
             REMOTE_AUTO_WATCH_TEMPLATE,
+            format_remote_auto_watch,
             pack_return_code,
         )
 
@@ -1757,8 +1798,19 @@ class TestColabAutoBundleAndReturn(unittest.TestCase):
             "exec",
         )
         compile(
-            REMOTE_AUTO_WATCH_TEMPLATE.format(poll_s=2, sentinel=AUTO_EXIT_SENTINEL, out_dir="/content/out"),
+            format_remote_auto_watch(poll_s=2, out_dir="/content/out", watch_token="abc123"),
             "<auto_watch>",
+            "exec",
+        )
+        compile(
+            REMOTE_AUTO_WATCH_TEMPLATE.format(
+                poll_s=2,
+                slice_s=30,
+                sentinel=AUTO_EXIT_SENTINEL,
+                out_dir="/content/out",
+                watch_token="abc123",
+            ),
+            "<auto_watch_raw>",
             "exec",
         )
         compile(
@@ -1889,6 +1941,131 @@ sys.exit(0)
                 timeout=30,
             )
             self.assertEqual(r3.returncode, 76, r3.stderr)
+
+    def test_colab_run_auto_fresh_runtime_high_mem(self) -> None:
+        """One-shot automatic CPU runtimes match the pool memory class unless overridden."""
+        repo_root = Path(__file__).resolve().parent.parent
+        fake_colab_src = '''#!/opt/homebrew/opt/python@3.15/bin/python3.15
+import io, os, sys, tarfile
+args = sys.argv[1:]
+with open(os.environ["COLAB_CALLS_LOG"], "a", encoding="utf-8") as fh:
+    fh.write(" ".join(args) + "\\n")
+if len(args) >= 2 and args[0] == "--auth":
+    args = args[2:]
+sub = args[0] if args else ""
+if sub == "usage":
+    print("Current balance: 1500.00 compute units\\nUsage rate: 0.08/hr\\nActive assignments: 0")
+elif sub == "new":
+    print("created")
+elif sub == "upload":
+    print("uploaded")
+elif sub == "exec":
+    f_idx = args.index("-f")
+    code = open(args[f_idx + 1], encoding="utf-8").read()
+    if "__COLAB_AUTO_EXIT_CODE__=" in code and "POLL_S =" in code:
+        print(f"__COLAB_AUTO_EXIT_CODE__={os.environ.get('FAKE_JOB_RC', '0')}")
+    elif "RETURN_PACKED" in code:
+        print("RETURN_PACKED count=0 bytes=0")
+    else:
+        print("started pid=999 gpu=0")
+elif sub == "download":
+    dest = args[-1]
+    with tarfile.open(dest, "w:gz"):
+        pass
+    print("downloaded")
+elif sub == "stop":
+    print("stopped")
+sys.exit(0)
+'''
+
+        def _run_case(
+            *,
+            toml_body: str = "",
+            pool_high_mem: bool = True,
+            cli_args: list[str] | None = None,
+            expect_high_mem: bool,
+        ) -> None:
+            if cli_args is None:
+                cli_args = []
+            from fleet.colab_pool import WARM_THREADS
+
+            with tempfile.TemporaryDirectory() as td:
+                root = Path(td)
+                home = root / "home"
+                home.mkdir()
+                state = root / "state"
+                work = root / "proj"
+                _init_git_repo(work)
+                (work / "sim.py").write_text("print('hi')\n")
+                subprocess.run(["git", "-C", str(work), "add", "sim.py"], check=True)
+                subprocess.run(["git", "-C", str(work), "commit", "-q", "-m", "init"], check=True)
+
+                fake_bin = root / "bin"
+                fake_bin.mkdir()
+                calls_log = root / "colab_calls.txt"
+                fake_colab = fake_bin / "colab"
+                fake_colab.write_text(fake_colab_src)
+                os.chmod(fake_colab, 0o755)
+
+                cfg_path = root / "colab.toml"
+                cfg_path.write_text(
+                    f'[colab]\nstate_dir = "{state}"\n[pool]\nmax_size = 0\nhigh_mem = {str(pool_high_mem).lower()}\n'
+                    f"[auto]\nenabled = true\n{toml_body}"
+                )
+
+                env = dict(
+                    os.environ,
+                    HOME=str(home),
+                    PATH=f"{fake_bin}:{os.environ.get('PATH', '')}",
+                    COLAB_RUN_STATE_DIR=str(state),
+                    COLAB_CLI=str(fake_colab),
+                    COLAB_RUN_CONFIG=str(cfg_path),
+                    COLAB_CALLS_LOG=str(calls_log),
+                )
+                env.pop("HEAVY_SLOT_LOCAL", None)
+                env.pop("REMOTE_RUN", None)
+
+                cmd = [str(repo_root / "bin/colab-run"), "auto", *cli_args, "--", "python3", "sim.py"]
+                proc = subprocess.run(
+                    cmd,
+                    cwd=work,
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                    timeout=30,
+                )
+                self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+
+                new_lines = [ln for ln in calls_log.read_text().splitlines() if "new -s" in ln]
+                self.assertEqual(len(new_lines), 1, calls_log.read_text())
+                has_cli_high_mem = "--high-mem" in new_lines[0].split()
+                self.assertEqual(has_cli_high_mem, expect_high_mem, new_lines[0])
+
+                manifest_paths = list(state.glob("*/manifest.json"))
+                self.assertEqual(len(manifest_paths), 1)
+                manifest = json.loads(manifest_paths[0].read_text())
+                self.assertTrue(manifest.get("auto"))
+                self.assertEqual(manifest.get("high_mem"), expect_high_mem)
+
+                for thread in list(WARM_THREADS):
+                    thread.join(timeout=30)
+                WARM_THREADS.clear()
+
+        with self.subTest("default_cpu_matches_pool_high_mem"):
+            _run_case(toml_body="", cli_args=[], expect_high_mem=True)
+
+        with self.subTest("auto_high_mem_false"):
+            _run_case(toml_body="high_mem = false\n", cli_args=[], expect_high_mem=False)
+
+        with self.subTest("explicit_cli_high_mem"):
+            _run_case(pool_high_mem=False, cli_args=["--high-mem"], expect_high_mem=True)
+
+        with self.subTest("gpu_auto_unchanged"):
+            _run_case(
+                toml_body='[budget]\nallowed_gpus = ["CPU", "T4"]\n',
+                cli_args=["--gpu", "T4"],
+                expect_high_mem=False,
+            )
 
 
 class TestEstMinAndAvailabilityGuardrails(unittest.TestCase):
@@ -2390,7 +2567,7 @@ sys.exit(0)
             root = Path(td)
             src = self._make_source(root)
             state = root / "state"
-            cfg = ColabConfig(state_dir=state, balance_floor_cu=600.0, daily_budget_cu=100.0)
+            cfg = ColabConfig(state_dir=state, balance_floor_cu=600.0, daily_budget_cu=100.0, max_runtimes=3)
             now_ep = _time.time()
 
             class ProbeCLI(FakeColabCLI):
@@ -3226,6 +3403,25 @@ class TestColabPace(unittest.TestCase):
         rows = [row(4, 500.0), row(3.2, 480.0), row(3.0, 470.0), row(2.0, 440.0), row(1.0, 2470.0), row(0, 2440.0)]
         self.assertEqual(balance_burn_per_day(rows, now), (20.0, 3.0))
 
+    def test_account_forecast_counts_overlapping_debits_once(self) -> None:
+        now = dt.datetime(2026, 12, 16, 4, tzinfo=UTC)
+        with tempfile.TemporaryDirectory() as td:
+            _, cfg = _pace_cfg(td, refill_day=5)
+            def report(start, end, age=0):
+                rows = [{"at": (now - dt.timedelta(hours=h)).isoformat(), "balance_cu": b}
+                        for h, b in ((72, start), (age, end))]
+                return compute_pace(cfg, now=now, ledger_rows=_spend(now, 60.0),
+                                    balance_rows=rows, refills=[], persist=False)
+            pace = report(2260, 2200)
+            self.assertEqual(60.0, pace.actual_cu_per_day)
+            self.assertEqual(20.0, pace.balance_cu_per_day)
+            self.assertEqual(80.0, pace.as_dict()["account_days_to_floor"])
+            self.assertIn("80 days", format_pace(pace))
+            self.assertIn("overlapping jobs", format_pace(pace))
+            self.assertIsNone(report(2200, 2200).account_days_to_floor)
+            self.assertIsNone(report(2260, 2200, age=2).account_days_to_floor)
+            self.assertEqual(0.0, report(605, 599).account_days_to_floor)
+
     def test_pace_target_actual_and_state(self) -> None:
         now = dt.datetime(2026, 12, 11, 12, tzinfo=UTC)
         with tempfile.TemporaryDirectory() as td:
@@ -3331,7 +3527,7 @@ class TestColabPace(unittest.TestCase):
                 pace = assumed.__class__(**{**assumed.as_dict(), "state": state, "push_hours": 53.0, "shortfall_cu": 1700.0})
                 out = format_pace(pace, gpu)
                 self.assertEqual("GPU work" in out, shows)
-        self.assertIn("PUSH for 53 h: about 1700 CU will be left at the refill.", format_pace(assumed.__class__(**{**assumed.as_dict(), "push_hours": 53.0, "shortfall_cu": 1700.0}), gpu))
+        self.assertIn("the projected surplus above the end floor is 1700 CU.", format_pace(assumed.__class__(**{**assumed.as_dict(), "push_hours": 53.0, "shortfall_cu": 1700.0}), gpu))
         self.assertIn("400 h on L4 (ledger), 141.7 h on A100 (estimate)", format_pace(assumed.__class__(**{**assumed.as_dict(), "push_hours": 53.0, "shortfall_cu": 1700.0}), gpu))
         self.assertIn("GPU is opt-in only", format_pace(assumed.__class__(**{**assumed.as_dict(), "push_hours": 53.0, "shortfall_cu": 1700.0}), gpu))
         self.assertIn("unknown", format_pace(compute_pace(nowhere, persist=False)))

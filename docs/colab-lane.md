@@ -8,13 +8,13 @@ Fleet can route self-contained compute jobs (Rust/Lean/Python/Node/Julia/R/make 
 |---|---|
 | `colab-run usage [--json] [--log]` | Print live Colab compute-unit balance, hourly burn rate, active assignments, and UTC daily budget remaining. Every call appends the reading to `balance.jsonl` (below); `--log` says where, and is the path for a scheduled check that has no launchd job of its own. |
 | `colab-run pace [--json] [--pool-row]` | Is the credit pool on track to run dry at the refill? Prints balance, refill date (or assumed), target CU/day, actual CU/day over the last 3 days, and `PUSH`, `ON PACE` or `EASE`; then the warm pool (sessions up and free, CU per pool-hour). `--pool-row` prints the Colab row for a token-pool pacer. |
-| `colab-run pool up\|status\|down\|tick [--size N] [--json]` | Warm sessions: `up` keeps N (default and at most 2, leaving a session slot for one-off jobs), `status` is a heartbeat, `down` stops them, `tick` brings the pool up around demand. See "Warm pool". |
+| `colab-run pool up\|status\|down\|tick [--size N] [--json]` | Warm sessions: `up` keeps N (default and at most 2), `status` is a heartbeat, `down` stops them, `tick` brings the pool up around demand. See "Warm pool". |
 | `colab-run pool report [--days N] [--json]` | Read local warm-pool usage for the last N UTC days including today (default 7). No Colab calls or state changes. |
 | `colab-run predict [--json] -- <cmd...>` | The command's signature and its predicted duration and peak memory from `heavy-slot`'s history. Starts nothing. |
 | `colab-run eligible [--json] -- <cmd...>` | Classify whether `<cmd>` from the current directory is eligible for automatic Colab routing (`exit 0` eligible, `exit 1` local-only). |
 | `colab-run auto [--gpu X] [--pull PATH]... -- <cmd...>` | Automatically bundle the job's scope, bootstrap toolchains, run `<cmd>` on Colab, stream output, sync new/changed non-build files back, and stop the session. |
 | `colab-run run --allow <path>... -- <cmd...>` | Submit a job, stream unbuffered logs + 5-min liveness heartbeats (auto-resuming on disconnect via Drive checkpoints), fetch outputs to `~/.local/state/colab-runs/<job>/out/`, and stop the runtime. |
-| `colab-run submit --allow <path>... -- <cmd...>` | Submit and start a job without blocking (`start` is an alias). |
+| `colab-run submit --allow <path>... -- <cmd...>` | Return after admission and launch (`start` is an alias). |
 | `colab-run watch <job> [--heartbeat S]` | Attach to a running job, stream unbuffered log lines, emit a liveness heartbeat every 5 min (default `300s`) even when quiet, and auto-resume if the runtime drops. |
 | `colab-run status <job> [--timeout S] [--json]` | Print remote process state, checkpoint count, log tail, GPU utilisation, and balance/CU spend under a hard deadline (default `30s`; prints partial data + `status timed out` and exits nonzero on timeout). |
 | `colab-run ps [--timeout S] [--json]` | List every live Colab session (job name, GPU, elapsed, CU spent, `alive/progressing` state) in one fast parallel table under a hard deadline (default `30s`). |
@@ -37,6 +37,26 @@ colab-run run --dry-run --dir ./sim --allow sweep.py --allow lib/ -- python swee
 
 `offload-target --dry-run --colab-ok` prints where a job would route right now without writing to the decision log.
 
+### Verify a Lean branch
+
+`colab-lean-verify [--dry-run] REPO BRANCH MODULE...` builds each named module and prints
+the axiom counts for its public theorems and lemmas. For example, run
+`bin/colab-lean-verify ../proofs main Unification.K41FromLedger` from Fleet for a
+repository with the `lean/mathlib/Unification` layout.
+Only committed files under `lean/mathlib` at that ref enter the guarded upload.
+`--dry-run` prints the file list and remote Python script offline.
+
+The verifier uses `colab-run run --prefer-pool --wait-timeout 2400` with a 1 CU estimate.
+It queues for up to 40 minutes by default. Pass `--pool-fallback dedicated` to the
+verifier to allow a separate CPU runtime when the pool is busy. Each job uses the ref's `lean-toolchain` and runs `lake exe cache get`
+on a cold cache. A warm session keeps elan and packages keyed by toolchain and manifest.
+Build and audit results stream to the terminal. If the stream drops, the verifier checks
+the job manifest and remote status with up to 30 seconds between checks, then prints
+any missed output from `run.log`. It waits up to 40 minutes after launch. If it cannot
+confirm an exit by then, it returns nonzero and leaves the session alone. The printed
+job ID works with `colab-run status`. Any failed module makes the command exit nonzero.
+Only `propext`, `Classical.choice` and `Quot.sound` are accepted.
+
 ### Inputs and runtime options
 
 - **Source:** `--dir PATH` (default: current working directory) OR `--git-ref REF [--repo PATH]` (exports tracked files at `REF` via `git archive`, never untracked files).
@@ -45,6 +65,38 @@ colab-run run --dry-run --dir ./sim --allow sweep.py --allow lib/ -- python swee
 - **Accelerator:** defaults strictly to **`CPU`**. A GPU runtime is never provisioned unless the job explicitly passes `--gpu T4|L4|G4|A100|H100` (and optional `--high-mem`).
 - **Authentication:** delegates exclusively to `colab --auth adc` (configurable via `colab.toml`). Fleet never copies, logs, or prints OAuth tokens or credential files.
 - **No browser, ever (owner, 11 Dec 2026).** Every new runtime asks for Google Drive consent, and the colab CLI would open a login page and wait at the terminal. `ColabCLI.run` sets `BROWSER=false`, closes stdin and detaches from the terminal; `drivemount` turns a consent request into exit 78. A job whose Drive was only auto-enabled (`--est-cu >= 5`) carries on with local checkpoints; an explicit `--drive` fails with the reason. For unattended work pass `--no-drive` and write results to `$COLAB_RUN_OUT`.
+
+## Concurrency and admission
+
+Set `max_runtimes` in the `[budget]` section of `~/.config/fleet/colab.toml`. The default
+is 2. Every pool and dedicated launch shares that limit. Fleet counts warm sessions
+(including boots and pending stops), running dedicated jobs, and in-flight launches.
+A job using a warm session counts once. Reusing it needs no additional slot.
+
+Use `colab-run run --prefer-pool` to queue for a warm CPU session. The oldest waiting
+process claims the next free session. If there is room under both limits, it starts
+one more pool session. `colab-run pool status` shows the queue length (`queued` in
+JSON). The pool tick includes busy sessions and live waiters in demand, up to the
+pool cap. Extra sessions retire under the usual idle rules. No caller lock is needed.
+
+With `--prefer-pool --pool-fallback dedicated`, a job that cannot take a warm session
+immediately can start a dedicated runtime, subject to the same admission limit.
+Plain `run` requests a dedicated runtime. `submit`, `start` and `auto` keep their
+opportunistic use of free warm sessions.
+
+`--wait-timeout SECONDS` bounds admission for `run`, `submit`, `start`, `auto`, `resume`
+and `pool up` (default 300 seconds). For `run`, an explicit timeout also bounds a
+separate wait for exit after launch. A full local allocation waits for capacity.
+If Google refuses a new allocation, Fleet retries with exponential backoff and
+jitter until the admission deadline. A warm session can still serve a waiter during
+backoff. Scheduled ticks defer blocked starts to a later pass.
+
+Coordination is local to the account's state directory (default
+`~/.local/state/colab-runs`). Processes sharing it use `pool/tick.lock` for admission,
+`pool/queue/` for FIFO tickets and `pool/allocating/` for pending dedicated launches.
+Dead processes lose their tickets. Other machines and browser sessions can use
+Google capacity outside this count. The separate `[budget] max_active_sessions`
+guard still applies to reported active assignments.
 
 ## Visible liveness, fast inspection, and safe stop
 
@@ -261,7 +313,7 @@ colab-run pool down            # stop them and record what each spent
 colab-run pool tick            # one idempotent pass: demand now, the hour-of-week profile, up / down / recycle
 ```
 
-- **Session.** A high-memory CPU runtime named `pool-N`. The pool never holds every Colab session slot (at most 2, and one less than `[budget] max_active_sessions`), so one-off jobs always have one.
+- **Session.** A high-memory CPU runtime named `pool-N`. The cap is the smallest of 6, `[pool] max_size`, `[budget] max_runtimes` and one less than `[budget] max_active_sessions`. Dedicated jobs can wait when the pool fills the local limit.
 - **Toolchain cache** (`[pool] cache_repos`, `drive_cache_dir`). For each repository named in `colab.toml`, an archive in Google Drive (`MyDrive/colab-runs/pool-cache/<key>.tar.gz`) holds elan with the pinned Lean toolchains, Mathlib's built `.lake` (its packages after `lake exe cache get`), rust and a uv cache. The key is the content of the repository's `lean-toolchain`, `lake-manifest.json`, `rust-toolchain` and `uv.lock`, so a changed pin is a new archive and gets built the next time a session needs it. The first session builds an archive on Colab (it uploads what the repository pins against, bootstraps, and writes the archive to Drive); every session after that restores it in minutes. A job whose repository is not in the list still uses the pool; it bootstraps its own toolchain on the first job and the session keeps it.
 - **Without Drive.** If the non-interactive mount fails, the pool installs elan and the pinned Lean toolchain in the runtime. Mathlib projects run `lake exe cache get` before their first build. Later jobs reuse the checkout and its `.lake` while that runtime lives. Status shows “no Drive: builds kept in memory only” and JSON reports `drive: false`. Stopping or reclaiming the runtime discards those builds.
 - **Dispatch.** `colab-run auto` claims a free session for a CPU job inside a git worktree. It uploads only the files that changed since that session's last sync of the repository: the same scoped file set a one-shot job uploads, with the same private-data and secret rules, minus the files whose content the session already has (a file deleted or untracked since is removed there). It runs the command, streams the log, returns new and changed files through the same manifest diff, and removes what the job left outside the build directories, so the tree is as synced as it was. The session stays up. One job runs on a session at a time; when none is free the job takes the one-shot path.
@@ -376,3 +428,30 @@ If an optional daily maintenance timer (for example, auditing stale sessions or 
 ```tsv
 com.example.colab-lane-audit	primary	02:15Z refresh Colab usage cache and alert on orphaned sessions	fleet	2027-02-28
 ```
+
+### Overlapping jobs and explicit opt-in
+
+When two sessions overlap, both job manifests can include the same
+account debit. For example, two workers might report 1.07 and 1.01 CU
+while the balance across their combined interval fell by 1.21 CU.
+Use the balance log for an account forecast. Use the higher rate for
+routing and keep the separate daily guard. The JSON field
+`account_days_to_floor` holds today's reserve fixed and assumes no
+refills or expirations. A reading older than one hour or a flat balance above
+the reserve gives no forecast. The assumed refill date remains a guess
+until the account records a refill or a day is configured.
+
+An explicit `--colab-ok` or `HEAVY_SLOT_COLAB_OK=1` now also runs normal
+command and source eligibility checks when automatic routing is enabled.
+Passing those checks makes the job eligible for the spare-session and
+size rules. Explicit permission alone never enables those rules.
+For a routing check in a Lean checkout, run
+`offload-target --dry-run --json --colab-ok -- lake build MODULE`.
+Check `auto_eligible`, `target` and `triggers`. This submits no build.
+
+### Unattended browser policy
+
+The Python Colab CLI is launched with its own interpreter and browser opening
+disabled inside the child for both captured and streaming execution. A failing
+BROWSER command alone can fall through to the system default. A Drive consent
+request remains an explicit failure and does not grant access or open a tab.

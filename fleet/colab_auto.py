@@ -16,19 +16,21 @@ import os
 import posixpath
 from pathlib import Path
 import re
+import secrets
 import shlex
 import subprocess
 import sys
 import tarfile
 import tempfile
 import tomllib
-from typing import Any, Mapping, Sequence
+from typing import Any, Callable, Mapping, Sequence
 
 from fleet.colab import (
     ColabCLI,
     ColabConfig,
     ColabError,
     ColabUnavailableError,
+    DEFAULT_ADMISSION_TIMEOUT_S,
     DEFAULT_AUTO_POLL_INTERVAL_S,
     DEFAULT_GPU,
     UsageInfo,
@@ -75,7 +77,7 @@ from fleet.colab_guard import (
     record_usage,
 )
 from fleet.colab_pace import effective_floor_cu
-from fleet.colab_pool import Claim, PoolUnavailable, release
+from fleet.colab_pool import Claim, PoolUnavailable, dedicated_runtime, release
 
 def _is_dotgit_segment(seg: str) -> bool:
     """True if ``seg`` could name the repo's .git on this volume.
@@ -153,6 +155,94 @@ RETURN_EXCLUDE_DIRS = frozenset(
 )
 
 AUTO_EXIT_SENTINEL = "__COLAB_AUTO_EXIT_CODE__="
+AUTO_WATCH_MAC_SLICE_S = 900
+AUTO_WATCH_REMOTE_SLICE_MARGIN_S = 120
+AUTO_WATCH_REMOTE_SLICE_MIN_S = 30
+
+
+def remote_auto_watch_slice_s(mac_slice_s: int = AUTO_WATCH_MAC_SLICE_S) -> int:
+    """Remote kernel loop budget; ends before the Mac-side ``exec`` hard limit."""
+    return max(AUTO_WATCH_REMOTE_SLICE_MIN_S, int(mac_slice_s) - AUTO_WATCH_REMOTE_SLICE_MARGIN_S)
+
+
+def format_remote_auto_watch(
+    *,
+    poll_s: int,
+    out_dir: str,
+    watch_token: str,
+    mac_slice_s: int = AUTO_WATCH_MAC_SLICE_S,
+) -> str:
+    return REMOTE_AUTO_WATCH_TEMPLATE.format(
+        poll_s=max(1, int(poll_s)),
+        slice_s=remote_auto_watch_slice_s(mac_slice_s),
+        sentinel=AUTO_EXIT_SENTINEL,
+        out_dir=out_dir,
+        watch_token=watch_token,
+    )
+
+
+def stream_auto_watch(
+    cli: ColabCLI,
+    session: str,
+    *,
+    out_dir: str,
+    poll_interval_s: int,
+    out: Any,
+    err: Any,
+    mac_slice_s: int,
+    session_still_usable: Callable[[], bool],
+) -> tuple[bool, int | None, bool]:
+    """Stream automatic-job logs in bounded slices until the exit sentinel or session loss.
+
+    Returns ``(finished, exit_code, session_lost)``.
+    """
+
+    def _emit_line(chunk: str) -> None:
+        for line in chunk.splitlines(keepends=True):
+            if AUTO_EXIT_SENTINEL in line:
+                before = line.split(AUTO_EXIT_SENTINEL, 1)[0]
+                if before:
+                    out.write(before)
+                    out.flush()
+                continue
+            out.write(line)
+            out.flush()
+
+    finished = False
+    rc: int | None = None
+    session_lost = False
+    dead_checks = 0
+    while dead_checks < 3:
+        watch_token = secrets.token_hex(16)
+        watch_code = format_remote_auto_watch(
+            poll_s=poll_interval_s,
+            out_dir=out_dir,
+            watch_token=watch_token,
+            mac_slice_s=mac_slice_s,
+        )
+        res_w = cli.exec_code_stream(
+            session, watch_code, timeout=0, hard_timeout=mac_slice_s, on_stdout=_emit_line
+        )
+        if res_w.stderr:
+            from fleet.colab import redact_url_queries
+
+            print(redact_url_queries(res_w.stderr)[-500:], file=err, flush=True)
+        m_done = re.search(re.escape(AUTO_EXIT_SENTINEL) + r"(\S+)", res_w.stdout)
+        if m_done:
+            raw_rc = m_done.group(1)
+            rc = int(raw_rc) if raw_rc.lstrip("-").isdigit() else 1
+            finished = True
+            break
+        if "MISSING_PID" in res_w.stdout:
+            rc = 1
+            break
+        if session_still_usable():
+            dead_checks = 0
+            continue
+        dead_checks += 1
+        if dead_checks >= 3:
+            session_lost = True
+    return finished, rc, session_lost
 # Directories a pool session never empties between jobs: what makes it warm.
 POOL_KEEP_DIRS = frozenset({".venv", "venv", ".tox", ".cache", ".uv", ".lake", "target", "node_modules"})
 
@@ -461,6 +551,47 @@ def normalize_remote_command(cmd: Sequence[str]) -> list[str]:
     return out
 
 
+POOL_LAKE_ARTIFACT_CACHE_DIR = "/content/pool/lake-cache"
+ONE_SHOT_LAKE_ARTIFACT_CACHE_DIR = "/content/lake-cache"
+
+
+def is_development_lean_command(cmd: Sequence[str]) -> bool:
+    """True when the job command is itself a Lean build (first word ``lake`` or ``lean``)."""
+    if not cmd:
+        return False
+    return normalize_remote_command(cmd)[0] in ("lake", "lean")
+
+
+def lake_artifact_env_overrides(cmd: Sequence[str], cfg: ColabConfig, *, pool: bool) -> tuple[dict[str, str], bool]:
+    """Per-job Lake cache variables for the Colab supervisor. Returns ``(env, artifact_cache)``."""
+    use_cache = bool(cfg.lean_dev_artifact_cache and is_development_lean_command(cmd))
+    if use_cache:
+        return (
+            {
+                "LAKE_ARTIFACT_CACHE": "true",
+                "LAKE_CACHE_DIR": POOL_LAKE_ARTIFACT_CACHE_DIR if pool else ONE_SHOT_LAKE_ARTIFACT_CACHE_DIR,
+            },
+            True,
+        )
+    return {"LAKE_ARTIFACT_CACHE": "false"}, False
+
+
+def merge_lake_artifact_env(
+    base: Mapping[str, str], cmd: Sequence[str], cfg: ColabConfig, *, pool: bool,
+) -> tuple[dict[str, str], bool]:
+    """Merge Lake cache overrides into ``base``; non-development jobs clear ``LAKE_CACHE_DIR``."""
+    merged = dict(base)
+    overrides, use_cache = lake_artifact_env_overrides(cmd, cfg, pool=pool)
+    merged.update(overrides)
+    if not use_cache:
+        merged.pop("LAKE_CACHE_DIR", None)
+    return merged, use_cache
+
+
+def lake_cache_max_bytes(cfg: ColabConfig) -> int:
+    return max(0, int(cfg.lean_dev_artifact_cache_max_gb * (1024**3)))
+
+
 def _uses_mathlib(root: Path, lake_dir: str, included: set[str] | None) -> bool:
     for name in ("lake-manifest.json", "lakefile.toml", "lakefile.lean"):
         rel = Path(lake_dir) / name
@@ -676,6 +807,31 @@ env["COLAB_RUN_JOB"] = cfg["job_id"]
 env["COLAB_RUN_OUT"] = out_dir
 env["COLAB_RUN_GPU"] = "1" if cfg.get("has_gpu") else "0"
 
+def _lake_cache_bytes(path):
+    total = 0
+    for dirpath, _, filenames in os.walk(path):
+        for fn in filenames:
+            try:
+                total += os.path.getsize(os.path.join(dirpath, fn))
+            except OSError:
+                pass
+    return total
+
+
+def _enforce_lake_artifact_cache(env, cfg):
+    if env.get("LAKE_ARTIFACT_CACHE") == "true":
+        cache_dir = env.get("LAKE_CACHE_DIR")
+        max_b = int(cfg.get("lake_cache_max_bytes") or 0)
+        if cache_dir and max_b > 0 and os.path.isdir(cache_dir):
+            size = _lake_cache_bytes(cache_dir)
+            if size > max_b:
+                shutil.rmtree(cache_dir, ignore_errors=True)
+                print(f"[colab-auto] removed Lake artifact cache at {cache_dir} ({size} bytes > {max_b})", flush=True)
+        return
+    env["LAKE_ARTIFACT_CACHE"] = "false"
+    env.pop("LAKE_CACHE_DIR", None)
+
+
 def _apply_colab_env(env, cfg, out_dir):
     """Export interpreter overrides and write the rewrite trap. The script file is not edited.
 
@@ -685,6 +841,7 @@ def _apply_colab_env(env, cfg, out_dir):
     for key, value in (cfg.get("env_overrides") or {}).items():
         if isinstance(key, str) and key and isinstance(value, str):
             env[key] = value
+    _enforce_lake_artifact_cache(env, cfg)
     fix = cfg.get("interpreter_fix") or {}
     lines = ["_colab_interpreter_fix() {"]
     for name, path in fix.items():
@@ -810,12 +967,15 @@ print(f"started pid={{sup.pid}} gpu={{int(has_gpu)}}")
 REMOTE_AUTO_WATCH_TEMPLATE = r'''
 import os, sys, time
 POLL_S = {poll_s!r}
+SLICE_S = {slice_s!r}
 SENTINEL = {sentinel!r}
 OUT_DIR = {out_dir!r}
+WATCH_TOKEN = {watch_token!r}
 pid_path = os.path.join(OUT_DIR, "pid")
 log_path = os.path.join(OUT_DIR, "run.log")
 rc_path = os.path.join(OUT_DIR, "exit_code")
 off_path = os.path.join(OUT_DIR, ".watch_offset")
+token_path = os.path.join(OUT_DIR, ".watch_token")
 
 if not os.path.exists(pid_path):
     print("MISSING_PID", flush=True)
@@ -830,6 +990,15 @@ def alive(p):
         return state not in ("Z", "X")
     except OSError:
         return False
+
+def token_ok():
+    try:
+        return open(token_path, encoding="utf-8").read().strip() == WATCH_TOKEN
+    except OSError:
+        return False
+
+with open(token_path, "w", encoding="utf-8") as tf:
+    tf.write(WATCH_TOKEN)
 
 offset = 0
 if os.path.exists(off_path):
@@ -857,9 +1026,19 @@ def flush_new_log(off):
         of.write(str(size))
     return size, True
 
-while alive(pid):
+deadline = time.monotonic() + float(SLICE_S)
+while alive(pid) and time.monotonic() < deadline:
+    if not token_ok():
+        raise SystemExit(0)
     offset, _ = flush_new_log(offset)
     time.sleep(POLL_S)
+
+if not token_ok():
+    raise SystemExit(0)
+
+if alive(pid):
+    flush_new_log(offset)
+    raise SystemExit(0)
 
 offset, _ = flush_new_log(offset)
 rc = open(rc_path, encoding="utf-8").read().strip() if os.path.exists(rc_path) else "unknown"
@@ -1225,13 +1404,24 @@ def _check_auto_availability(
     return usage
 
 
+def resolve_auto_fresh_high_mem(cfg: ColabConfig, gpu: str, *, high_mem: bool | None) -> bool:
+    """High-memory shape for a one-shot automatic runtime (not the warm pool path)."""
+    if high_mem is True:
+        return True
+    if gpu.upper() != "CPU":
+        return False
+    if cfg.auto_high_mem is not None:
+        return cfg.auto_high_mem
+    return cfg.pool_high_mem
+
+
 def dry_run_auto_plan(
     command: Sequence[str],
     cwd: Path,
     cfg: ColabConfig,
     *,
     gpu: str = DEFAULT_GPU,
-    high_mem: bool = False,
+    high_mem: bool | None = None,
     pull_paths: Sequence[str] = (),
     env: dict[str, str] | None = None,
 ) -> dict[str, Any]:
@@ -1240,6 +1430,7 @@ def dry_run_auto_plan(
     if not cmd_list:
         raise ColabError("a command to run is required after '--'")
     norm_gpu = validate_gpu_request(gpu, allowed_gpus=cfg.allowed_gpus)
+    effective_high_mem = resolve_auto_fresh_high_mem(cfg, norm_gpu, high_mem=high_mem)
     norm_pulls = _normalize_pull_paths(pull_paths)
     env_map = dict(os.environ if env is None else env)
     elig = classify(cmd_list, cwd, env_map, config=cfg)
@@ -1254,7 +1445,7 @@ def dry_run_auto_plan(
         return {
             "dry_run": True,
             "auto": True,
-            "where": f"colab ({norm_gpu}{' high-mem' if high_mem else ''})",
+            "where": f"colab ({norm_gpu}{' high-mem' if effective_high_mem else ''})",
             "eligible": elig.eligible,
             "eligibility_reason": elig.reason,
             "toolchain": sorted(elig.toolchain),
@@ -1289,9 +1480,10 @@ def classify_explicit_job(
 
 def _claim_pool(
     cfg: ColabConfig, cmd_list: Sequence[str], cwd: Path, env: Mapping[str, str], elig: EligibilityResult,
+    *, wait_cli: ColabCLI | None = None, wait_timeout: float = DEFAULT_ADMISSION_TIMEOUT_S,
 ) -> Claim:
     """Claim a warm session or explain why the job needs its own runtime."""
-    from fleet.colab_pool import claim_session
+    from fleet.colab_pool import claim_session, wait_for_pool
 
     if not elig.eligible:
         raise PoolUnavailable(f"not Colab-eligible ({elig.reason})")
@@ -1299,8 +1491,10 @@ def _claim_pool(
         scope, _ = resolve_job_scope(cwd.resolve(), command_path_values(cmd_list), home=home_from_env(env))
         if scope is None or not scope.is_git:
             raise PoolUnavailable("not inside a git work tree")
+        if wait_cli is not None:
+            return wait_for_pool(cfg, wait_cli, wait_timeout)
         claim = claim_session(cfg)
-    except PoolUnavailable:
+    except ColabError:
         raise
     except Exception as exc:
         raise PoolUnavailable(f"no free pool session ({exc})") from exc
@@ -1383,9 +1577,10 @@ def run_auto_job(
     cli: ColabCLI,
     *,
     gpu: str = DEFAULT_GPU,
-    high_mem: bool = False,
+    high_mem: bool | None = None,
     pull_paths: Sequence[str] = (),
     job_id: str | None = None,
+    wait_timeout: float = DEFAULT_ADMISSION_TIMEOUT_S,
     poll_interval_s: int = DEFAULT_AUTO_POLL_INTERVAL_S,
     floor_cu: float | None = None,
     daily_budget_cu: float | None = None,
@@ -1483,16 +1678,15 @@ def run_auto_job(
             **_script_bootstrap_args(cmd_list, cwd, clean_env, cfg, bundle.sub_rel),
         )
         remote_cmd = normalize_remote_command(cmd_list)
+        effective_high_mem = resolve_auto_fresh_high_mem(cfg, norm_gpu, high_mem=high_mem)
+        env_overrides, interpreter_fix = script_runtime_env(
+            cmd_list, cwd, home_from_env(clean_env), cfg,
+        )
+        env_overrides, artifact_cache = merge_lake_artifact_env(
+            env_overrides, cmd_list, cfg, pool=False,
+        )
 
         report_pool_fallback(cfg, "auto", fallback_reason, err)
-        res_new = cli.new_session(session, gpu=norm_gpu, high_mem=high_mem)
-        if res_new.returncode != 0:
-            raise ColabUnavailableError(
-                f"could not provision Colab runtime for {session!r}: "
-                f"{cli_detail(res_new)}"
-            )
-        session_created = True
-
         manifest: dict[str, Any] = {
             "job_id": resolved_job_id,
             "session": session,
@@ -1513,7 +1707,7 @@ def run_auto_job(
             "bootstrap_steps": [s["name"] for s in bootstrap_steps],
             "pull_paths": norm_pulls,
             "gpu": norm_gpu,
-            "high_mem": high_mem,
+            "high_mem": effective_high_mem,
             "use_drive": False,
             "max_restarts": 0,
             "poll_interval_s": poll_interval_s,
@@ -1521,8 +1715,11 @@ def run_auto_job(
             "attempt_balance_start_cu": usage.balance_cu,
             "exit_code": None,
             "cu_spent": 0.0,
+            "artifact_cache": artifact_cache,
         }
-        save_manifest(cfg.state_dir, resolved_job_id, manifest)
+        with dedicated_runtime(cfg, cli, session, norm_gpu, effective_high_mem, wait_timeout):
+            session_created = True
+            save_manifest(cfg.state_dir, resolved_job_id, manifest)
 
         res_up = cli.upload(session, str(bundle.tar_path), "/content/job.tar.gz")
         if res_up.returncode != 0:
@@ -1536,9 +1733,6 @@ def run_auto_job(
                 f"manifest upload to {session!r} failed: {cli_detail(res_mf)}"
             )
 
-        env_overrides, interpreter_fix = script_runtime_env(
-            cmd_list, cwd, home_from_env(clean_env), cfg,
-        )
         cfg_payload = {
             "job_id": resolved_job_id,
             "cmd": remote_cmd,
@@ -1546,6 +1740,7 @@ def run_auto_job(
             "bootstrap_steps": bootstrap_steps,
             "env_overrides": env_overrides,
             "interpreter_fix": interpreter_fix,
+            "lake_cache_max_bytes": lake_cache_max_bytes(cfg),
         }
         launch_code = REMOTE_AUTO_LAUNCH_TEMPLATE.format(
             cfg_json=json.dumps(cfg_payload),
@@ -1575,49 +1770,29 @@ def run_auto_job(
             },
         )
 
-        # Stream logs while job runs
-        watch_code = REMOTE_AUTO_WATCH_TEMPLATE.format(
-            poll_s=max(1, int(poll_interval_s)),
-            sentinel=AUTO_EXIT_SENTINEL,
-            out_dir="/content/out",
-        )
-
-        def _emit_line(chunk: str) -> None:
-            for line in chunk.splitlines(keepends=True):
-                if AUTO_EXIT_SENTINEL in line:
-                    before = line.split(AUTO_EXIT_SENTINEL, 1)[0]
-                    if before:
-                        out.write(before)
-                        out.flush()
-                    continue
-                out.write(line)
-                out.flush()
-
-        finished = False
-        rc: int | None = None
-        # Each watch is bounded: a websocket that stalls without closing left `colab exec
-        # --timeout 0` waiting forever after the job had exited (11 Dec 2026, 15 min hung on
-        # an 8 s build). The watcher resumes from .watch_offset, so re-watching repeats nothing.
-        dead_checks = 0
-        while dead_checks < 3:
-            res_w = cli.exec_code_stream(session, watch_code, timeout=0, hard_timeout=900, on_stdout=_emit_line)
-            if res_w.stderr:
-                print(redact_url_queries(res_w.stderr)[-500:], file=err, flush=True)
-            m_done = re.search(re.escape(AUTO_EXIT_SENTINEL) + r"(\S+)", res_w.stdout)
-            if m_done:
-                raw_rc = m_done.group(1)
-                rc = int(raw_rc) if raw_rc.lstrip("-").isdigit() else 1
-                finished = True
-                break
-            if "MISSING_PID" in res_w.stdout:
-                rc = 1
-                break
+        def _session_still_usable() -> bool:
             st = cli.status(session)
             combined = (st.stdout + st.stderr).lower()
-            if st.returncode != 0 or "not found" in combined or "no active" in combined or "disconnected" in combined:
-                dead_checks += 1
-            else:
-                dead_checks = 0
+            return (
+                st.returncode == 0
+                and "not found" not in combined
+                and "no active" not in combined
+                and "disconnected" not in combined
+            )
+
+        # Each watch is bounded on Colab and on the Mac: the remote loop ends before the Mac
+        # hard limit so the kernel is free for the next slice (16 Dec 2026: a 15 min Mac slice
+        # without a remote deadline left the first watch running and starved later slices).
+        finished, rc, _session_lost = stream_auto_watch(
+            cli,
+            session,
+            out_dir="/content/out",
+            poll_interval_s=poll_interval_s,
+            out=out,
+            err=err,
+            mac_slice_s=AUTO_WATCH_MAC_SLICE_S,
+            session_still_usable=_session_still_usable,
+        )
 
         # Pack and return new/changed files into local worktree
         bytes_downloaded = 0

@@ -8,8 +8,10 @@ personal data left uncopied because the whole home does not fit, a personal copy
 own space check or never yields the disk, a list of personal paths kept anywhere but
 placement.toml, or a copy counted twice, or as off-site before the hub's backup has run.
 """
+import contextlib
 import importlib.machinery
 import importlib.util
+import io
 import json
 import os
 import shlex
@@ -68,18 +70,21 @@ class Rsync(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             src, dst = root / "source", root / "mirror"
-            for rel in [".agent-bin", "Projects/demo/.worktrees/worker/p/.lake.seeding",
+            ci = ".local/state/demo-local-ci/runs/demo-local-ci-example/tmp"
+            for rel in [".agent-bin", ci + "/agent-files-test", "Projects/demo/.worktrees/worker/p/.lake.seeding",
                         "Projects/demo/.worktrees/worker/.next/cache"]:
                 for directory in (src, dst):
                     (directory / rel).mkdir(parents=True)
                 (src / rel / "new").write_text("cache")
                 (dst / rel / "saved").write_text("original")
             (src / "Projects/demo/.worktrees/worker/proof.lean").write_text("work in progress")
+            (src / ci / "run.log").write_text("keep this")
             args = M.rsync_args(CFG, root / "exclude", "stamp")
             filters = [arg for arg in args if arg.startswith("--filter=")]
             subprocess.run([M.RSYNC, "-a", "--delete-excluded", *filters, str(src) + "/", str(dst)],
                            capture_output=True, check=True)
-            self.assertEqual(len(list(dst.rglob("saved"))), 3)
+            self.assertEqual(len(list(dst.rglob("saved"))), 4)
+            self.assertEqual((dst / ci / "run.log").read_text(), "keep this")
             self.assertFalse(list(dst.rglob("new")))
             self.assertEqual((dst / "Projects/demo/.worktrees/worker/proof.lean").read_text(), "work in progress")
 
@@ -128,6 +133,14 @@ class HubAttach(unittest.TestCase):
     def tearDown(self):
         self.tmp.cleanup()
 
+    @staticmethod
+    def attach(calls, mounted):
+        def go(image, password, wait_s, log):
+            calls.append((["/usr/bin/hdiutil", "attach", image], password))
+            mounted.append(True)
+            return 0, ""
+        return go
+
     def test_an_attached_image_is_left_alone(self):
         calls = []
         rc = M.hub_attach(self.cfg, run=lambda *a, **k: calls.append(a), ismount=lambda p: p == "/V/Home")
@@ -137,13 +150,12 @@ class HubAttach(unittest.TestCase):
         calls, mounted = [], []
         def run(args, **kw):
             calls.append((args, kw.get("input")))
-            if args[:2] == ["/usr/bin/hdiutil", "attach"]:
-                mounted.append(True)
             out = b"secret\n" if args[0] == "/bin/zsh" else b""
             return SimpleNamespace(returncode=0, stdout=out, stderr=b"")
-        rc = M.hub_attach(self.cfg, run=run, ismount=lambda p: bool(mounted), exists=lambda p: False, stdin=b"")
+        rc = M.hub_attach(self.cfg, run=run, ismount=lambda p: bool(mounted), exists=lambda p: False, stdin=b"",
+                          attach=self.attach(calls, mounted))
         self.assertEqual(rc, 0)
-        create, attach = calls[1], calls[2]
+        create, attach = calls[-2], calls[-1]
         self.assertIn("AES-256", create[0])
         self.assertEqual((create[1], attach[1]), (b"secret", b"secret"))
         self.assertTrue(all("secret" not in " ".join(args) for args, _ in calls))
@@ -164,13 +176,47 @@ class HubAttach(unittest.TestCase):
         calls, mounted = [], []
         def run(args, **kw):
             calls.append((args, kw.get("input")))
-            if args[:2] == ["/usr/bin/hdiutil", "attach"]:
-                mounted.append(True)
             return SimpleNamespace(returncode=0, stdout=b"wrong\n", stderr=b"")
-        rc = M.hub_attach(self.cfg, run=run, ismount=lambda p: bool(mounted), exists=lambda p: True, stdin=b"piped\n")
+        rc = M.hub_attach(self.cfg, run=run, ismount=lambda p: bool(mounted), exists=lambda p: True, stdin=b"piped\n",
+                          attach=self.attach(calls, mounted))
         self.assertEqual(rc, 0)
-        self.assertEqual([a[0] for a, _ in calls], ["/usr/bin/hdiutil"])
-        self.assertEqual(calls[0][1], b"piped")
+        self.assertEqual([a[0] for a, _ in calls], ["/bin/ps", "/usr/bin/hdiutil"])
+        self.assertEqual(calls[-1][1], b"piped")
+
+    def test_an_attach_still_working_is_not_started_twice(self):
+        listing = b"  77 /usr/bin/hdiutil attach -nobrowse -stdinpass /D/home.sparsebundle\n"
+        started = []
+        rc = M.hub_attach(self.cfg, run=lambda *a, **k: SimpleNamespace(returncode=0, stdout=listing, stderr=b""),
+                          ismount=lambda p: False, exists=lambda p: True, stdin=b"x", attach=self.attach(started, []))
+        self.assertEqual((rc, started), (1, []))
+
+    def test_an_attach_of_another_image_does_not_count(self):
+        listing = b"  77 /usr/bin/hdiutil attach -nobrowse -stdinpass /D/other.sparsebundle\n"
+        run = lambda *a, **k: SimpleNamespace(returncode=0, stdout=listing, stderr=b"")
+        self.assertIsNone(M.attach_running("/D/home.sparsebundle", run))
+
+    def test_a_slow_attach_is_reported_and_left_running(self):
+        run = lambda *a, **k: SimpleNamespace(returncode=0, stdout=b"", stderr=b"")
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            rc = M.hub_attach(self.cfg, run=run, ismount=lambda p: False, exists=lambda p: True, stdin=b"x",
+                              attach=lambda *a: (None, ""))
+        self.assertEqual(rc, 1)
+        self.assertIn("left running", err.getvalue())
+
+    def test_the_wait_ends_without_killing_the_attach(self):
+        real, held = subprocess.Popen, []
+        def slow(args, **kw):
+            held.append(real(["/bin/sleep", "5"], **kw))
+            return held[0]
+        with patch.object(M.subprocess, "Popen", slow):
+            code, _ = M.start_attach("/D/home.sparsebundle", b"x", 0.2, Path(self.tmp.name) / "s" / "a.log")
+        try:
+            self.assertIsNone(code)
+            self.assertIsNone(held[0].poll())
+        finally:
+            held[0].kill()
+            held[0].wait()
 
 
 class Skips(unittest.TestCase):

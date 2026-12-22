@@ -28,6 +28,8 @@ struct ControlsView: View {
                 }
 
                 pairingSection
+                Section { ChromePicker() }
+
                 Section("Connections") {
                     HStack {
                         Label(

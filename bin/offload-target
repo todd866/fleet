@@ -89,14 +89,11 @@ def main(argv: list[str] | None = None) -> int:
     # reason at all).
     auto_reason: str
 
-    if explicit_colab_ok:
-        colab_ok = True
-        auto_reason = "explicit opt-in (--colab-ok or HEAVY_SLOT_COLAB_OK=1); command not classified"
-    elif not cfg.auto_enabled:
-        colab_ok = False
+    # Explicit permission alone never establishes warm-pool or size eligibility.
+    # Still screen the actual command so an opt-in does not lose those routes.
+    if not cfg.auto_enabled:
         auto_reason = "auto Colab routing disabled in colab.toml ([auto] enabled = false)"
     elif not cmd_tail:
-        colab_ok = False
         auto_reason = "no command passed to offload-target; nothing to classify"
     else:
         cwd = (args.cwd or Path.cwd()).resolve()
@@ -104,7 +101,9 @@ def main(argv: list[str] | None = None) -> int:
         auto_eligible = elig.eligible
         elig_reason = elig.reason
         auto_reason = elig.reason
-        colab_ok = elig.eligible
+    colab_ok = explicit_colab_ok or auto_eligible
+    if explicit_colab_ok:
+        auto_reason = "explicit opt-in; " + auto_reason
 
     decision, inputs, rcfg = probe_and_decide(
         colab_ok=colab_ok,

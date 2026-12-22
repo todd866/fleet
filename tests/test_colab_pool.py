@@ -219,7 +219,9 @@ class PoolFakeCLI(ColabCLI):
         if "started pid=" in code and "/content/job.tar.gz" in code:
             self.calls.append(("exec", session, "launch"))  # the one-shot path
             self._extract(self.files["/content/job.tar.gz"], "/content/work")
-            self.job_cfg = {"work_root": "/content/work", "out_dir": "/content/out", "job": {}}
+            m = re.search(r"CFG = (.+)\n", code)
+            payload = json.loads(ast.literal_eval(m.group(1))) if m else {}
+            self.job_cfg = {"work_root": "/content/work", "out_dir": "/content/out", "job": payload}
             return CmdResult(0, "started pid=999 gpu=0\n", "")
         if "__COLAB_AUTO_EXIT_CODE__=" in code and "POLL_S =" in code:
             self.calls.append(("exec", session, "watch"))
@@ -383,6 +385,8 @@ class PoolLifecycleTests(PoolCase):
         self.assertEqual(pool_cap(ColabConfig(max_active_sessions=2)), 1)
         self.assertEqual(pool_cap(ColabConfig(max_active_sessions=1)), 0)
         self.assertEqual(pool_cap(ColabConfig(pool_max_size=9)), 2)
+        self.assertEqual(pool_cap(ColabConfig(pool_max_size=9, max_runtimes=9, max_active_sessions=9)), 6)
+        self.assertEqual(pool_cap(ColabConfig(pool_max_size=4, max_runtimes=6, max_active_sessions=8)), 4)
         self.assertEqual(pool_cap(ColabConfig(pool_max_size=0)), 0)
         self.assertEqual(self._up(size=99)["desired"], 2)
         self.assertEqual(self._up(size=1)["desired"], 1)
@@ -648,6 +652,36 @@ class PoolSubmitTests(PoolCase):
         self.assertEqual(rc, expected_rc, err.getvalue())
         return json.loads(out.getvalue()) if rc == 0 else {}, err.getvalue()
 
+    def test_slow_claim_rechecks_before_a_single_upload(self):
+        self._up(size=1)
+        timeout = CmdResult(124, "", "timeout", timed_out=True)
+        self.cli.calls.clear()
+        with mock.patch.object(self.cli, "status", side_effect=[timeout, CmdResult(0, "active", "")]) as status, \
+             mock.patch.object(self.cli, "sessions", return_value=timeout):
+            manifest, _ = self._submit("slow-claim")
+        self.assertEqual(manifest["session"], "pool-1")
+        self.assertEqual(status.call_args_list, [
+            mock.call("pool-1", timeout=colab_pool.PROBE_S),
+            mock.call("pool-1", timeout=colab_pool.CLAIM_CONFIRM_S),
+        ])
+        self.assertEqual(self.cli.names().count("upload"), 1)
+        self.assertNotIn("new", self.cli.names())
+
+    def test_unknown_claim_cannot_authorize_an_upload(self):
+        self._up(size=1)
+        claim = claim_session(self.cfg)
+        self.assertIsNotNone(claim)
+        self.addCleanup(colab_pool.release, claim)
+        timeout = CmdResult(124, "", "timeout", timed_out=True)
+        for last in [timeout, CmdResult(0, "session not found", ""), CmdResult(1, "", "unknown")]:
+            with self.subTest(last=last), \
+                 mock.patch.object(self.cli, "status", side_effect=[timeout, last]) as status, \
+                 mock.patch.object(self.cli, "sessions", return_value=timeout), \
+                 self.assertRaisesRegex(colab_pool.PoolUnavailable, "could not confirm liveness"):
+                colab_pool._require_live_claim(self.cfg, self.cli, claim)
+            self.assertEqual(status.call_count, 2)
+            self.assertEqual(claim.rec["state"], "up")
+
     def test_cpu_submit_uses_the_warm_runtime_and_only_the_allowed_bundle(self):
         self._up(size=1)
         for job, options in (("implicit", []), ("explicit", ["--gpu", "CPU"])):
@@ -802,6 +836,7 @@ raise SystemExit(17)
         self.assertEqual(len([r for r in load_ledger(self.state) if r["event"] == "pool_job"]), 1)
 
     def test_tick_sweeps_only_owned_one_shots_and_preserves_live_gpu_work(self):
+        self.cfg.max_runtimes = 12  # All twelve simulated jobs must coexist for this sweep.
         now = dt.datetime.now(dt.timezone.utc)
         epoch = int(now.timestamp())
         for name in ("running", "young", "finished", "fetched", "partial", "gpu", "gpu-done",
@@ -856,6 +891,7 @@ raise SystemExit(17)
         self.assertEqual(self.cli.calls, [])
 
     def test_one_shot_sweep_shares_one_deadline_and_deferred_jobs_get_a_turn(self):
+        self.cfg.max_runtimes = 3
         for name in ("stale-a", "stale-b", "stale-c"):
             self._submit(name, "--no-pool")
         elapsed = 0
@@ -1181,6 +1217,7 @@ raise SystemExit(17)
         self.assertFalse((self.state / "pool/locks/pool-1.lock").exists())
 
     def test_options_requesting_a_dedicated_runtime(self):
+        self.cfg.max_runtimes = 12  # One warm runtime plus the eleven detached submissions below.
         self._up(size=1)
         subprocess.run(["git", "-C", str(self.lean), "commit", "-qm", "fixture"], check=True)
         _write(self.lean, "requirements.txt", "")
@@ -1220,6 +1257,7 @@ raise SystemExit(17)
         self.assertFalse(any(c[:2] == ("upload", "pool-1") for c in self.cli.calls))
 
     def test_eligible_non_git_scope_gets_a_fresh_runtime(self):
+        self.cfg.max_runtimes = 3  # A warm session, a detached submit and an auto job.
         self._up(size=1)
         source = self.home / ".local/state/simulation"
         _write(source, "compute.py", "print(1)\n")
@@ -1242,6 +1280,184 @@ raise SystemExit(17)
             self.assertEqual([c[1] for c in self.cli.calls if c[0] == "new"], ["busy"])
         finally:
             release(other)
+
+    def test_dedicated_submit_waits_for_a_slot_and_does_not_overbook(self):
+        self._up(size=1)
+        self._submit("first", "--no-pool")
+        self.cli.calls.clear()
+
+        def finish_first(delay):
+            self.assertGreater(delay, 0)
+            self.assertNotIn("new", self.cli.names())
+            self.cli.stop("first")
+            m = load_manifest(self.state, "first")
+            m.update(status="stopped", stopped_at=colab_pool.utc_now_iso())
+            colab_pool.save_manifest(self.state, "first", m)
+
+        with mock.patch("time.sleep", side_effect=finish_first) as sleep:
+            manifest, _ = self._submit("second", "--no-pool", "--wait-timeout", "3")
+        sleep.assert_called_once()
+        self.assertEqual(manifest["session"], "second")
+        self.assertEqual(self.cli.alive, {"pool-1", "second"})
+        self.assertEqual(self.cli.names().count("new"), 1)
+
+
+class RuntimeAdmissionTests(PoolCase):
+    def _clock(self):
+        self.elapsed = 0
+        self.delays = []
+
+        def advance(delay):
+            self.assertGreater(delay, 0)
+            self.elapsed += delay
+            self.delays.append(delay)
+
+        self.enterContext(mock.patch("time.monotonic", side_effect=lambda: self.elapsed))
+        self.enterContext(mock.patch("time.sleep", side_effect=advance))
+        self.jitter = self.enterContext(mock.patch("random.uniform", return_value=1.0))
+
+    def test_limit_counts_local_runtimes_once_and_ignores_closed_jobs(self):
+        path = self.base / "colab.toml"
+        self.assertEqual(ColabConfig.load(path).max_runtimes, 2)
+        path.write_text("[budget]\nmax_runtimes = 4\n")
+        self.assertEqual(ColabConfig.load(path).max_runtimes, 4)
+        for job, extra in (
+            ("dedicated", {}), ("launching", {"status": "launching"}),
+            ("stopped", {"stopped_at": "yesterday"}), ("done", {"status": "finished"}),
+            ("pool-job", {"pool": True}), ("submitted", {"pool_token": "abc"}),
+        ):
+            colab_pool.save_manifest(self.state, job, {"status": "running", "session": job, **extra})
+        state = {"sessions": {s: {"state": s} for s in ("up", "down", "booting", "stopping", "dead")}}
+        self.assertEqual(colab_pool._runtime_count(self.cfg, state), 5)
+        # A manifest still saying "running" but untouched for hours is a phantom, not a runtime (12 Dec 2026).
+        colab_pool.save_manifest(self.state, "phantom", {"status": "running", "session": "phantom"})
+        old = time.time() - colab_pool.STALE_MANIFEST_S - 60
+        os.utime(self.state / "phantom" / "manifest.json", (old, old))
+        self.assertEqual(colab_pool._runtime_count(self.cfg, state), 5)
+
+    def test_inflight_dedicated_reservation_blocks_pool_and_auto_until_manifest_is_published(self):
+        self.cfg.max_runtimes = 1
+        self._clock()
+        with colab_pool.dedicated_runtime(self.cfg, self.cli, "first", "CPU", False, 10):
+            # new has succeeded, but the submitter hasn't finished uploading or saved its manifest.
+            with self.assertRaisesRegex(ColabError, "max_runtimes=1"):
+                pool_up(self.cfg, self.cli, 1, wait_timeout=2)
+            with self.assertRaisesRegex(ColabError, "max_runtimes=1"):
+                self._job(self.lean, ["lake", "build"], job_id="auto", gpu="T4", wait_timeout=3)
+            colab_pool.save_manifest(self.state, "first", {"session": "first", "status": "running"})
+        self.assertEqual(self.elapsed, 5)
+        self.assertFalse(colab_pool._live_tickets(self.state / "pool/allocating"))
+        self.assertEqual(colab_pool._runtime_count(self.cfg, load_state(self.cfg)), 1)
+        self.assertEqual(self.cli.alive, {"first"})
+
+    def test_refusals_back_off_with_jitter_and_release_the_reservation(self):
+        self._clock()
+        create = self.cli.new_session
+        attempts = []
+
+        def new(*args, **kwargs):
+            attempts.append((self.elapsed, kwargs["timeout"]))
+            if len(attempts) == 1:
+                return CmdResult(1, "Allocation refused (precondition failed)", "")
+            if len(attempts) == 2:
+                return CmdResult(1, "", "FAILED_PRECONDITION")
+            return create(*args, **kwargs)
+
+        with mock.patch.object(self.cli, "new_session", new):
+            with colab_pool.dedicated_runtime(self.cfg, self.cli, "ok", "CPU", False, 9):
+                self.assertEqual(self.cli.alive, {"ok"})
+        self.assertEqual(attempts, [(0, 9), (2, 7), (6, 3)])
+        self.assertEqual(self.jitter.call_count, 2)
+        self.assertEqual(self.delays, [2, 4])
+        self.assertFalse(colab_pool._live_tickets(self.state / "pool/allocating"))
+        with mock.patch.object(self.cli, "new_session", return_value=CmdResult(1, "", "unauthorized")) as new:
+            with self.assertRaisesRegex(ColabError, "unauthorized"):
+                with colab_pool.dedicated_runtime(self.cfg, self.cli, "bad", "CPU", False, 9):
+                    self.fail("unexpected allocation")
+            new.assert_called_once()
+        self.assertEqual(self.delays, [2, 4])
+
+    def test_queue_and_manual_up_retry_refusals_only_until_the_deadline(self):
+        self._clock()
+        attempts = []
+
+        def refuse(session, **kwargs):
+            attempts.append((session, self.elapsed))
+            return CmdResult(1, "", "Allocation refused (precondition failed): too many active sessions")
+
+        with mock.patch.object(self.cli, "new_session", refuse):
+            for run in (lambda: colab_pool.wait_for_pool(self.cfg, self.cli, 8),
+                        lambda: pool_up(self.cfg, self.cli, 1, wait_timeout=8)):
+                attempts.clear()
+                start = self.elapsed
+                with self.assertRaisesRegex(ColabError, "allocation refused.*max_runtimes=2"):
+                    run()
+                self.assertEqual(attempts, [("pool-1", start + t) for t in (0, 2, 6)])
+                self.assertEqual(self.elapsed - start, 8)
+                self.assertFalse(colab_pool._queued(self.cfg))
+                self.assertEqual(load_state(self.cfg)["sessions"]["pool-1"]["state"], "down")
+
+    def test_a_released_slot_can_be_claimed_during_growth_backoff(self):
+        self._up(size=1)
+        busy = claim_session(self.cfg)
+        self._clock()
+        with (mock.patch.object(self.cli, "new_session", return_value=CmdResult(1, "", "allocation refused")) as new,
+              mock.patch.object(colab_pool._AdmissionWait, "pause", side_effect=lambda **kw: release(busy))):
+            claim = colab_pool.wait_for_pool(self.cfg, self.cli, 5)
+        self.assertEqual(claim.session_id, "pool-1")
+        self.assertEqual(new.call_count, 1)
+        self.assertEqual(new.call_args.args[0], "pool-2")
+        release(claim)
+
+    def test_four_processes_serve_in_arrival_order_after_a_crashed_waiter(self):
+        self._up(size=1)
+        self.cfg.max_runtimes = 1
+        busy = claim_session(self.cfg)
+        script = """
+import os, sys
+from pathlib import Path
+from fleet import colab_pool as pool
+cfg = pool.ColabConfig(state_dir=Path(sys.argv[1]), max_runtimes=1)
+if sys.argv[2] == "crash":
+    pool._AdmissionWait.pause = lambda *args, **kwargs: os._exit(17)
+claim = pool.wait_for_pool(cfg, None, 15)
+try:
+    with (cfg.state_dir / "served").open("a") as f:
+        print(sys.argv[2], claim.session_id, file=f)
+finally:
+    pool.release(claim)
+"""
+        def start(name):
+            return subprocess.Popen([sys.executable, "-c", script, str(self.state), name],
+                                    cwd=Path(__file__).resolve().parents[1])
+
+        with start("crash") as crashed:
+            self.assertEqual(crashed.wait(timeout=5), 17)
+        self.assertEqual(len(list((self.state / "pool/queue").iterdir())), 1)
+        workers = []
+        try:
+            for n in range(4):
+                workers.append(start(str(n)))
+                deadline = time.monotonic() + 5
+                while len(colab_pool._queued(self.cfg)) < n + 1:
+                    self.assertIsNone(workers[-1].poll())
+                    self.assertLess(time.monotonic(), deadline)
+                    time.sleep(0.01)
+            payload = pool_status(self.cfg, check=False)
+            self.assertEqual((payload["queued"], payload["desired"]), (4, 1))
+            self.assertIn("4 queued", format_pool_status(payload))
+            release(busy)
+            self.assertIsNone(claim_session(self.cfg), "an opportunistic claim must not jump the queue")
+            for worker in workers:
+                self.assertEqual(worker.wait(timeout=16), 0)
+            self.assertEqual((self.state / "served").read_text().splitlines(), [f"{n} pool-1" for n in range(4)])
+            self.assertEqual(list((self.state / "pool/queue").iterdir()), [])
+        finally:
+            release(busy)
+            for worker in workers:
+                if worker.poll() is None:
+                    worker.terminate()
+                worker.wait(timeout=5)
 
 
 class PoolRoutingTests(PoolCase):
@@ -1609,8 +1825,8 @@ class TransportRetryTests(unittest.TestCase):
         boot, job = src.split("if rc == 0:", 1)
         self.assertNotIn("BASH_ENV", boot)
         self.assertIn("_apply_colab_env", job)
-        start = src.index("def _apply_colab_env")
-        ns: dict = {"os": os}
+        start = src.index("def _lake_cache_bytes")
+        ns: dict = {"os": os, "shutil": __import__("shutil"), "sys": sys}
         exec(src[start:src.index("\nrc = 0", start)], ns)
         with tempfile.TemporaryDirectory() as tmp:
             env: dict[str, str] = {}
@@ -1627,6 +1843,19 @@ class TransportRetryTests(unittest.TestCase):
             )
             self.assertEqual(proc.returncode, 0, proc.stderr)
             self.assertEqual(proc.stdout, "python3\n")
+
+    def test_supervisor_trims_oversize_lake_cache_before_job(self) -> None:
+        from fleet.colab_auto import REMOTE_AUTO_SUPERVISOR_SRC
+
+        start = REMOTE_AUTO_SUPERVISOR_SRC.index("def _lake_cache_bytes")
+        ns: dict = {"os": os, "shutil": __import__("shutil"), "sys": sys}
+        exec(REMOTE_AUTO_SUPERVISOR_SRC[start:REMOTE_AUTO_SUPERVISOR_SRC.index("\nrc = 0", start)], ns)
+        with tempfile.TemporaryDirectory() as cache_dir:
+            Path(cache_dir, "blob").write_bytes(b"x" * 20)
+            env = {"LAKE_ARTIFACT_CACHE": "true", "LAKE_CACHE_DIR": cache_dir}
+            ns["_enforce_lake_artifact_cache"](env, {"lake_cache_max_bytes": 10})
+            self.assertFalse(Path(cache_dir).exists())
+            self.assertEqual(env["LAKE_ARTIFACT_CACHE"], "true")
 
 
 class PoolScheduleTests(PoolCase):
@@ -1915,6 +2144,49 @@ class PoolScheduleTests(PoolCase):
         self.assertEqual(again["actions"], [])
         self.assertEqual(len(self._decisions()), 1)
         self.assertEqual(self.cli.alive, {"pool-1"})
+
+    def test_spare_session_is_kept_free_while_the_credit_pace_says_push(self):
+        import dataclasses
+        self.cfg = dataclasses.replace(self.cfg, pool_spare_when_push=True)
+        self._up(size=1)
+        self._backdate("pool-1", 5)
+        claim_session(self.cfg, now=self.NOW)
+        self.assertEqual(self._tick(pace="OK", routing_rows=[], jobs=[])["want"], 1)
+        self.assertEqual(self._tick(pace="PUSH", routing_rows=[], jobs=[])["want"], 2)
+        self.assertEqual(self.cli.alive, {"pool-1", "pool-2"})
+
+    def test_queue_is_demand_even_without_routes_and_shrinks_only_after_idle(self):
+        self._up(size=1)
+        self._backdate("pool-1", 5)
+        busy = claim_session(self.cfg, now=self.NOW)
+        ticket = colab_pool._ticket(self.state / "pool/queue")
+        status = pool_status(self.cfg, check=False, now=self.NOW)
+        self.assertEqual((status["queued"], status["desired"]), (1, 2))
+        first = self._tick(routing_rows=[], jobs=[])
+        self.assertEqual((first["queued"], first["pressure"], first["want"]), (1, 2, 2))
+        self.assertEqual(self.cli.alive, {"pool-1", "pool-2"})
+        ticket.unlink()
+        self.assertEqual(self._tick(routing_rows=[], jobs=[])["want"], 1)
+        self.assertEqual(len(self.cli.alive), 2)
+        self._backdate("pool-2", 61)
+        self._tick(routing_rows=[], jobs=[])
+        self.assertEqual(self.cli.alive, {"pool-1"})
+        self.assertEqual(load_state(self.cfg)["desired"], 1)
+        release(busy)
+
+    def test_tick_defers_growth_while_dedicated_and_warm_sessions_fill_account(self):
+        self._up(size=1)
+        self._backdate("pool-1", 5)
+        colab_pool.save_manifest(self.state, "other", {"job_id": "other", "session": "other", "status": "running"})
+        routes = [self._route(), self._route(label="second")]
+        self.cli.calls.clear()
+        tick = self._tick(routing_rows=routes)
+        self.assertEqual(tick["want"], 2)
+        self.assertNotIn("new", self.cli.names())
+        self.assertIn("max_runtimes=2", " ".join(tick["notes"]))
+        colab_pool.save_manifest(self.state, "other", {"session": "other", "status": "stopped"})
+        self._tick(routing_rows=routes)
+        self.assertEqual(self.cli.alive, {"pool-1", "pool-2"})
 
     def test_two_eligible_jobs_allow_a_second_session(self) -> None:
         self._tick(routing_rows=[self._route(minutes_ago=4, label="proofs"), self._route(minutes_ago=2, label="other")])
@@ -2276,6 +2548,223 @@ class PoolScheduleTests(PoolCase):
         doc = (Path(__file__).resolve().parent.parent / "docs/colab-lane.md").read_text()
         self.assertIn("com.example.colab-pool-tick", doc)
         self.assertIn("pool tick", doc)
+
+
+class LakeArtifactCacheTests(PoolCase):
+    def test_pool_lake_build_exports_cache_env_and_manifest(self) -> None:
+        self._up(size=1)
+        result = self._job(self.lean, ["lake", "build"])
+        self.assertEqual(result.exit_code, 0)
+        job = self.cli.job_cfg["job"]
+        self.assertEqual(job["env_overrides"]["LAKE_ARTIFACT_CACHE"], "true")
+        self.assertEqual(job["env_overrides"]["LAKE_CACHE_DIR"], "/content/pool/lake-cache")
+        manifest = load_manifest(self.state, result.job_id)
+        self.assertTrue(manifest["artifact_cache"])
+
+    def test_one_shot_lake_build_exports_content_lake_cache(self) -> None:
+        result = self._job(self.lean, ["lake", "build"], gpu="T4")
+        job = self.cli.job_cfg["job"]
+        self.assertEqual(job["env_overrides"]["LAKE_ARTIFACT_CACHE"], "true")
+        self.assertEqual(job["env_overrides"]["LAKE_CACHE_DIR"], "/content/lake-cache")
+        manifest = load_manifest(self.state, result.job_id)
+        self.assertTrue(manifest["artifact_cache"])
+
+    def test_script_wrapper_disables_artifact_cache(self) -> None:
+        _write(self.lean, "wrapper.py", "print('ok')\n")
+        _track(self.lean, "wrapper.py")
+        self._up(size=1)
+        result = self._job(self.lean, ["python3", "wrapper.py"])
+        env = self.cli.job_cfg["job"]["env_overrides"]
+        self.assertEqual(env["LAKE_ARTIFACT_CACHE"], "false")
+        self.assertNotIn("LAKE_CACHE_DIR", env)
+        self.assertFalse(load_manifest(self.state, result.job_id)["artifact_cache"])
+
+    def test_dev_artifact_cache_disabled_matches_wrapper(self) -> None:
+        self.cfg = ColabConfig(
+            state_dir=self.state,
+            pool_cache_repos=(str(self.lean),),
+            balance_floor_cu=100.0,
+            daily_budget_cu=100.0,
+            lean_dev_artifact_cache=False,
+        )
+        self._up(size=1)
+        result = self._job(self.lean, ["lake", "build"])
+        env = self.cli.job_cfg["job"]["env_overrides"]
+        self.assertEqual(env["LAKE_ARTIFACT_CACHE"], "false")
+        self.assertNotIn("LAKE_CACHE_DIR", env)
+        self.assertFalse(load_manifest(self.state, result.job_id)["artifact_cache"])
+
+
+_DARWIN_ALIVE_PATCH = (
+    "def alive(p):\n"
+    "    try:\n"
+    "        os.kill(int(p), 0)\n"
+    "        return True\n"
+    "    except (OSError, ValueError):\n"
+    "        return False"
+)
+
+
+def _auto_watch_proc_script(code: str) -> str:
+    if sys.platform != "darwin":
+        return code
+    needle = (
+        "def alive(p):\n"
+        "    try:\n"
+        '        stat_txt = open(f"/proc/{p}/stat", encoding="utf-8").read()\n'
+        '        state = stat_txt.split(")")[-1].split()[0]\n'
+        '        return state not in ("Z", "X")\n'
+        "    except OSError:\n"
+        "        return False"
+    )
+    return code.replace(needle, _DARWIN_ALIVE_PATCH)
+
+
+def _run_remote_auto_watch(
+    out_dir: Path,
+    *,
+    pid: str,
+    poll_s: int = 1,
+    slice_s: int = 2,
+    watch_token: str = "watch-a",
+    log_text: str = "",
+    exit_code: str | None = None,
+    offset: int | None = None,
+) -> subprocess.CompletedProcess[str]:
+    from fleet.colab_auto import AUTO_EXIT_SENTINEL, REMOTE_AUTO_WATCH_TEMPLATE
+
+    out_dir.mkdir(parents=True, exist_ok=True)
+    (out_dir / "pid").write_text(pid + "\n")
+    if log_text:
+        (out_dir / "run.log").write_text(log_text)
+    if exit_code is not None:
+        (out_dir / "exit_code").write_text(exit_code + "\n")
+    if offset is not None:
+        (out_dir / ".watch_offset").write_text(str(offset) + "\n")
+    code = _auto_watch_proc_script(
+        REMOTE_AUTO_WATCH_TEMPLATE.format(
+            poll_s=poll_s,
+            slice_s=slice_s,
+            sentinel=AUTO_EXIT_SENTINEL,
+            out_dir=str(out_dir),
+            watch_token=watch_token,
+        )
+    )
+    return subprocess.run(
+        [sys.executable, "-c", code],
+        capture_output=True,
+        text=True,
+        timeout=10,
+    )
+
+
+class AutoWatchSliceTests(unittest.TestCase):
+    def test_remote_auto_watch_slice_s(self) -> None:
+        from fleet.colab_auto import remote_auto_watch_slice_s
+
+        self.assertEqual(remote_auto_watch_slice_s(900), 780)
+        self.assertEqual(remote_auto_watch_slice_s(100), 30)
+        self.assertEqual(remote_auto_watch_slice_s(20), 30)
+
+    def test_remote_watch_live_pid_respects_slice(self) -> None:
+        from fleet.colab_auto import AUTO_EXIT_SENTINEL
+
+        with tempfile.TemporaryDirectory() as td:
+            out_dir = Path(td)
+            t0 = time.monotonic()
+            proc = _run_remote_auto_watch(
+                out_dir,
+                pid=str(os.getpid()),
+                poll_s=1,
+                slice_s=2,
+                log_text="build line\n",
+            )
+            elapsed = time.monotonic() - t0
+            self.assertEqual(proc.returncode, 0)
+            self.assertLess(elapsed, 5.0)
+            self.assertIn("build line\n", proc.stdout)
+            self.assertNotIn(AUTO_EXIT_SENTINEL, proc.stdout)
+            self.assertEqual((out_dir / ".watch_offset").read_text().strip(), str(len("build line\n")))
+
+    def test_remote_watch_dead_pid_prints_sentinel(self) -> None:
+        from fleet.colab_auto import AUTO_EXIT_SENTINEL
+
+        with tempfile.TemporaryDirectory() as td:
+            out_dir = Path(td)
+            proc = _run_remote_auto_watch(
+                out_dir,
+                pid="999999999",
+                log_text="tail\n",
+                exit_code="0",
+            )
+            self.assertEqual(proc.returncode, 0)
+            self.assertIn("tail\n", proc.stdout)
+            self.assertIn(f"{AUTO_EXIT_SENTINEL}0", proc.stdout)
+
+    def test_stale_watch_token_ends_without_advancing_offset(self) -> None:
+        from fleet.colab_auto import AUTO_EXIT_SENTINEL, REMOTE_AUTO_WATCH_TEMPLATE
+
+        with tempfile.TemporaryDirectory() as td:
+            out_dir = Path(td)
+            log = "hello"
+            (out_dir / "run.log").write_text(log)
+            (out_dir / "pid").write_text(f"{os.getpid()}\n")
+            (out_dir / ".watch_offset").write_text("0\n")
+            code = _auto_watch_proc_script(
+                REMOTE_AUTO_WATCH_TEMPLATE.format(
+                    poll_s=1,
+                    slice_s=30,
+                    sentinel=AUTO_EXIT_SENTINEL,
+                    out_dir=str(out_dir),
+                    watch_token="watch-a",
+                )
+            )
+            child = subprocess.Popen(
+                [sys.executable, "-c", code],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+            time.sleep(0.3)
+            (out_dir / ".watch_token").write_text("watch-b")
+            stdout, _stderr = child.communicate(timeout=10)
+            self.assertEqual(child.returncode, 0)
+            self.assertNotIn(AUTO_EXIT_SENTINEL, stdout)
+            self.assertEqual((out_dir / ".watch_offset").read_text().strip(), str(len(log)))
+
+    def test_stream_auto_watch_reassembles_slices(self) -> None:
+        from fleet.colab_auto import AUTO_EXIT_SENTINEL, stream_auto_watch
+
+        payloads = ["line one\n", "line two\n", f"line three\n{AUTO_EXIT_SENTINEL}42\n"]
+
+        class FakeCLI(ColabCLI):
+            def __init__(self) -> None:
+                super().__init__("/fake/colab")
+                self.calls = 0
+
+            def exec_code_stream(self, session, code, timeout=0, hard_timeout=900, on_stdout=None):
+                idx = self.calls
+                self.calls += 1
+                stdout = payloads[idx]
+                if on_stdout:
+                    on_stdout(stdout)
+                return CmdResult(0, stdout, "")
+
+        out = io.StringIO()
+        finished, rc, session_lost = stream_auto_watch(
+            FakeCLI(),
+            "sess",
+            out_dir="/content/out",
+            poll_interval_s=2,
+            out=out,
+            err=io.StringIO(),
+            mac_slice_s=900,
+            session_still_usable=lambda: True,
+        )
+        self.assertTrue(finished)
+        self.assertEqual(rc, 42)
+        self.assertFalse(session_lost)
+        self.assertEqual(out.getvalue(), "line one\nline two\nline three\n")
 
 
 def _write_toml(base: Path, state: Path, lean_repo: str) -> str:

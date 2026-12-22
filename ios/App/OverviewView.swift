@@ -48,6 +48,7 @@ struct OverviewView: View {
             .navigationTitle("Fleet")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
+                ToolbarItem(placement: .topBarLeading) { ChromeButton() }
                 ToolbarItem(placement: .principal) {
                     FleetViewPicker(selection: $model.fleetSubtab)
                 }
@@ -62,6 +63,7 @@ struct OverviewView: View {
                         }
                     }
                     .disabled(model.isRefreshing || !model.isAnyConfigured)
+                    .accessibilityLabel("Refresh fleet")
                 }
             }
             .refreshable {

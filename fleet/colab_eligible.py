@@ -275,6 +275,7 @@ PROJECT_MARKER_NAMES = (
 )
 
 STATE_DIR_PARENT = Path(".local") / "state"
+SEED_DIR_PARENT = Path("remote-run") / "seed"
 
 
 @dataclass(frozen=True)
@@ -344,9 +345,15 @@ def find_project_root(cwd: Path, git_root: Path) -> Path:
 
 
 def find_state_dir(cwd_resolved: Path, home: Path) -> Path | None:
-    """The job's directory when ``cwd`` is a direct child of ``~/.local/state``, else None."""
-    state_root = (home / STATE_DIR_PARENT).resolve()
-    return cwd_resolved if cwd_resolved.parent == state_root else None
+    """The job's directory when ``cwd`` is a direct child of ``~/.local/state``, else None.
+
+    A direct child of ``~/remote-run/seed`` counts too: ``hel-job`` runs batch jobs in these
+    verified snapshots, which carry no git history, and they get the same strict checks.
+    """
+    for parent in (STATE_DIR_PARENT, SEED_DIR_PARENT):
+        if cwd_resolved.parent == (home / parent).resolve():
+            return cwd_resolved
+    return None
 
 
 def _enclosing_worktree_roots(git_root: Path, home: Path) -> tuple[Path, ...]:
@@ -370,16 +377,18 @@ def _is_under(path: Path, directory: Path) -> bool:
 def _named_upload_path(raw: str, *, cwd: Path, home: Path) -> Path | None:
     """The existing path an argument names, or None when it names no file."""
     val = raw.strip()
-    if not val or re.match(r"^[a-zA-Z][a-zA-Z0-9+.-]*://", val):
+    # Inline programs (e.g. python -c) are command arguments, not upload paths.
+    if not val or "\n" in raw or re.match(r"^[a-zA-Z][a-zA-Z0-9+.-]*://", val):
         return None
     expanded = _expand_user_path(val, home)
     cand = Path(expanded) if expanded.startswith("/") else cwd / expanded
     try:
         named = Path(os.path.normpath(cand)).resolve()
+        if named.exists() or named.is_symlink():
+            return named
     except OSError:
+        # A long single-line argument can also exceed the filesystem's name limit.
         return None
-    if named.exists() or named.is_symlink():
-        return named
     return None
 
 
@@ -459,7 +468,7 @@ def resolve_job_scope(
         )
     return (
         None,
-        f"cwd {cwd_resolved} is not inside a git worktree or a direct child of ~/.local/state "
+        f"cwd {cwd_resolved} is not inside a git worktree or a direct child of ~/.local/state or ~/remote-run/seed "
         "(auto routing uploads a project's tracked files, or one job's state directory)",
     )
 

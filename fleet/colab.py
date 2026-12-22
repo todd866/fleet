@@ -31,6 +31,7 @@ Auth & secrets:
 from __future__ import annotations
 
 import argparse
+from contextlib import nullcontext
 from contextvars import ContextVar
 from dataclasses import asdict, dataclass, field
 import datetime as dt
@@ -76,6 +77,8 @@ DEFAULT_DURABLE_CHECKPOINT_EST_CU = 5.0
 PROGRESS_WINDOW_S = 900.0
 DEFAULT_AUTO_POLL_INTERVAL_S = 5
 DEFAULT_MAX_ACTIVE_SESSIONS = 3
+DEFAULT_MAX_RUNTIMES = 2
+DEFAULT_ADMISSION_TIMEOUT_S = 300
 DEFAULT_AUTO_MAX_BUNDLE_MB = 500.0
 # Size bias (owner, 11 Dec 2026): a job this big goes to Colab whatever the Mac is doing.
 DEFAULT_SIZE_BIAS_MIN = 20.0
@@ -104,6 +107,7 @@ DEFAULT_POOL_PUSH_IDLE_MIN = 60.0
 DEFAULT_POOL_ON_PACE_IDLE_MIN = 30.0
 DEFAULT_POOL_TICK_EASE_IDLE_MIN = 15.0
 DEFAULT_POOL_BUILD_MAX_BYTES = 3 * 1024 * 1024 * 1024
+DEFAULT_LEAN_DEV_ARTIFACT_CACHE_MAX_GB = 60.0
 EX_COLAB_UNAVAILABLE = 76
 VALID_GPUS = ("T4", "L4", "G4", "A100", "H100")
 HEARTBEAT_PREFIX = "__COLAB_HEARTBEAT__="
@@ -136,6 +140,7 @@ class ColabConfig:
     balance_floor_cu: float = DEFAULT_FLOOR_CU
     daily_budget_cu: float = DEFAULT_DAILY_BUDGET_CU
     max_active_sessions: int = DEFAULT_MAX_ACTIVE_SESSIONS
+    max_runtimes: int = DEFAULT_MAX_RUNTIMES
     queue_threshold: int = DEFAULT_QUEUE_THRESHOLD
     hot_chip_c: float = DEFAULT_HOT_CHIP_C
     est_min_threshold: float = DEFAULT_EST_MIN_THRESHOLD
@@ -149,6 +154,8 @@ class ColabConfig:
     auto_extra_tools: tuple[str, ...] = ()
     auto_deny_tools: tuple[str, ...] = ()
     auto_max_bundle_mb: float = DEFAULT_AUTO_MAX_BUNDLE_MB
+    # When set, one-shot automatic CPU runtimes use this; when None, follow pool_high_mem.
+    auto_high_mem: bool | None = None
     # Size bias: a job predicted to run this long, or to peak this high in memory, goes to Colab
     # whatever this Mac is doing right now.
     size_bias_min: float = DEFAULT_SIZE_BIAS_MIN
@@ -174,11 +181,16 @@ class ColabConfig:
     pool_tick_ease_idle_min: float = DEFAULT_POOL_TICK_EASE_IDLE_MIN
     pool_build_max_bytes: int = DEFAULT_POOL_BUILD_MAX_BYTES
     pool_high_mem: bool = True
+    # Keep one warm session free beyond the busy ones while the credit pace says PUSH.
+    pool_spare_when_push: bool = False
     pool_cache_dir: str = DEFAULT_POOL_CACHE_DIR
     pool_cache_repos: tuple[str, ...] = ()
     pool_pace_hook: str = ""
     # The plan's monthly grant, CU: what the token-pool pacer's `left%` is a share of.
     grant_cu: float | None = None
+    # Lake artifact cache for development Lean builds on Colab (never used for verification).
+    lean_dev_artifact_cache: bool = True
+    lean_dev_artifact_cache_max_gb: float = DEFAULT_LEAN_DEV_ARTIFACT_CACHE_MAX_GB
 
     @classmethod
     def load(cls, path: Path | None = None) -> "ColabConfig":
@@ -244,6 +256,7 @@ class ColabConfig:
         deny_tools_raw = auto_sec.get("deny_tools", [])
         auto_deny_tools = tuple(str(t) for t in deny_tools_raw) if isinstance(deny_tools_raw, list) else ()
         auto_max_bundle_mb = float(auto_sec.get("max_bundle_mb", DEFAULT_AUTO_MAX_BUNDLE_MB))
+        auto_high_mem = bool(auto_sec["high_mem"]) if "high_mem" in auto_sec else None
 
         size_bias_min = max(0.0, float(pick(routing_sec, "size_bias_min", DEFAULT_SIZE_BIAS_MIN)))
         size_bias_rss_mb = max(0.0, float(pick(routing_sec, "size_bias_rss_mb", DEFAULT_SIZE_BIAS_RSS_MB)))
@@ -264,6 +277,16 @@ class ColabConfig:
             else dict(DEFAULT_CU_PER_HOUR_GPU)
         )
 
+        lean_sec = data.get("lean", {}) if isinstance(data.get("lean"), dict) else {}
+        lean_dev_artifact_cache = bool(lean_sec.get("dev_artifact_cache", True))
+        try:
+            lean_dev_artifact_cache_max_gb = float(
+                lean_sec.get("dev_artifact_cache_max_gb", DEFAULT_LEAN_DEV_ARTIFACT_CACHE_MAX_GB)
+            )
+        except (TypeError, ValueError):
+            lean_dev_artifact_cache_max_gb = DEFAULT_LEAN_DEV_ARTIFACT_CACHE_MAX_GB
+        lean_dev_artifact_cache_max_gb = max(0.0, lean_dev_artifact_cache_max_gb)
+
         return cls(
             colab_bin=colab_bin,
             auth=auth,
@@ -274,6 +297,7 @@ class ColabConfig:
             balance_floor_cu=floor,
             daily_budget_cu=daily,
             max_active_sessions=max_sessions,
+            max_runtimes=max(1, int(pick(budget_sec, "max_runtimes", DEFAULT_MAX_RUNTIMES))),
             queue_threshold=queue_n,
             hot_chip_c=hot_c,
             est_min_threshold=est_min_threshold,
@@ -287,6 +311,7 @@ class ColabConfig:
             auto_extra_tools=auto_extra_tools,
             auto_deny_tools=auto_deny_tools,
             auto_max_bundle_mb=auto_max_bundle_mb,
+            auto_high_mem=auto_high_mem,
             size_bias_min=size_bias_min,
             size_bias_rss_mb=size_bias_rss_mb,
             size_bias_cu_margin=size_bias_cu_margin,
@@ -296,6 +321,8 @@ class ColabConfig:
             refill_day=refill_day,
             cu_per_hour_cpu=cu_cpu,
             cu_per_hour_gpu=gpu_estimates,
+            lean_dev_artifact_cache=lean_dev_artifact_cache,
+            lean_dev_artifact_cache_max_gb=lean_dev_artifact_cache_max_gb,
             **cls._pool_fields(pick, budget_sec, data),
         )
 
@@ -333,6 +360,7 @@ class ColabConfig:
             "pool_tick_ease_idle_min": max(0.0, num("tick_ease_idle_min", DEFAULT_POOL_TICK_EASE_IDLE_MIN)),
             "pool_build_max_bytes": max(1, int(build_gb * (1024 ** 3))),
             "pool_high_mem": bool(raw.get("high_mem", True)),
+            "pool_spare_when_push": bool(raw.get("spare_when_push", False)),
             "pool_cache_dir": str(raw.get("drive_cache_dir", DEFAULT_POOL_CACHE_DIR)).strip("/"),
             "pool_cache_repos": repos,
             "pool_pace_hook": str(raw.get("pace_hook", "") or "").strip(),
@@ -502,6 +530,31 @@ def drive_consent_requested(res: "CmdResult") -> bool:
 cli_deadline: ContextVar[float | None] = ContextVar("colab_cli_deadline", default=None)
 
 
+# BROWSER=false alone only adds a failing first choice. Python can then
+# fall through to macOS Launch Services. Keep the CLI interpreter and disable
+# browser dispatch inside this child only, including implicit Drive requests.
+_NO_BROWSER = """import runpy, sys, webbrowser
+def deny(*args, **kwargs):
+    return False
+webbrowser.open = webbrowser.open_new = webbrowser.open_new_tab = deny
+sys.argv = sys.argv[1:]
+runpy.run_path(sys.argv[0],run_name='__main__')
+"""
+
+
+def unattended_cli(cmd: list[str]) -> list[str]:
+    path = shutil.which(cmd[0])
+    if path:
+        try:
+            with open(path, 'rb') as f:
+                first = f.readline(512).strip()
+            if re.fullmatch(rb'#!/[^\r\n]+/python[0-9.]*',first):
+                return [os.fsdecode(first[2:]), '-I', '-c', _NO_BROWSER, path, *cmd[1:]]
+        except OSError:
+            pass
+    return cmd
+
+
 class ColabCLI:
     """Thin subprocess wrapper over ``colab --auth <mode>``."""
 
@@ -520,10 +573,10 @@ class ColabCLI:
         try:
             # Automation never opens a browser or waits at a prompt (owner, 11 Dec 2026: login
             # pages from unknown agents are "not a reliable way of doing infrastructure").
-            # BROWSER=false makes Python's webbrowser fail, no stdin and a new session (no
+            # The child denies webbrowser calls. No stdin and a new session (no
             # controlling terminal, so /dev/tty cannot be opened) stop the CLI waiting for Enter.
             proc = subprocess.run(
-                cmd,
+                unattended_cli(cmd),
                 text=True,
                 capture_output=True,
                 check=False,
@@ -702,14 +755,19 @@ class ColabCLI:
             ]
             sub_env = dict(os.environ)
             sub_env["PYTHONUNBUFFERED"] = "1"
+            # Same rule as ColabCLI.run: automation never opens a browser. Without this the streaming
+            # path let the CLI open Google's Drive consent page on the owner's screen (14 Dec 2026).
+            sub_env["BROWSER"] = "false"
             try:
                 proc = subprocess.Popen(
-                    cmd,
+                    unattended_cli(cmd),
                     stdout=subprocess.PIPE,
                     stderr=subprocess.PIPE,
                     text=True,
                     bufsize=1,
                     env=sub_env,
+                    stdin=subprocess.DEVNULL,
+                    start_new_session=True,
                 )
             except OSError as exc:
                 return CmdResult(returncode=127, stdout="", stderr=str(exc), timed_out=False)
@@ -873,6 +931,10 @@ env["COLAB_RUN_OUT"] = "/content/out"
 env["COLAB_RUN_CHECKPOINT_DIR"] = ckpt_dir
 env["COLAB_RUN_RESUME"] = "1" if (FORCE_RESUME or checkpoints_found > 0) else "0"
 env["COLAB_RUN_GPU"] = "1" if has_gpu else "0"
+# A dedicated runtime never uses Lake's development artifact cache: such a job may be an
+# independent verification, which builds from source.
+env["LAKE_ARTIFACT_CACHE"] = "false"
+env.pop("LAKE_CACHE_DIR", None)
 env["_COLAB_RUN_CMD_JSON"] = json.dumps(CMD)
 env["_COLAB_RUN_DRIVE_OUT"] = DRIVE_OUT_DIR or ""
 
@@ -1489,7 +1551,14 @@ class JobSpec:
     daily_budget_cu: float | None = None
     estimated_cu: float = 0.0
     no_pool: bool = False
-    no_pool_reason: str | None = "--no-pool"  # None for run, which always uses a dedicated runtime.
+    no_pool_reason: str | None = "--no-pool"  # None for an ordinary dedicated run.
+    prefer_pool: bool = False
+    pool_fallback: str | None = None
+    wait_timeout: float = DEFAULT_ADMISSION_TIMEOUT_S
+
+    @property
+    def queue_for_pool(self) -> bool:
+        return self.prefer_pool and self.pool_fallback != "dedicated"
 
 
 def resolve_durable_checkpoints(spec: JobSpec) -> tuple[bool, bool, str | None]:
@@ -1762,13 +1831,6 @@ def _launch_dedicated_submit(
 ) -> CmdResult:
     session = manifest["session"]
     staging = tar_path.parent
-    res_new = cli.new_session(session, gpu=manifest["gpu"], high_mem=spec.high_mem)
-    if res_new.returncode != 0:
-        raise ColabError(
-            f"could not provision Colab runtime for {session!r}: "
-            f"{cli_detail(res_new)}"
-        )
-
     if manifest["use_drive"]:
         res_dm = cli.drivemount(session, cfg.drive_mount)
         if res_dm.returncode == DRIVE_CONSENT_RC and manifest["drive_auto_enabled"]:
@@ -1893,7 +1955,7 @@ def _submit_pool_skip_reason(spec: JobSpec, gpu: str, use_drive: bool, retry: bo
         return f"est-cu >= {DEFAULT_DURABLE_CHECKPOINT_EST_CU:g}"
     if use_drive or spec.drive_subdir:
         return "Drive/durable checkpoints requested"
-    if spec.git_ref:
+    if spec.git_ref and not spec.prefer_pool:
         return "--git-ref"
     if spec.requirements:
         return "--requirements"
@@ -1966,7 +2028,8 @@ def _submit_job_locked(
         "durable_checkpoint_warning": durable_warning,
         "drive_checkpoint_dir": ckpt_dir,
         "drive_out_dir": drive_out_dir,
-        "max_restarts": spec.max_restarts,
+        # A resume uses a dedicated runtime. Keep pool-only requests on the pool.
+        "max_restarts": 0 if spec.queue_for_pool else spec.max_restarts,
         "poll_interval_s": spec.poll_interval_s,
         "heartbeat_interval_s": spec.heartbeat_interval_s,
         "balance_start_cu": existing.get("balance_start_cu", usage.balance_cu),
@@ -1977,6 +2040,7 @@ def _submit_job_locked(
     }
     try:
         assert tar_path is not None
+        subcommand = "run" if spec.prefer_pool else "submit"
         reason = _submit_pool_skip_reason(spec, gpu, use_drive, attempt != 1 or force_resume or jdir.exists())
         res_exec = None
         if not spec.no_pool and reason is None:
@@ -1986,17 +2050,25 @@ def _submit_job_locked(
                 res_exec = try_submit_on_pool(spec, cfg, cli, tar_path, manifest)
             except PoolUnavailable as exc:
                 reason = str(exc)
+        admission = nullcontext()
         if res_exec is None:
+            if spec.queue_for_pool:
+                raise ColabError(f"cannot run on the warm pool: {reason}")
             if reason is not None:
-                report_pool_fallback(cfg, "submit", reason, err_out)
-            res_exec = _launch_dedicated_submit(spec, cfg, cli, manifest, tar_path, force_resume=force_resume)
+                report_pool_fallback(cfg, subcommand, reason, err_out)
+            from fleet.colab_pool import dedicated_runtime
+
+            admission = dedicated_runtime(cfg, cli, session, gpu, spec.high_mem, spec.wait_timeout)
+        with admission:
+            if res_exec is None:
+                res_exec = _launch_dedicated_submit(spec, cfg, cli, manifest, tar_path, force_resume=force_resume)
+            manifest.update(status="running", launch_output=res_exec.stdout.strip())
+            save_manifest(cfg.state_dir, spec.job_id, manifest)
     finally:
         if tmpdir is not None:
             tmpdir.cleanup()
 
     session = manifest["session"]
-    manifest.update(status="running", launch_output=res_exec.stdout.strip())
-    save_manifest(cfg.state_dir, spec.job_id, manifest)
     append_ledger(
         cfg.state_dir,
         {
@@ -2012,7 +2084,7 @@ def _submit_job_locked(
         },
     )
     if manifest.get("pool_token"):
-        print(f"colab-run submit: ran on warm pool session {session}", file=err_out, flush=True)
+        print(f"colab-run {subcommand}: ran on warm pool session {session}", file=err_out, flush=True)
     return manifest
 
 
@@ -2034,6 +2106,7 @@ def watch_job(
     cli: ColabCLI,
     *,
     max_reattach: int = 6,
+    deadline: float | None = None,
     auto_resume: bool = True,
     heartbeat_interval_s: int | None = None,
     fetch_every_s: float = 0.0,
@@ -2127,6 +2200,14 @@ def watch_job(
         session_lost = False
         reattach_failures = 0
         while reattach_failures < max_reattach:
+            if deadline is not None:
+                current = load_manifest(cfg.state_dir, job_id)
+                if current.get("exit_code") is not None:
+                    return True, current["exit_code"]
+                remaining = deadline - monotonic_fn()
+                if remaining <= 0 or current.get("pool_released_at") or current.get("sweep_event"):
+                    return False, None
+                poll_timeout = min(poll_timeout, remaining)
             saw_poll_alive = False
             poll_probe: dict[str, Any] = {}
 
@@ -2182,10 +2263,24 @@ def watch_job(
                 except OSError:
                     pass
 
-            m_done = re.search(r"JOB FINISHED exit_code=(\S+)", res.stdout)
+            poll_alive = saw_poll_alive and res.returncode == 0 and not res.timed_out
+            if deadline is None:
+                m_done = re.search(r"JOB FINISHED exit_code=(\S+)", res.stdout)
+            else:
+                # Require the final protocol line from a complete watch response.
+                output = res.stdout if not res.timed_out and not res.returncode else ""
+                m_done = re.search(r"(?m)^JOB FINISHED exit_code=(-?\d+)\s*\Z", output)
+            rc = None
             if m_done:
                 raw_rc = m_done.group(1)
                 rc = int(raw_rc) if raw_rc.lstrip("-").isdigit() else None
+            elif deadline is not None and not poll_alive:
+                # A dropped stream can advance .watch_offset without delivering
+                # the log or exit marker. Keep the lease until status confirms exit.
+                rc = _wait_for_exit(job_id, cfg, cli, deadline, sleep_fn, monotonic_fn)
+                if rc is None:
+                    return False, None
+            if m_done or rc is not None:
                 current = save_watch_status("finished" if rc == 0 else "failed", exit_code=rc)
                 return True, current.get("exit_code")
 
@@ -2193,7 +2288,6 @@ def watch_job(
                 current = save_watch_status("failed")
                 return current.get("exit_code") is not None, current.get("exit_code")
 
-            poll_alive = saw_poll_alive and res.returncode == 0 and not res.timed_out
             now_m = monotonic_fn()
             if hb_interval > 0 and (now_m - last_hb_mono) >= hb_interval:
                 _emit_heartbeat(poll_probe or ({"alive": True} if poll_alive else {}))
@@ -2214,12 +2308,21 @@ def watch_job(
                 if not (Path.home() / ".local/state/METERED_LINK").exists():
                     last_fetch_mono = now_m
                     try:
-                        snap = fetch_job(job_id, cfg, cli, pack_timeout_s=SNAPSHOT_PACK_TIMEOUT_S)
+                        if deadline is None:
+                            snap = fetch_job(job_id, cfg, cli, pack_timeout_s=SNAPSHOT_PACK_TIMEOUT_S)
+                        else:
+                            budget = min(SNAPSHOT_PACK_TIMEOUT_S, (deadline - monotonic_fn()) / 2)
+                            if budget < 1:
+                                continue
+                            snap = fetch_job(job_id, cfg, cli, pack_timeout_s=budget, download_timeout_s=budget)
                         print(f"[colab-run] snapshot of outputs saved to {snap}", file=out, flush=True)
                     except (ColabError, OSError, tarfile.TarError) as exc:
                         print(f"[colab-run] snapshot failed (job keeps running): {exc}", file=out, flush=True)
             if poll_alive:
-                sleep_fn(max(0.0, float(poll_s)))
+                delay = float(poll_s)
+                if deadline is not None:
+                    delay = min(delay, deadline - monotonic_fn())
+                sleep_fn(max(0.0, delay))
 
         if not session_lost:
             return False, None
@@ -2239,6 +2342,9 @@ def watch_job(
                         return current.get("exit_code") is not None, current.get("exit_code")
                 elif not confirm_submit_lost(cfg, cli, current):
                     return False, None  # A failed watch or status call alone cannot authorize replay.
+        # A disconnected attempt must no longer occupy the local admission slot
+        # needed by its replacement, including on a one-runtime account.
+        save_watch_status("disconnected")
         attempt = int(manifest.get("attempt", 1))
         if attempt > max_restarts:
             print(
@@ -2246,7 +2352,6 @@ def watch_job(
                 file=sys.stderr,
                 flush=True,
             )
-            save_watch_status("disconnected")
             return False, None
 
         print(
@@ -2271,6 +2376,7 @@ def resume_job(
     cli: ColabCLI,
     *,
     expected_session: str | None = None,
+    wait_timeout: float = DEFAULT_ADMISSION_TIMEOUT_S,
     policy_check: Callable[[ColabCLI, ColabConfig, JobSpec], tuple[UsageInfo, dict[str, Any]]] | None = None,
     file_resolver: Callable[[Path, Sequence[str], ColabConfig], list[str]] | None = None,
 ) -> dict[str, Any]:
@@ -2281,6 +2387,7 @@ def resume_job(
     next_attempt = int(manifest.get("attempt", 1)) + 1
     spec = JobSpec(
         job_id=job_id,
+        wait_timeout=wait_timeout,
         command=list(manifest["command"]),
         source_dir=Path(manifest["source_dir"]) if manifest.get("source_dir") else None,
         git_ref=manifest.get("git_ref"),
@@ -2542,6 +2649,31 @@ def status_job(
         timed_out=timed_out,
         partial_errors=partial_errors,
     )
+
+
+def _wait_for_exit(
+    job_id: str, cfg: ColabConfig, cli: ColabCLI, deadline: float,
+    sleep: Callable[[float], None], monotonic: Callable[[], float],
+) -> int | None:
+    """Recover an interrupted watch without restarting or stopping the job."""
+    delay = 2.0
+    while True:
+        # The pool collector may already have fetched the job and recycled its runtime.
+        manifest = load_manifest(cfg.state_dir, job_id)
+        if manifest.get("exit_code") is not None:
+            return manifest["exit_code"]
+        remaining = deadline - monotonic()
+        if remaining <= 0 or manifest.get("pool_released_at") or manifest.get("sweep_event"):
+            return None
+        status = status_job(job_id, cfg, cli, timeout_s=min(DEFAULT_STATUS_TIMEOUT_S, remaining))
+        # Only the leading status record is authoritative. The log tail can contain
+        # arbitrary text, including output from a different invocation.
+        header = status.remote_output.partition("--- run.log tail ---")[0]
+        match = re.search(r"(?m)^state=finished exit_code=(-?\d+)\s*$", header)
+        if match and not status.timed_out:
+            return int(match[1])
+        sleep(max(0.0, min(delay, deadline - monotonic())))
+        delay = min(30.0, delay * 2)
 
 
 def format_status_result(res: StatusResult) -> str:
@@ -3166,6 +3298,13 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--config", type=Path, default=None, help="Path to colab.toml")
     sub = ap.add_subparsers(dest="subcmd", required=True)
 
+    def add_wait_timeout(parser: argparse.ArgumentParser) -> None:
+        parser.add_argument(
+            "--wait-timeout", type=int, metavar="SECONDS",
+            help=f"Limit runtime admission to this many seconds (default {DEFAULT_ADMISSION_TIMEOUT_S}). "
+                 "For run, an explicit limit also bounds the wait for exit after launch.",
+        )
+
     p_usage = sub.add_parser("usage", help="Print Colab compute-unit balance, burn rate, and budget status")
     p_usage.add_argument("--json", action="store_true", help="Emit machine-readable JSON")
     p_usage.add_argument(
@@ -3196,9 +3335,15 @@ def build_parser() -> argparse.ArgumentParser:
                          "Submit returns after launch. Use the job ID to watch or fetch outputs.")
             if name in ("submit", "start") else None,
         )
+        add_wait_timeout(p)
         if name in ("submit", "start"):
             p.add_argument("--no-pool", action="store_true",
                            help="Start a fresh runtime even when a warm CPU pool session can take this job")
+        else:
+            p.add_argument("--prefer-pool", action="store_true",
+                           help="Queue for a warm CPU session. Git refs must provide their own setup.")
+            p.add_argument("--pool-fallback", choices=("dedicated",),
+                           help="With --prefer-pool, allow a dedicated runtime if none is free")
         p.add_argument("--job", "--session", dest="job_id", default=None, help="Job/session identifier")
         p.add_argument("--dir", dest="source_dir", type=Path, default=None, help="Source directory (default: cwd)")
         p.add_argument("--git-ref", default=None, help="Git ref to export via git archive instead of working dir")
@@ -3256,6 +3401,8 @@ def build_parser() -> argparse.ArgumentParser:
     for name in ("watch", "status", "fetch", "stop", "resume"):
         p = sub.add_parser(name, help=f"{name.capitalize()} an existing Colab job")
         p.add_argument("job_id", help="Job identifier")
+        if name == "resume":
+            add_wait_timeout(p)
         if name == "watch":
             p.add_argument("--no-auto-resume", action="store_true", help="Do not auto-resume on runtime disconnect")
             p.add_argument(
@@ -3314,12 +3461,13 @@ def build_parser() -> argparse.ArgumentParser:
         help="Warm Colab sessions: up, status, report, down, or tick (bring the pool up around demand)",
     )
     p_pool.add_argument("action", choices=("up", "status", "report", "down", "tick"))
+    add_wait_timeout(p_pool)
     p_pool.add_argument("--days", type=int, default=7, help="report: UTC days including today (default 7)")
     p_pool.add_argument(
         "--size",
         type=int,
         default=None,
-        help="Sessions to keep up (default: the cap, at most 2, leaving a slot for one-off jobs)",
+        help="Sessions to keep up (default: the cap, at most 2)",
     )
     p_pool.add_argument("--json", action="store_true", help="Emit JSON output")
     p_pool.add_argument(
@@ -3333,6 +3481,7 @@ def build_parser() -> argparse.ArgumentParser:
         help="Automatically bundle worktree, bootstrap toolchain, run on Colab, stream logs, and sync outputs back",
     )
     p_auto.add_argument("--job", "--session", dest="job_id", default=None, help="Job/session identifier")
+    add_wait_timeout(p_auto)
     p_auto.add_argument("--dir", dest="source_dir", type=Path, default=None, help="Working directory (default: cwd)")
     p_auto.add_argument(
         "--gpu",
@@ -3374,6 +3523,7 @@ def _spec_from_args(args: argparse.Namespace, command: list[str], cfg: ColabConf
         prefix = "colab"
     job_id = sanitize_job_id(args.job_id) if args.job_id else generate_job_id(prefix)
     no_pool = getattr(args, "no_pool", False)
+    prefer_pool = getattr(args, "prefer_pool", False)
     wants_restarts = args.max_restarts is not None and args.max_restarts > 0
     no_pool_reason = "--max-restarts requested" if wants_restarts and not no_pool else "--no-pool"
     return JobSpec(
@@ -3395,8 +3545,11 @@ def _spec_from_args(args: argparse.Namespace, command: list[str], cfg: ColabConf
         heartbeat_interval_s=cfg.heartbeat_interval_s if args.heartbeat is None else args.heartbeat,
         floor_cu=args.floor,
         daily_budget_cu=args.daily_budget,
-        no_pool=(args.subcmd == "run" or no_pool or wants_restarts),
-        no_pool_reason=None if args.subcmd == "run" else no_pool_reason,
+        no_pool=(args.subcmd == "run" and not prefer_pool) or no_pool or wants_restarts,
+        no_pool_reason=None if args.subcmd == "run" and not prefer_pool else no_pool_reason,
+        prefer_pool=prefer_pool,
+        pool_fallback=getattr(args, "pool_fallback", None),
+        wait_timeout=args.wait_timeout or DEFAULT_ADMISSION_TIMEOUT_S,
         estimated_cu=float(args.est_cu or 0.0),
     )
 
@@ -3410,6 +3563,10 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     ap = build_parser()
     args = ap.parse_args(raw_argv)
+    if getattr(args, "wait_timeout", None) is not None and args.wait_timeout <= 0:
+        ap.error("--wait-timeout must be positive")
+    if getattr(args, "pool_fallback", None) and not args.prefer_pool:
+        ap.error("--pool-fallback requires --prefer-pool")
     cfg = ColabConfig.load(args.config)
     if args.subcmd == "pool" and args.action == "report":
         from fleet.colab_pool import format_pool_report, pool_report
@@ -3488,7 +3645,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                     print(format_pool_tick(payload))
                 return 0
             if args.action == "up":
-                payload = pool_up(cfg, cli, args.size)
+                payload = pool_up(cfg, cli, args.size, wait_timeout=args.wait_timeout or DEFAULT_ADMISSION_TIMEOUT_S)
             elif args.action == "down":
                 payload = pool_down(cfg, cli)
             else:
@@ -3635,21 +3792,27 @@ def main(argv: Sequence[str] | None = None) -> int:
             rc: int | None = None
             out_dir: Path | None = None
             stop_info: dict[str, Any] | None = None
+            deadline = time.monotonic() + args.wait_timeout if args.wait_timeout else None
             try:
                 finished, rc = watch_job(
-                    spec.job_id, cfg, cli, fetch_every_s=0.0 if manifest.get("use_drive") else 600.0
+                    spec.job_id, cfg, cli, fetch_every_s=0.0 if manifest.get("use_drive") else 600.0,
+                    deadline=deadline,
                 )
                 if finished:
                     out_dir = fetch_job(spec.job_id, cfg, cli)
+                elif deadline is not None:
+                    print(f"colab-run: no confirmed exit for {spec.job_id} within {args.wait_timeout}s, "
+                          "leaving the session alone", file=sys.stderr, flush=True)
             finally:
                 try:
-                    stop_info = stop_job(
-                        spec.job_id,
-                        cfg,
-                        cli,
-                        check_liveness=not finished,
-                        fetch_before_stop=not finished,
-                    )
+                    if finished or deadline is None:
+                        stop_info = stop_job(
+                            spec.job_id,
+                            cfg,
+                            cli,
+                            check_liveness=not finished,
+                            fetch_before_stop=not finished,
+                        )
                 except JobActiveError as exc:
                     print(
                         f"colab-run: leaving live session running ({exc})",
@@ -3771,7 +3934,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                     cwd,
                     cfg,
                     gpu=args.gpu,
-                    high_mem=bool(args.high_mem),
+                    high_mem=True if args.high_mem else None,
                     pull_paths=list(args.pull or []),
                 )
                 if args.json:
@@ -3794,9 +3957,10 @@ def main(argv: Sequence[str] | None = None) -> int:
                 cfg,
                 cli,
                 gpu=args.gpu,
-                high_mem=bool(args.high_mem),
+                high_mem=True if args.high_mem else None,
                 pull_paths=list(args.pull or []),
                 job_id=args.job_id,
+                wait_timeout=args.wait_timeout or DEFAULT_ADMISSION_TIMEOUT_S,
                 poll_interval_s=(
                     DEFAULT_AUTO_POLL_INTERVAL_S if args.poll is None else int(args.poll)
                 ),
@@ -3818,7 +3982,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             return res.exit_code
 
         if args.subcmd == "resume":
-            manifest = resume_job(args.job_id, cfg, cli)
+            manifest = resume_job(args.job_id, cfg, cli, wait_timeout=args.wait_timeout or DEFAULT_ADMISSION_TIMEOUT_S)
             print(f"resumed job={manifest['job_id']} session={manifest['session']} attempt={manifest['attempt']}")
             return 0
     except ColabUnavailableError as exc:

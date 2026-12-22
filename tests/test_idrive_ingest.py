@@ -58,6 +58,37 @@ class Plan(unittest.TestCase):
         self.assertTrue(out[0]["missing"])
 
 
+class SourceCount(unittest.TestCase):
+    def test_excluded_directories_are_pruned_without_losing_similar_names(self):
+        import subprocess, tempfile, shlex
+        from unittest.mock import patch
+        with tempfile.TemporaryDirectory() as tmp:
+            for name in ['.lake/out', 'a/target/debug/out', 'target/debug2/save',
+                         'target/debugger', 'node_modules', 'line\nbreak', 'a/.lake2/file']:
+                path = Path(tmp, name)
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.touch()
+
+            def execute(config, script, timeout):
+                result = subprocess.run(script.replace('/backup', shlex.quote(tmp)), shell=True,
+                                        text=True, capture_output=True)
+                return result.returncode, result.stdout, result.stderr
+
+            with patch.object(M, 'exec_', side_effect=execute):
+                self.assertEqual(M.count_source_files({}), 7)
+                self.assertEqual(M.count_source_files(dict(client_excludes=[
+                    '.lake/', 'target/debug/', 'node_modules/'])), 5)
+        with patch.object(M, 'exec_', side_effect=execute):
+            self.assertIsNone(M.count_source_files({}))
+
+    def test_bad_exclusions_never_reduce_the_expected_count(self):
+        from unittest.mock import patch
+        with patch.object(M, 'exec_') as execute:
+            for entry in ['*/', '../', 'foo//', '/abs/', 'a/./', 'file', '', None]:
+                self.assertIsNone(M.count_source_files(dict(client_excludes=[entry])))
+            execute.assert_not_called()
+
+
 class Coverage(unittest.TestCase):
     def test_every_volume_is_a_source_inside_one_or_has_a_reason(self):
         c = cfg(sources=[{"name": "A", "path": "/V/A"}, {"name": "T", "path": "/V/T/sub"}],
@@ -426,9 +457,13 @@ class CycleTransitions(unittest.TestCase):
             start={'at':100,'spec':signature,'sources':[sources[0]['name']],
                    'source_paths':{sources[0]['name']:{'path':sources[0]['path'],'masks':[]}}}
             observed={'running':False,'last_start':start,'last_success':{'epoch':110,'status':'Success','failed':0,'considered':1,'backed_up':1,'present':0},'spec':signature}
+            phase['client_excludes'] = ['.lake/']
             (state/'cycle.json').write_text(json.dumps({'phase':'laptop','phase_config':phase,'receipts':{}}))
-            with patch.object(M,'STATE',state),patch.object(M.time,'time',return_value=100000),patch.object(M,'tick',side_effect=[observed,{'running':True}]) as tick,patch.object(M,'exec_',return_value=(0,'1','')):
+            with patch.object(M,'STATE',state),patch.object(M.time,'time',return_value=100000),patch.object(M,'tick',side_effect=[observed,{'running':True}]) as tick,patch.object(M,'exec_',return_value=(0,'1','')) as execute:
                 result=M.cycle(base)
+            self.assertIn('*/.lake', execute.call_args.args[1])
+            self.assertEqual(result['held'],{sources[0]['name']:110})
+            self.assertFalse(tick.call_args_list[-1].kwargs['publish'])
             self.assertEqual(result['cycle']['phase'],'bulk')
             self.assertIsNone(result['last_full_success_epoch'])
             self.assertEqual(result['scope_receipts'][0]['paths'],[str(root/'data/laptop')])
@@ -463,11 +498,13 @@ class CycleTransitions(unittest.TestCase):
                    'source_paths':{sources[0]['name']:{'path':sources[0]['path'],'masks':[]}}}
             observed={'running':False,'last_start':start,'last_success':{'epoch':110,'status':'Success','failed':0,'considered':1,'backed_up':1,'present':0},'spec':signature}
             (state/'cycle.json').write_text(json.dumps({'phase':'laptop','phase_config':phase,'receipts':{}}))
-            with patch.object(M,'STATE',state),patch.object(M.time,'time',return_value=100000),patch.object(M,'tick',side_effect=[observed,{'running':True}]) as tick,patch.object(M,'exec_',return_value=(0,'2','')):
+            with patch.object(M,'STATE',state),patch.object(M.time,'time',return_value=100000),patch.object(M,'tick',side_effect=[observed,{'running':True,'held':{'unverified':110}}]) as tick,patch.object(M,'exec_',return_value=(0,'2','')):
                 result=M.cycle(base)
             self.assertEqual(result['cycle']['phase'],'laptop')
             self.assertIsNone(result['last_full_success_epoch'])
             self.assertEqual(result['scope_receipts'],[])
+            self.assertEqual(result['held'],{})
+            self.assertEqual(json.loads((state/'status.json').read_text())['held'],{})
             self.assertIn('file-count verification failed', result['problems'][0])
 
     def test_old_narrow_success_is_not_recorded_as_bulk(self):
@@ -678,6 +715,22 @@ class TickSecurity(unittest.TestCase):
         self.assertTrue(any("Gone" in p and "unopenable" in p for p in status["problems"]))
         self.assertFalse(any("Later" in p for p in status["problems"]))
         self.assertNotIn("Gone", status.get("mounted") or [])
+
+    def test_partial_count_cannot_credit_success(self):
+        sources = [{"name": "A", "path": "/data/a", "masks": [], "waiting": None, "missing": False}]
+        spec = M.spec_hash(cfg(), sources)
+        success = {"epoch": self.NOW - 40, "status": "Success", "failed": 0, "considered": 100000}
+        previous = {"login_backup_at": self.NOW, "held": {"A": 100},
+                    "last_start": {"at": self.NOW - 50, "spec": spec, "sources": ["A"]},
+                    "coverage": {"source_considered": {"A": 100000}}}
+        def exec_(_cfg, script, timeout=60):
+            if "find /backup" in script:
+                return 1, "100000\n", "read error"
+            return 0, "", ""
+        status = self.run_tick(cfg(), previous, sources, runs=[success], exec_=exec_,
+                               container=(True, spec))
+        self.assertTrue(any("source file count failed" in p for p in status["problems"]))
+        self.assertEqual(status["held"].get("A"), 100)
 
     def test_a_wide_gap_is_a_problem_and_is_not_held(self):
         sources = [{"name": "A", "path": "/data/a", "masks": [], "waiting": None, "missing": False}]

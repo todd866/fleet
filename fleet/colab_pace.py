@@ -310,6 +310,8 @@ class Pace:
     # CU that will be left over at the refill if the burn stays as it is.
     shortfall_cu: float | None = None
     push_hours: float | None = None
+    # A reporting scenario only. Keep the budget guard and routing rate conservative.
+    account_days_to_floor: float | None = None
 
     def as_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -381,6 +383,18 @@ def compute_pace(
     candidates = [r for r in (ledger_rate, bal_rate) if r is not None]
     actual = round(max(candidates), 4) if candidates else None
 
+    # Simultaneous jobs can each see the same account balance drop. Interpret
+    # that drop once for the forecast, without changing the routing decision.
+    floor = ramped_floor(cfg.balance_floor_cu, end_floor, days_left)
+    last = next((parse_iso(r.get("at")) for r in reversed(bal_rows)
+                 if _num(r.get("balance_cu")) is not None), None)
+    fresh = last is not None and dt.timedelta(0) <= ref - last <= dt.timedelta(hours=1)
+    account_days = None
+    if fresh and balance <= floor:
+        account_days = 0.0
+    elif fresh and bal_rate is not None and bal_rate > 0:
+        account_days = round((balance - floor) / bal_rate, 1)
+
     state = classify_burn(target, actual)
     began = push_since(cfg.state_dir, state, ref, persist=persist)
     ratio = round(min(1.0, actual / target), 4) if state == PUSH and actual is not None and target > 0 else (0.0 if state == PUSH else None)
@@ -394,7 +408,8 @@ def compute_pace(
         actual_cu_per_day=actual,
         ledger_cu_per_day=ledger_rate,
         balance_cu_per_day=bal_rate,
-        floor_cu=ramped_floor(cfg.balance_floor_cu, end_floor, days_left),
+        floor_cu=floor,
+        account_days_to_floor=account_days,
         end_floor_cu=end_floor,
         shortfall_ratio=ratio,
         shortfall_cu=round(max(0.0, target - actual), 4) * days if state == PUSH and actual is not None else None,
@@ -435,18 +450,25 @@ def format_pace(pace: Pace, gpu_hours: Sequence[dict[str, Any]] = ()) -> str:
         refill,
         f"Days to refill: {pace.days_to_refill:g}",
         f"Target: {pace.target_cu_per_day:.1f} CU/day to reach the {pace.end_floor_cu:.0f} CU end floor; "
-        f"actual (3 d): {pace.actual_cu_per_day:.1f} CU/day (ledger {pace.ledger_cu_per_day:.1f}, balance log "
+        f"routing estimate (3 d): {pace.actual_cu_per_day:.1f} CU/day (ledger {pace.ledger_cu_per_day:.1f}, balance log "
         + (f"{pace.balance_cu_per_day:.1f})" if pace.balance_cu_per_day is not None else "n/a)")
         + f" -> {pace.state}",
         f"Floor now: {pace.floor_cu:.0f} CU (mid-cycle guard; ramps to the end floor over the last 7 days)",
     ]
+    if pace.account_days_to_floor is not None:
+        lines.append(
+            f"At the observed account rate, about {pace.account_days_to_floor:g} days to today's floor "
+            "(no refills or expirations)."
+        )
+    if pace.balance_cu_per_day is not None and pace.ledger_cu_per_day > pace.balance_cu_per_day:
+        lines.append("The ledger can count the same account debit for overlapping jobs.")
     if pace.state == PUSH and pace.push_hours is not None and pace.push_hours >= PUSH_GPU_HINT_AFTER_H and pace.shortfall_cu is not None:
         parts = ", ".join(
             f"{g['hours']:g} h on {g['gpu']} ({g['rate_source']})" for g in gpu_hours if g.get("hours") is not None
         )
         lines.append(
-            f"PUSH for {pace.push_hours:.0f} h: about {pace.shortfall_cu:.0f} CU will be left at the refill. "
-            + (f"CPU runtimes cannot spend it; that is {parts} of GPU work." if parts else "CPU runtimes cannot spend it.")
-            + " GPU is opt-in only: colab-run auto --gpu <TYPE> -- <cmd>"
+            f"At the routing estimate, the projected surplus above the end floor is {pace.shortfall_cu:.0f} CU. "
+            + (f"That covers {parts} of GPU work. " if parts else "")
+            + "GPU is opt-in only: colab-run auto --gpu <TYPE> -- <cmd>"
         )
     return "\n".join(lines)

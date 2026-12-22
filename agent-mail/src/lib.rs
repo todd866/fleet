@@ -19,7 +19,7 @@ const USAGE: &str = "\
 #   agent-mail snippet              project instruction block for AGENTS.md / CLAUDE.md / rules
 #   agent-mail install [--provider claude|codex|cursor|gemini|agy|all] [NAME]
 #   agent-mail uninstall [--provider claude|codex|cursor|gemini|agy|all]
-#   agent-mail relay
+#   agent-mail relay [--mine]   (--mine: take only mail addressed to this Mac from the hosts file's workers)
 # Inbox: ~/.local/state/agent-mail/inbox.jsonl. Receipts: receipts.jsonl. Legacy marks: read.txt.
 {
 ";
@@ -1329,17 +1329,65 @@ fn relay_rewrite_message(raw: &str, worker: &str) -> Option<String> {
     serde_json::to_string(&v).ok()
 }
 
-fn cmd_relay() -> i32 {
+/// Remote half of `relay --mine`: take only the worker's outbox lines addressed to `me`, put the rest
+/// back for the main coordinator, and keep the taken lines in a per-coordinator file until delivery is
+/// confirmed. Re-running after a crash re-delivers only this coordinator's lines (at least once).
+fn mine_take_script(me: &str) -> String {
+    format!(
+        "d=~/.local/state/agent-mail; f=$d/outbox.jsonl; t=$d/outbox.jsonl.take-{me}; \
+         if [ ! -s $t ]; then [ -s $f ] || exit 0; mv $f $t || exit 0; \
+         grep -F '\"to\":\"{me}\"' $t > $t.n; grep -v -F '\"to\":\"{me}\"' $t >> $f; mv $t.n $t; fi; cat $t"
+    )
+}
+
+fn cmd_relay_mine(me: &str, d: &Path) -> i32 {
+    for h in read_hosts_file() {
+        let Some(out) = ssh_capture(&h, &mine_take_script(me)) else {
+            continue;
+        };
+        for m in out.lines().filter(|l| !l.trim().is_empty()) {
+            let to = serde_json::from_str::<Value>(m)
+                .ok()
+                .and_then(|v| v.get("to").and_then(|x| x.as_str()).map(str::to_string))
+                .unwrap_or_default();
+            // Only our own mail is ever taken; anything else that slipped in is filed, never forwarded.
+            let line = if to == me { relay_rewrite_message(m, &h) } else { None };
+            let (path, text) = match line {
+                Some(r) => (d.join("inbox.jsonl"), r),
+                None => (d.join("undeliverable.jsonl"), m.to_string()),
+            };
+            if let Err(e) = append_line(&path, &text) {
+                eprintln!("agent-mail: relay --mine append failed; worker batch retained: {e}");
+                return 1;
+            }
+        }
+        let _ = ssh_run(
+            &h,
+            &format!("t=~/.local/state/agent-mail/outbox.jsonl.take-{me}; cat $t >> ~/.local/state/agent-mail/outbox.sent.jsonl && : > $t"),
+            None,
+        );
+    }
+    0
+}
+
+fn cmd_relay(args: &[String]) -> i32 {
     let me = resolve_me();
     let d = match ensure_state() {
         Ok(d) => d,
         Err(_) => return 0,
     };
+    if args.iter().any(|a| a == "--mine") {
+        if !host_valid(&me) {
+            eprintln!("agent-mail: relay --mine needs a valid host name for this Mac");
+            return 2;
+        }
+        return cmd_relay_mine(&me, &d);
+    }
     let allowed = allowed_delivery_targets(&me);
 
     for h in read_hosts_file() {
-        let remote = "f=~/.local/state/agent-mail/outbox.jsonl; [ -s $f ] && mv $f $f.relaying && cat $f.relaying";
-        let Some(out) = ssh_capture(&h, remote) else {
+        let remote = format!("f=~/.local/state/agent-mail/outbox.jsonl; r=$f.relaying-{me}; [ -s $r ] || {{ [ -s $f ] && mv $f $r; }}; [ -s $r ] && cat $r");
+        let Some(out) = ssh_capture(&h, &remote) else {
             continue;
         };
         if out.trim().is_empty() {
@@ -1387,7 +1435,7 @@ fn cmd_relay() -> i32 {
         }
         let _ = ssh_run(
             &h,
-            "f=~/.local/state/agent-mail/outbox.jsonl.relaying; cat $f >> ~/.local/state/agent-mail/outbox.sent.jsonl && : > $f",
+            &format!("f=~/.local/state/agent-mail/outbox.jsonl.relaying-{me}; cat $f >> ~/.local/state/agent-mail/outbox.sent.jsonl && : > $f"),
             None,
         );
     }
@@ -1769,7 +1817,7 @@ pub fn run(argv: Vec<String>) -> i32 {
         Some("unread") => cmd_unread(&args[1..]),
         Some("status") => cmd_status(&args[1..]),
         Some("log") => cmd_log(&args[1..]),
-        Some("relay") => cmd_relay(),
+        Some("relay") => cmd_relay(&args[1..]),
         Some("install") => cmd_install(&args[1..]),
         Some("uninstall") => cmd_uninstall(&args[1..]),
         Some("snippet") => cmd_snippet(),

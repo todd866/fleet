@@ -918,3 +918,90 @@ fn gemini_is_first_class_and_agy_alias_normalizes_to_gemini() {
     let _ = fs::remove_dir_all(state);
     let _ = fs::remove_dir_all(config);
 }
+
+
+/// A fake ssh that runs the remote command for real against a fake worker home, so the shell side of
+/// `relay --mine` (take, put back, recover) is exercised, not just the Rust side.
+fn real_shell_ssh(state: &std::path::Path, worker_home: &std::path::Path) -> std::path::PathBuf {
+    let fake = state.join("shell-ssh.sh");
+    let script = format!(
+        "#!/bin/sh\nwhile [ \"$1\" != \"--\" ]; do shift; done; shift; shift\nexport HOME={home}\nexec sh -c \"$1\"\n",
+        home = worker_home.display()
+    );
+    fs::write(&fake, script).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&fake, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    fake
+}
+
+#[test]
+fn relay_mine_takes_only_own_mail_and_leaves_the_rest() {
+    let (state, config) = temp_dirs();
+    fs::write(config.join("hosts"), "worker1\n").unwrap();
+    fs::write(config.join("name"), "hub\n").unwrap();
+    let home = state.join("workerhome");
+    let wd = home.join(".local/state/agent-mail");
+    fs::create_dir_all(&wd).unwrap();
+    fs::write(
+        wd.join("outbox.jsonl"),
+        concat!(
+            "{\"id\":\"a1\",\"at\":\"t\",\"from\":\"w\",\"project\":\"demo\",\"text\":\"job\",\"to\":\"hub\"}\n",
+            "{\"id\":\"a2\",\"at\":\"t\",\"from\":\"w\",\"project\":\"\",\"text\":\"for laptop\",\"to\":\"laptop\"}\n",
+            "{\"id\":\"a3\",\"at\":\"t\",\"from\":\"w\",\"project\":\"\",\"text\":\"also\",\"to\":\"hub\"}\n",
+        ),
+    )
+    .unwrap();
+    let fake = real_shell_ssh(&state, &home);
+
+    let (code, _, _) = run_mail(&state, &config, Some(&fake), &["relay", "--mine"], None);
+    assert_eq!(code, 0);
+    let inbox = fs::read_to_string(state.join("inbox.jsonl")).unwrap();
+    assert!(inbox.contains("\"a1\"") && inbox.contains("\"a3\""), "own mail delivered: {inbox}");
+    assert!(!inbox.contains("\"a2\""), "laptop's mail must not be taken");
+    let left = fs::read_to_string(wd.join("outbox.jsonl")).unwrap();
+    assert!(left.contains("\"a2\"") && !left.contains("\"a1\""), "rest left for the coordinator: {left}");
+    let take = fs::read_to_string(wd.join("outbox.jsonl.take-hub")).unwrap();
+    assert!(take.is_empty(), "take file cleared after delivery");
+    assert!(!state.join("undeliverable.jsonl").exists());
+
+    // a second run with nothing new delivers nothing twice
+    let (code, _, _) = run_mail(&state, &config, Some(&fake), &["relay", "--mine"], None);
+    assert_eq!(code, 0);
+    let inbox2 = fs::read_to_string(state.join("inbox.jsonl")).unwrap();
+    assert_eq!(inbox2.matches("\"a1\"").count(), 1);
+    let _ = fs::remove_dir_all(&state);
+    let _ = fs::remove_dir_all(&config);
+}
+
+#[test]
+fn relay_mine_recovers_an_interrupted_take() {
+    let (state, config) = temp_dirs();
+    fs::write(config.join("hosts"), "worker1\n").unwrap();
+    fs::write(config.join("name"), "hub\n").unwrap();
+    let home = state.join("workerhome");
+    let wd = home.join(".local/state/agent-mail");
+    fs::create_dir_all(&wd).unwrap();
+    // a previous run took this line and died before delivery
+    fs::write(
+        wd.join("outbox.jsonl.take-hub"),
+        "{\"id\":\"b1\",\"at\":\"t\",\"from\":\"w\",\"project\":\"\",\"text\":\"x\",\"to\":\"hub\"}\n",
+    )
+    .unwrap();
+    fs::write(
+        wd.join("outbox.jsonl"),
+        "{\"id\":\"b2\",\"at\":\"t\",\"from\":\"w\",\"project\":\"\",\"text\":\"y\",\"to\":\"laptop\"}\n",
+    )
+    .unwrap();
+    let fake = real_shell_ssh(&state, &home);
+    let (code, _, _) = run_mail(&state, &config, Some(&fake), &["relay", "--mine"], None);
+    assert_eq!(code, 0);
+    let inbox = fs::read_to_string(state.join("inbox.jsonl")).unwrap();
+    assert!(inbox.contains("\"b1\""));
+    let left = fs::read_to_string(wd.join("outbox.jsonl")).unwrap();
+    assert!(left.contains("\"b2\""), "untouched: {left}");
+    let _ = fs::remove_dir_all(&state);
+    let _ = fs::remove_dir_all(&config);
+}

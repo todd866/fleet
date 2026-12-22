@@ -32,7 +32,7 @@ def read_report(incident, key=None, *, dir_fd=None):
 
 
 def report_details(incident, key=None, *, dir_fd=None):
-    """(verdict, sealed, mtime) from ONE read of report.md, opened without following a link. The
+    """(verdict, sealed, sha256) from ONE read of report.md, opened without following a link. The
     verdict and the seal are judged over the same bytes, so a file swapped between two looks
     cannot pass with one report's seal and another's verdict. Anything can write report.md;
     only a holder of the key can make the seal, which covers the incident's name and the bytes."""
@@ -59,20 +59,20 @@ def report_details(incident, key=None, *, dir_fd=None):
                     body = bool(decoder.decode(chunk).strip())
             if not (body or decoder.decode(b"", final=True).strip()):
                 return None, False, None
-            mtime = os.fstat(stream.fileno()).st_mtime
+            sha256 = digest.hexdigest()
     except (OSError, ValueError):
         return None, False, None
     if not key:
-        return first, False, mtime
+        return first, False, sha256
     try:
         with regular("report.seal") as stream:
             mark = stream.read(129)
         if len(mark) > 128:
-            return first, False, mtime
+            return first, False, sha256
     except (OSError, ValueError):
-        return first, False, mtime
+        return first, False, sha256
     return first, seal.same(mark.decode("ascii", "replace").strip(),
-                            seal.mac(key, "report", incident.name, digest.hexdigest())), mtime
+                            seal.mac(key, "report", incident.name, sha256)), sha256
 
 
 def saved_verdict(incident):

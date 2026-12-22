@@ -685,6 +685,7 @@ struct FleetApp: App {
                     .tag(FleetTab.controls)
             }
             .tint(FleetTheme.pass)
+            .preferredChrome()
             .task {
                 if model.isAnyConfigured {
                     await model.refreshAll()

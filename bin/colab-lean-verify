@@ -1,0 +1,86 @@
+#!/opt/homebrew/opt/python@3.15/bin/python3.15
+"""Build Lean modules and audit their axioms on Colab from a committed Git ref."""
+from __future__ import annotations
+
+import argparse
+from collections import Counter
+from contextlib import redirect_stdout
+from pathlib import Path
+import re
+import sys
+
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT))
+
+from fleet import colab  # noqa: E402
+
+
+class AuditStream:
+    """Stream live output and fill in any gaps from the final run.log."""
+
+    def __init__(self):
+        self.out = sys.stdout
+        self.seen = Counter()
+        self.failed = False
+
+    def write(self, text):
+        for line in text.splitlines():
+            self.seen[line] += 1
+            self.check(line)
+        return self.out.write(text)
+
+    def flush(self):
+        self.out.flush()
+
+    def check(self, line):
+        if line.startswith("AUDIT FAIL") or re.match(r"^\S+ build rc=-?[1-9]", line):
+            self.failed = True
+
+    def finish(self, log):
+        if log.is_file():
+            with log.open(encoding="utf-8", errors="replace") as fh:
+                for raw in fh:
+                    line = raw.rstrip("\n")
+                    self.check(line)
+                    if self.seen[line]:
+                        self.seen[line] -= 1
+                    else:
+                        print(line, file=self.out)
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
+    parser.add_argument("--dry-run", action="store_true", help="Show guarded bundle and remote script offline")
+    parser.add_argument("--pool-fallback", choices=("dedicated",),
+                        help="Allow a dedicated runtime instead of queuing for a warm session")
+    parser.add_argument("repo", metavar="REPO", type=Path)
+    parser.add_argument("branch", metavar="BRANCH")
+    parser.add_argument("modules", metavar="MODULE", nargs="+")
+    args = parser.parse_args(argv)
+    if not args.branch.strip() or args.branch.startswith("-"):
+        parser.error("expected a non-empty Git ref, not an option")
+    for module in args.modules:
+        if not re.fullmatch(r"[^\W\d][\w']*(?:\.[^\W\d][\w']*)*", module):
+            parser.error(f"invalid dotted Lean module name: {module!r}")
+
+    script = (ROOT / "fleet/colab_lean_verify.py").read_text(encoding="utf-8")
+    job_id = colab.generate_job_id("lean-verify")
+    command = [
+        "run", "--git-ref", args.branch, "--repo", str(args.repo.expanduser().resolve()),
+        "--allow", "lean/mathlib", "--job", job_id, "--wait-timeout", "2400",
+        "--prefer-pool", "--est-cu", "1", "--max-restarts", "0",
+        *(["--pool-fallback", args.pool_fallback] if args.pool_fallback else []),
+        *(["--dry-run"] if args.dry_run else []),
+        "--", "python3", "-u", "-c", script, *args.modules,
+    ]
+    if args.dry_run:
+        return colab.main(command)
+    stream = AuditStream()
+    with redirect_stdout(stream):
+        rc = colab.main(command)
+    stream.finish(colab.job_dir(colab.ColabConfig.load().state_dir, job_id) / "out/run.log")
+    return rc or int(stream.failed)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

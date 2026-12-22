@@ -182,6 +182,26 @@ def unexplained_masks(cfg):
     return out
 
 
+def count_source_files(cfg):
+    """Count regular files on the mounted scope, pruning literal client exclusions."""
+    excludes = cfg.get("client_excludes", [])
+    if not isinstance(excludes, list):
+        return None
+    paths = []
+    for entry in excludes:
+        if not isinstance(entry, str) or not re.fullmatch(r"(?:[a-zA-Z0-9_.-]+/)+", entry):
+            return None
+        if any(part in (".", "..") for part in entry[:-1].split("/")):
+            return None
+        paths.append("-path " + shlex.quote("*/" + entry[:-1]))
+    cmd = "find /backup "
+    if paths:
+        cmd += r"-type d \( " + " -o ".join(paths) + r" \) -prune -o "
+    cmd += r"-type f -print0 | LC_ALL=C tr -cd '\000' | wc -c"
+    rc, out, _err = exec_(cfg, "bash -o pipefail -c " + shlex.quote(cmd), 7200)
+    return int(out) if rc == 0 and out.strip().isdigit() else None
+
+
 def count_gap(on_disk, considered):
     """Share of files under /backup that the last successful run did not consider."""
     if not on_disk or considered is None:
@@ -650,7 +670,7 @@ def recreate_container(cfg, active, actions, problems, unmountable):
         args, spec = container_args(cfg, active, problems)
 
 
-def tick(cfg, dry=False):
+def tick(cfg, dry=False, *, publish=True):
     now = int(time.time())
     STATE.mkdir(parents=True, exist_ok=True)
     status_path = STATE / "status.json"
@@ -773,17 +793,17 @@ def tick(cfg, dry=False):
         # Once per successful run: does the client consider every file the sources hold?
         # Files the client is told to exclude (its own exclude list, mirrored in the config as
         # `client_excludes`, e.g. ".lake/") are not a coverage gap, so the count skips them too.
-        skip = "".join(f" -not -path {shlex.quote('*/' + x.strip('/') + '/*')}"
-                       for x in cfg.get("client_excludes") or [] if x and "'" not in x)
-        rc, out, _e = exec_(cfg, f"find /backup -type f{skip} 2>/dev/null | wc -l", 7200)
-        if rc == 0 and out.strip().isdigit():
-            audit.update(files_on_disk=int(out), counted_for=success["epoch"],
-                         gap=count_gap(int(out), success.get("considered")),
-                         considered=success.get("considered"))
+        count = count_source_files(cfg)
+        audit.update(files_on_disk=count, counted_for=success["epoch"] if count is not None else None,
+                     gap=count_gap(count, success.get("considered")) if count is not None else None,
+                     considered=success.get("considered"))
     # failed==0 alone must not credit a source. The previous considered count lives in the
     # coverage audit (`source_considered`), or on the last credited success in status.
     baseline = source_baseline(previous)
     gap_problems, blocked = coverage_problems(audit, success, credit_start, baseline)
+    if is_running and not running and success and not dry and audit.get("counted_for") != success["epoch"]:
+        problems.append("source file count failed; no new backup credit")
+        blocked = list((credit_start or {}).get("sources") or [])
     problems.extend(gap_problems)
     base_held = dict(previous.get("held") or {})
     if success and blocked:
@@ -832,7 +852,7 @@ def tick(cfg, dry=False):
     }
     if bw_mbit is not None:
         status["bandwidth_mbit"] = bw_mbit
-    if not dry:
+    if publish and not dry:
         tmp = status_path.with_suffix(".json.tmp")
         tmp.write_text(json.dumps(status, indent=1) + "\n")
         os.replace(tmp, status_path)
@@ -983,6 +1003,28 @@ def cycle_choice(cfg, ledger, now):
     return 'bulk', cfg
 
 
+def apply_receipts(status, ledger):
+    """Only completed, counted scopes may supply held epochs and baselines in cycle mode."""
+    held, counts = {}, {}
+    for receipt in ledger.get('receipts', {}).values():
+        run = receipt.get('success') or {}
+        start = receipt.get('start') or {}
+        audit = receipt.get('coverage') or {}
+        epoch = _count(run.get('epoch'))
+        count = _count(run.get('considered'))
+        if (not receipt.get('completed_at') or not epoch or not start.get('at')
+                or epoch < start['at'] - 120 or run.get('status') != 'Success'
+                or run.get('failed') != 0 or audit.get('counted_for') != epoch
+                or count is None or audit.get('files_on_disk') != count
+                or audit.get('considered') != count or audit.get('gap') != 0):
+            continue
+        for name in start.get('sources') or []:
+            if name in (start.get('source_paths') or {}) and epoch > held.get(name, 0):
+                held[name], counts[name] = epoch, count
+    status['held'] = held
+    status.setdefault('coverage', {})['source_considered'] = counts
+
+
 def cycle(cfg, dry=False):
     """Complete priority batches before bulk; retain per-scope completion receipts."""
     STATE.mkdir(parents=True, exist_ok=True)
@@ -1016,8 +1058,7 @@ def cycle(cfg, dry=False):
             and int(success.get('epoch') or 0) >= int(start.get('at') or now) - 120):
         # Count the completed scope BEFORE replacing its mounts. A dry observation
         # cannot inherit another scope's audit or silently omit this check.
-        rc, output, _error = exec_(cfg, "bash -o pipefail -c 'find /backup -type f -printf . | wc -c'", 7200)
-        count = int(output.strip()) if rc == 0 and output.strip().isdigit() else None
+        count = count_source_files(phase_cfg)
         audit = {'counted_for': success.get('epoch'), 'files_on_disk': count,
                  'considered': success.get('considered')}
         accounted = (success.get('backed_up', -1) + success.get('present', -1)
@@ -1049,6 +1090,7 @@ def cycle(cfg, dry=False):
                                   f"set aside for {GIVE_UP_FOR_S // 3600} h")
             ledger.setdefault('gave_up', {})[phase] = now
             attempts.pop(phase, None)
+    apply_receipts(observed, ledger)
     wanted, next_cfg = cycle_choice(cfg, ledger, now)
     if observed.get('running'):
         if phase == 'bulk' and wanted != 'bulk' and cfg.get('preempt_bulk_for_priority'):
@@ -1075,7 +1117,9 @@ def cycle(cfg, dry=False):
     ledger.update(phase=wanted, phase_config=next_cfg)
     tmp = ledger_path.with_suffix('.json.tmp')
     tmp.write_text(json.dumps(ledger, indent=1) + '\n'); os.replace(tmp, ledger_path)
-    status = tick(next_cfg)
+    # Never expose provisional credits while switching mounts between phases.
+    status = tick(next_cfg, publish=False)
+    apply_receipts(status, ledger)
     status.setdefault('problems', []).extend(cycle_problems)
     status['cycle'] = {'phase': wanted, 'receipts': ledger.get('receipts', {})}
     status['scope_receipts'] = list(ledger.get('receipts', {}).values())

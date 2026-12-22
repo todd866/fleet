@@ -21,8 +21,8 @@ What is here, and what is deliberately not:
 * A job on a warm session uploads only what changed since that session's last sync of the
   repository: the same scoped file set ``colab-run auto`` uploads, minus the files whose
   content the session already has. It returns changed files through the same manifest diff
-  and leaves the session up. One job runs on a session at a time; when none is free the job
-  takes the one-shot path.
+  and leaves the session up. One job runs on a session at a time. Explicit ``--prefer-pool``
+  jobs queue ahead of opportunistic users when the pool is busy.
 * No long-lived process: every pool command except ``report``, and every pool job, is a
   heartbeat. A dead session is closed in the ledger. The tick stops a free session once it
   has been idle for the pace limit (PUSH 60 min, ON PACE 30, EASE 15) unless this hour or
@@ -36,6 +36,7 @@ grant) come from ``colab.toml``. None is in this file.
 from __future__ import annotations
 
 from collections import Counter, defaultdict
+from contextlib import contextmanager
 from dataclasses import asdict, dataclass, field
 from functools import wraps
 import datetime as dt
@@ -45,6 +46,7 @@ import json
 import math
 import os
 from pathlib import Path
+import random
 import re
 import subprocess
 import sys
@@ -58,6 +60,7 @@ from fleet.colab import (
     ColabCLI,
     ColabConfig,
     ColabError,
+    ColabUnavailableError,
     CmdResult,
     JobSpec,
     UsageInfo,
@@ -81,6 +84,7 @@ from fleet.colab import (
 from fleet.colab_pace import EASE, compute_pace
 
 PROBE_S = 5
+CLAIM_CONFIRM_S = 20
 CACHE_PROBE_S = 30
 STOP_S = 20
 START_S = 120  # Runtime assignment; boot plus cache restore measured ~96 s (11 Dec 2026).
@@ -103,7 +107,7 @@ _DEAD_WORDS = ("not found", "no active", "disconnected")
 
 
 class PoolUnavailable(ColabError):
-    """No warm session can take the job: the caller takes the one-shot path instead."""
+    """No warm session can take the job. Only fall back if the caller allows it."""
 
 
 # --- state ---
@@ -374,9 +378,15 @@ def _provision(cfg: ColabConfig, cli: ColabCLI, rec: dict[str, Any], notes: list
 
 # --- liveness, lifetime and idle rules ---
 
+def _status_live(cli: ColabCLI, session: str, timeout: int) -> bool:
+    res = cli.status(session, timeout=timeout)
+    return res.returncode == 0 and not res.timed_out and not any(
+        w in (res.stdout + res.stderr).lower() for w in _DEAD_WORDS
+    )
+
+
 def _alive(cli: ColabCLI, session: str) -> bool | None:
-    res = cli.status(session, timeout=PROBE_S)
-    if res.returncode == 0 and not res.timed_out and not any(w in (res.stdout + res.stderr).lower() for w in _DEAD_WORDS):
+    if _status_live(cli, session, PROBE_S):
         return True
     listing = cli.sessions(timeout=PROBE_S)
     if listing.returncode == 0:
@@ -468,7 +478,7 @@ def heartbeat(
     if not live:
         return notes
     now = now or _utcnow()
-    ease_idle = check_ease_idle and compute_pace(cfg, now=now).state == EASE
+    ease_idle = check_ease_idle and not _queued(cfg) and compute_pace(cfg, now=now).state == EASE
     usage = usage or record_usage_quiet(cfg, cli)
     for session_id, rec in sorted(live.items()):
         age = _minutes(rec.get("created_at"), now)
@@ -522,6 +532,134 @@ def record_usage_quiet(cfg: ColabConfig, cli: ColabCLI) -> UsageInfo | None:
     return record_usage(cfg.state_dir, usage)
 
 
+# --- runtime admission ---
+
+def _ticket(directory: Path) -> Path:
+    directory.mkdir(parents=True, exist_ok=True)
+    path = directory / f"{time.monotonic_ns():020d}-{os.getpid()}-{uuid.uuid4().hex}"
+    path.touch(exist_ok=False)
+    return path
+
+
+def _live_tickets(directory: Path) -> list[Path]:
+    """FIFO on this host. The filename alone identifies a complete ticket, even after a crash."""
+    tickets = []
+    for path in sorted(directory.glob("*-*-*")):
+        parts = path.name.split("-")
+        if len(parts) != 3 or not re.fullmatch(r"[0-9]{1,9}", parts[1]):
+            continue
+        if _pid_alive(int(parts[1])):
+            tickets.append(path)
+        else:
+            path.unlink(missing_ok=True)
+    return tickets
+
+
+def _queued(cfg: ColabConfig) -> list[Path]:
+    return _live_tickets(pool_dir(cfg) / "queue")
+
+
+STALE_MANIFEST_S = 2 * 3600
+
+
+def _manifest_fresh(cfg: ColabConfig, m: Mapping[str, Any]) -> bool:
+    """A 'running' manifest nobody has written for STALE_MANIFEST_S is not evidence of a live runtime.
+
+    12 Dec 2026: fifteen manifests from 4-8 Dec still said 'running', so admission counted phantom runtimes
+    and blocked every new launch. Over-admitting is safe: Google refuses and the allocation backoff retries."""
+    try:
+        age = time.time() - (job_dir(cfg.state_dir, str(m.get("job_id") or m.get("session") or "")) / "manifest.json").stat().st_mtime
+    except OSError:
+        return False
+    return age < STALE_MANIFEST_S
+
+
+def _runtime_count(cfg: ColabConfig, state: Mapping[str, Any]) -> int:
+    """Under tick.lock. Count reservations first: a launcher publishes its manifest before
+    dropping its ticket. A pool job uses an already counted runtime."""
+    pending = _live_tickets(pool_dir(cfg) / "allocating")
+    dedicated = {
+        m["session"] for m in list_jobs(cfg.state_dir)
+        if m.get("session") and not (m.get("pool") or m.get("pool_token") or m.get("stopped_at"))
+        and m.get("status") in ("running", "launching", "stopping")
+        and _manifest_fresh(cfg, m)
+    }
+    return len(_live_sessions(state)) + len(pending) + len(dedicated)
+
+
+def _allocation_refused(result: CmdResult) -> bool:
+    detail = cli_detail(result).lower().replace("_", " ")
+    return bool(result.returncode and not result.timed_out and (
+        "allocation refused" in detail or "precondition failed" in detail
+        or "failed precondition" in detail or "too many active sessions" in detail
+    ))
+
+
+@dataclass
+class _AdmissionWait:
+    """One deadline for local contention and retries of an explicit refusal of 'new'."""
+    cfg: ColabConfig
+    timeout: float
+    reason: str
+    retry_at: float = 0
+    backoff: float = 2
+
+    def __post_init__(self) -> None:
+        self.deadline = time.monotonic() + self.timeout
+
+    def remaining(self) -> float:
+        left = self.deadline - time.monotonic()
+        if left <= 0:
+            raise ColabUnavailableError(
+                f"timed out after {self.timeout:g}s waiting for {self.reason} "
+                f"([budget] max_runtimes={self.cfg.max_runtimes}, pool cap={pool_cap(self.cfg)})"
+            )
+        return left
+
+    def refused(self, reason: str = "allocation refused (precondition failed)") -> None:
+        self.reason = f"Colab capacity after {reason}"
+        self.retry_at = time.monotonic() + self.backoff * random.uniform(0.8, 1.2)
+        self.backoff = min(self.backoff * 2, 60)
+
+    def pause(self, *, poll_pool: bool = False) -> None:
+        # A warm session can become free even during the allocation backoff.
+        delay = self.retry_at - time.monotonic()
+        if delay <= 0:
+            delay = 1
+        time.sleep(min(self.remaining(), min(1, delay) if poll_pool else delay))
+
+
+@contextmanager
+def dedicated_runtime(
+    cfg: ColabConfig, cli: ColabCLI, session: str, gpu: str, high_mem: bool, timeout: float,
+):
+    """Reserve under the same lock as pool boots, then release it for network calls.
+    The caller publishes the running manifest before leaving the context."""
+    directory = pool_dir(cfg)
+    directory.mkdir(parents=True, exist_ok=True)
+    wait = _AdmissionWait(cfg, timeout, "a dedicated Colab runtime")
+    while True:
+        wait.remaining()
+        reservation = None
+        with (directory / "tick.lock").open("a") as guard:
+            if _try_lock(guard) and _runtime_count(cfg, load_state(cfg)) < cfg.max_runtimes:
+                reservation = _ticket(directory / "allocating")
+        if reservation is not None:
+            try:
+                result = cli.new_session(session, gpu=gpu, high_mem=high_mem, timeout=min(900, wait.remaining()))
+                if not result.returncode:
+                    yield
+                    return
+                if not _allocation_refused(result):
+                    raise ColabUnavailableError(
+                        f"could not provision Colab runtime for {session!r}: {cli_detail(result)}"
+                    )
+                wait.refused()
+            finally:
+                reservation.unlink(missing_ok=True)
+        wait.pause()
+
+
 # --- claiming ---
 
 @dataclass
@@ -550,6 +688,8 @@ def free_session(cfg: ColabConfig, *, now: dt.datetime | None = None) -> dict[st
     """A session that is up, free and inside Colab's lifetime limit, from the pool's own state.
 
     For routing: nothing is asked of Colab. Liveness is checked when the job claims it."""
+    if _queued(cfg):
+        return None
     now = now or _utcnow()
     for session_id, rec in sorted(load_state(cfg)["sessions"].items()):
         if rec.get("state") != "up" or _minutes(rec.get("created_at"), now) >= cfg.pool_max_age_min:
@@ -567,31 +707,95 @@ def claim_session(cfg: ColabConfig, state: Mapping[str, Any] | None = None, *, n
     with (directory / "tick.lock").open("a") as guard:
         if not _try_lock(guard):
             return None
-        state = dict(state) if state is not None else load_state(cfg)
-        for session_id, rec in sorted(state["sessions"].items()):
-            if rec.get("state") != "up" or _minutes(rec.get("created_at"), now) >= cfg.pool_max_age_min:
+        if _queued(cfg):
+            return None
+        return _claim_locked(cfg, dict(state) if state is not None else load_state(cfg), now)
+
+
+def _claim_locked(cfg: ColabConfig, state: dict[str, Any], now: dt.datetime) -> Claim | None:
+    for session_id, rec in sorted(state["sessions"].items()):
+        if rec.get("state") != "up" or _minutes(rec.get("created_at"), now) >= cfg.pool_max_age_min:
+            continue
+        lock = _lock_path(cfg, session_id)
+        try:
+            lock.parent.mkdir(parents=True, exist_ok=True)
+            if not _lock_free(cfg, session_id):
                 continue
-            lock = _lock_path(cfg, session_id)
-            try:
-                lock.parent.mkdir(parents=True, exist_ok=True)
-                if not _lock_free(cfg, session_id):
-                    continue
-                # Only acquire/reap under tick.lock. Read-only routing probes never unlink a lease.
-                lock.unlink(missing_ok=True)
-                fd = os.open(lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o644)
-            except FileExistsError:
-                continue
-            except OSError:
-                return None
-            owner = f"{os.getpid()} {uuid.uuid4().hex}"
-            try:
-                with os.fdopen(fd, "w", encoding="utf-8") as fh:
-                    fh.write(owner + "\n")
-            except BaseException:
-                lock.unlink(missing_ok=True)
-                raise
-            return Claim(session_id, rec, state, lock, owner)
+            # Only acquire/reap under tick.lock. Read-only routing probes never unlink a lease.
+            lock.unlink(missing_ok=True)
+            fd = os.open(lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o644)
+        except FileExistsError:
+            continue
+        except OSError:
+            return None
+        owner = f"{os.getpid()} {uuid.uuid4().hex}"
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                fh.write(owner + "\n")
+        except BaseException:
+            lock.unlink(missing_ok=True)
+            raise
+        return Claim(session_id, rec, state, lock, owner)
+    return None
+
+
+def wait_for_pool(cfg: ColabConfig, cli: ColabCLI, timeout: float) -> Claim:
+    """Only the oldest live waiter may claim a session or request another boot."""
+    if not pool_cap(cfg):
+        raise PoolUnavailable("pool cap is 0")
+    directory = pool_dir(cfg)
+    wait = _AdmissionWait(cfg, timeout, "a free warm pool session")
+    ticket = _ticket(directory / "queue")
+    try:
+        while True:
+            wait.remaining()
+            with (directory / "tick.lock").open("a") as guard:
+                if _try_lock(guard) and _queued(cfg)[:1] == [ticket]:
+                    token = cli_deadline.set(wait.deadline)
+                    try:
+                        claim = _claim_or_grow(cfg, cli, wait, guard)
+                    finally:
+                        cli_deadline.reset(token)
+                    if claim is not None:
+                        return claim
+            wait.pause(poll_pool=True)
+    finally:
+        ticket.unlink(missing_ok=True)
+
+
+def _claim_or_grow(cfg: ColabConfig, cli: ColabCLI, wait: _AdmissionWait, guard: TextIO) -> Claim | None:
+    now = _utcnow()
+    state = load_state(cfg)
+    notes: list[str] = []
+    # A detached boot can finish between ticks. Adopt its result without probing
+    # every busy session each time a waiter wakes.
+    for sid, rec in _live_sessions(state):
+        if rec["state"] != "booting" or _boot_in_progress(cfg, rec, notes, now):
+            continue
+        if rec["state"] == "stopping":
+            _stop_session(cfg, cli, sid, rec, None, rec["note"])
+            wait.retry_at = wait.deadline
+        save_state(cfg, state)
+        if rec["state"] != "up" and not _live_sessions(state):
+            raise PoolUnavailable(rec["note"])
+    claim = _claim_locked(cfg, state, now)
+    if claim is not None or time.monotonic() < wait.retry_at:
+        return claim
+    sid = _next_session_id(state, pool_cap(cfg))
+    live = _live_sessions(state)
+    if sid is None or len(live) >= pool_cap(cfg) or any(r["state"] == "booting" for _, r in live):
         return None
+    started, _ = _boot_session(cfg, cli, sid, notes, None, now, wait=wait, guard=guard)
+    wait.remaining()
+    if started:
+        return _claim_locked(cfg, load_state(cfg), _utcnow())
+    if started is False and notes:
+        # A permanent setup error cannot make a cold pool usable. An existing
+        # busy session can still serve this job when released.
+        if not _live_sessions(load_state(cfg)):
+            raise PoolUnavailable(notes[-1])
+        wait.retry_at = wait.deadline
+    return None
 
 
 def release(claim: Claim) -> None:
@@ -606,10 +810,15 @@ def release(claim: Claim) -> None:
 
 # --- up, down, status ---
 
+# Hard ceiling on warm sessions whatever the site config asks for. It was 2 until 14 Dec 2026, when both
+# sessions were held by long replay jobs while Lean builds queued on the laptop (owner: "we need to be
+# utilizing the resource more"). The site's [pool] max_size and [budget] max_runtimes still bound it.
+POOL_CEILING = 6
+
+
 def pool_cap(cfg: ColabConfig) -> int:
-    """The most sessions the pool may hold: ``[pool] max_size`` (at most 2), and never every
-    Colab session slot, so one-off jobs always have one."""
-    return max(0, min(int(cfg.pool_max_size), 2, int(cfg.max_active_sessions) - 1))
+    """The warm-pool ceiling. Dedicated runtimes also share the local runtime limit."""
+    return max(0, min(int(cfg.pool_max_size), POOL_CEILING, int(cfg.max_active_sessions) - 1, cfg.max_runtimes))
 
 
 def pool_metrics(ledger_rows: Sequence[dict[str, Any]]) -> dict[str, Any]:
@@ -891,8 +1100,15 @@ def pool_status(
     notes: list[str] = []
     now = now or _utcnow()
     if check and cli is not None:
-        notes = heartbeat(cfg, cli, state, now=now)
-        save_state(cfg, state)
+        directory = pool_dir(cfg)
+        directory.mkdir(parents=True, exist_ok=True)
+        with (directory / "tick.lock").open("a") as guard:
+            if _try_lock(guard):
+                state = load_state(cfg)
+                notes = heartbeat(cfg, cli, state, now=now)
+                save_state(cfg, state)
+            else:
+                notes.append("pool update in progress, showing local state")
     rows = []
     for session_id, rec in sorted(state["sessions"].items()):
         age = _minutes(rec.get("created_at"), now)
@@ -922,8 +1138,12 @@ def pool_status(
         )
     pace = compute_pace(cfg, now=now)
     profile = load_profile(cfg)
+    queued = len(_queued(cfg))
+    busy = sum(row["state"] == "up" and not row["free"] for row in rows)
     return {
-        "desired": state["desired"],
+        "desired": min(pool_cap(cfg), max(state["desired"], busy + queued)),
+        "queued": queued,
+        "max_runtimes": cfg.max_runtimes,
         "cap": pool_cap(cfg),
         "pace": pace.state,
         "max_age_min": cfg.pool_max_age_min,
@@ -945,32 +1165,49 @@ def pool_status(
     }
 
 
-def pool_up(cfg: ColabConfig, cli: ColabCLI, size: int | None = None) -> dict[str, Any]:
-    """Bring the pool to ``size`` warm sessions (default: the cap)."""
-    state = load_state(cfg)
+def pool_up(
+    cfg: ColabConfig, cli: ColabCLI, size: int | None = None, *, wait_timeout: float | None = None,
+) -> dict[str, Any]:
+    """Explicit up waits for admission. Opportunistic warm-ups can defer to the next tick."""
+    directory = pool_dir(cfg)
+    directory.mkdir(parents=True, exist_ok=True)
     cap = pool_cap(cfg)
-    state["desired"] = cap if size is None else max(0, min(int(size), cap))
-    if state["desired"] == 0:
-        return _stop_all(cfg, cli, state, "pool down")
-    notes = heartbeat(cfg, cli, state)
-    save_state(cfg, state)
-    pace = compute_pace(cfg)
-    if pace.state == EASE:
-        notes.append(
-            f"the credit pool is under EASE: a session with no job for {cfg.pool_ease_idle_min:g} min is stopped"
-        )
-    usage = record_usage_quiet(cfg, cli)
-    for n in range(1, state["desired"] + 1):
-        session_id = f"pool-{n}"
+    desired = cap if size is None else max(0, min(int(size), cap))
+    wait = _AdmissionWait(cfg, wait_timeout, "pool capacity") if wait_timeout is not None else None
+    notes: list[str] = []
+    with (directory / "tick.lock").open("a") as guard:
+        while not _try_lock(guard):
+            if wait is None:
+                return pool_status(cfg, check=False) | {"notes": ["pool update in progress"]}
+            wait.pause()
         state = load_state(cfg)
-        if n > state["desired"]:
-            break
-        rec = state["sessions"].get(session_id)
-        if rec is not None and rec.get("state") in ("up", "booting", "stopping"):
-            continue
-        started, usage = _boot_session(cfg, cli, session_id, notes, usage, _utcnow(), background=False)
-        if not started:
-            break
+        state["desired"] = desired
+        if desired == 0:
+            return _stop_all(cfg, cli, state, "pool down")
+        notes = heartbeat(cfg, cli, state)
+        save_state(cfg, state)
+        if compute_pace(cfg).state == EASE:
+            notes.append(
+                f"the credit pool is under EASE: a session with no job for {cfg.pool_ease_idle_min:g} min is stopped"
+            )
+        usage = record_usage_quiet(cfg, cli)
+        while True:
+            state = load_state(cfg)
+            if len(_live_sessions(state)) >= min(desired, state["desired"]):
+                break
+            sid = _next_session_id(state, cap)
+            if sid is None:
+                break
+            started, usage = _boot_session(cfg, cli, sid, notes, usage, _utcnow(),
+                                           background=False, wait=wait, guard=guard)
+            if started is None and wait is not None:
+                fcntl.flock(guard, fcntl.LOCK_UN)
+                wait.pause()
+                while not _try_lock(guard):
+                    wait.pause()
+                wait.remaining()
+            elif not started:
+                break
     return pool_status(cfg, None, check=False) | {"notes": notes}
 
 
@@ -994,7 +1231,7 @@ def format_pool_status(payload: Mapping[str, Any]) -> str:
     idle_h = float(today.get("idle_h") or 0.0)
     lines = [
         f"Colab pool: {len(payload['free'])} free of {payload['desired']} wanted (cap {cap}); "
-        f"credit pool {payload['pace']}",
+        f"{payload['queued']} queued; credit pool {payload['pace']}",
         f"  on    {on_h:5.1f} h  today",
         f"  idle  {idle_h:5.1f} h  today",
         f"  busy  {payload.get('busy_line') or '—'}",
@@ -1052,7 +1289,11 @@ def pace_pool_summary(cfg: ColabConfig) -> dict[str, Any]:
 
 def pool_down(cfg: ColabConfig, cli: ColabCLI) -> dict[str, Any]:
     """Stop every pool session and record what each spent."""
-    return _stop_all(cfg, cli, load_state(cfg), "pool down")
+    directory = pool_dir(cfg)
+    directory.mkdir(parents=True, exist_ok=True)
+    with (directory / "tick.lock").open("a") as guard:
+        fcntl.flock(guard, fcntl.LOCK_EX)
+        return _stop_all(cfg, cli, load_state(cfg), "pool down")
 
 
 def rebuild_after(cfg: ColabConfig, cli: ColabCLI, err: Any = None) -> list[str]:
@@ -1739,27 +1980,47 @@ def _boot_in_progress(cfg: ColabConfig, rec: dict[str, Any], notes: list[str], n
     return False
 
 
+@contextmanager
+def _outside_pool_lock(guard: TextIO):
+    """The boot lease and published booting record protect a slow allocation."""
+    fcntl.flock(guard, fcntl.LOCK_UN)
+    try:
+        yield
+    finally:
+        fcntl.flock(guard, fcntl.LOCK_EX)
+
+
 def _boot_session(
     cfg: ColabConfig, cli: ColabCLI, session_id: str, notes: list[str], usage: UsageInfo | None,
-    now: dt.datetime, *, background: bool = True,
-) -> tuple[bool, UsageInfo | None]:
-    from fleet.colab_guard import check_colab_availability
+    now: dt.datetime, *, guard: TextIO, background: bool = True, wait: _AdmissionWait | None = None,
+) -> tuple[bool | None, UsageInfo | None]:
+    """Called under tick.lock. None means retry admission after releasing the lock."""
+    from fleet.colab_guard import check_colab_availability, session_slots_full
 
     directory = pool_dir(cfg)
     directory.mkdir(parents=True, exist_ok=True)
     with (directory / "boot.lock").open("a+") as lease:
         if not _try_lock(lease):
             notes.append("a pool boot is already in progress")
-            return False, usage
+            return None, usage
         state = load_state(cfg)
-        if session_id in dict(_live_sessions(state)):
+        if session_id in dict(_live_sessions(state)) or len(_live_sessions(state)) >= pool_cap(cfg):
             return False, usage
+        if _runtime_count(cfg, state) >= cfg.max_runtimes:
+            if wait is None:
+                notes.append(f"{session_id} deferred: max_runtimes={cfg.max_runtimes} reached")
+            return None, usage
+        if usage is None:
+            usage = record_usage_quiet(cfg, cli)
         ok, why = check_colab_availability(cfg, cli=cli)
         if not ok:
+            if wait is not None and session_slots_full(why):
+                wait.refused(why)
+                return None, None  # Refresh usage on the next attempt.
             notes.append(f"{session_id} not started: {why}")
             return False, usage
         deadline = cli_deadline.get()
-        if deadline is not None and deadline - time.monotonic() < 1:
+        if wait is None and deadline is not None and deadline - time.monotonic() < 1:
             notes.append(f"{session_id} boot deferred to the next tick")
             return False, usage
         token = uuid.uuid4().hex
@@ -1771,11 +2032,15 @@ def _boot_session(
             "balance_start_cu": usage.balance_cu if usage else None,
             "jobs": 0, "cu_jobs": 0.0, "cu_recorded": 0.0, "cache": {}, "repos": {},
         }
+        timeout = START_S if background else 900
+        if wait is not None:
+            timeout = min(timeout, wait.remaining())
         state["sessions"][session_id] = rec
+        if background and wait is not None:
+            state["desired"] = max(state["desired"], len(_live_sessions(state)))
         _atomic_write_json(directory / STATE_FILE, state)
-        res = cli.new_session(
-            session_id, gpu=DEFAULT_GPU, high_mem=cfg.pool_high_mem, timeout=START_S if background else 900,
-        )
+        with _outside_pool_lock(guard):
+            res = cli.new_session(session_id, gpu=DEFAULT_GPU, high_mem=cfg.pool_high_mem, timeout=timeout)
         state = load_state(cfg)
         current = state["sessions"].get(session_id, {})
         if current.get("boot_id") == token and current.get("state") != "booting":
@@ -1801,8 +2066,11 @@ def _boot_session(
             message = message or f"exit {res.returncode}"
             detail = f"could not provision a runtime: {message}"
             rec.update(state="stopping" if res.timed_out else "down", note=detail, error_at=utc_now_iso())
-            notes.append(f"{session_id} not started: {detail}")
             save_state(cfg, state)
+            if wait is not None and not ready and _allocation_refused(res):
+                wait.refused()
+                return None, usage
+            notes.append(f"{session_id} not started: {detail}")
             return False, usage
         if background:
             try:
@@ -1810,7 +2078,8 @@ def _boot_session(
             except OSError as exc:
                 notes.append(f"{session_id} could not launch provisioning: {exc}")
         else:
-            _provision_boot(cfg, cli, dict(rec))
+            with _outside_pool_lock(guard):
+                _provision_boot(cfg, cli, dict(rec))
     # Other commands can change the pool during a foreground build, including pool down.
     state = load_state(cfg)
     rec = state["sessions"].get(session_id, {})
@@ -2151,13 +2420,15 @@ def _single_tick(run: Callable) -> Callable:
     def locked(cfg: ColabConfig, cli: ColabCLI, **kwargs: Any) -> dict[str, Any]:
         directory = pool_dir(cfg)
         directory.mkdir(parents=True, exist_ok=True)
-        with (directory / "tick.lock").open("a") as lock:
-            if not _try_lock(lock):
+        # The state lock is released during 'new' so another job can return its
+        # session. Keep the tick itself single-instance throughout that call.
+        with (directory / "tick.run.lock").open("a") as tick, (directory / "tick.lock").open("a") as lock:
+            if not _try_lock(tick) or not _try_lock(lock):
                 return {"skipped": "pool state is being updated", "actions": []}
             deadline = time.monotonic() + TICK_S
             token = cli_deadline.set(deadline)
             try:
-                return run(cfg, cli, **kwargs)
+                return run(cfg, cli, guard=lock, **kwargs)
             finally:
                 cli_deadline.reset(token)
 
@@ -2169,6 +2440,7 @@ def pool_tick(
     cfg: ColabConfig,
     cli: ColabCLI,
     *,
+    guard: TextIO,
     now: dt.datetime | None = None,
     routing_log: Path | None = None,
     routing_rows: Sequence[Mapping[str, Any]] | None = None,
@@ -2234,13 +2506,16 @@ def pool_tick(
     for sid, rec in _live_sessions(state):
         if rec.get("state") == "up" and sid not in finished_sessions and not _lock_free(cfg, sid):
             running += 1
-    demand_now = bool(routes) or running > 0 or heavy_demand
+    queued = len(_queued(cfg))
+    demand_now = bool(routes) or running + queued > 0 or heavy_demand
     demand_reasons: list[str] = []
     if routes:
         age_min = min(_minutes(r.get("at"), now) for r in routes)
         demand_reasons.append(f"routing {age_min:.0f} min ago")
     if running:
         demand_reasons.append(f"{running} pool job running")
+    if queued:
+        demand_reasons.append(f"{queued} queued for the pool")
     if heavy_demand:
         demand_reasons.append("heavy slots full, jobs queued")
     if busy_now:
@@ -2250,19 +2525,26 @@ def pool_tick(
 
     pace = compute_pace(cfg, now=now)
     cap = pool_cap(cfg)
-    pressure = max(len(routes), running + (queued_n if heavy_demand else 0))
+    pressure = max(len(routes), running + queued + (queued_n if heavy_demand else 0))
     # A busy hour is demand to keep one session, including when the tick first runs inside it
     # (the 10 min lead is so the session is already up; missing the lead should not leave the
     # hour cold).
     keep = demand_now or busy_now or busy_soon
     want = 1 if keep else 0
     if keep and pressure >= 2:
-        want = min(2, cap)
+        want = min(pressure, cap)
+    # With credit to spend, keep one session free beyond the busy ones, so the next job starts in
+    # seconds instead of waiting behind a long one (14 Dec 2026: 0 free of 2 for over an hour).
+    if keep and cfg.pool_spare_when_push and pace.state == "PUSH" and running >= want:
+        want = running + 1
     want = min(want, cap)
     demand_on = demand_now or busy_now or busy_next or busy_soon
 
     actions: list[dict[str, Any]] = []
     state = load_state(cfg)
+    state["desired"] = want
+    save_state(cfg, state)
+    boot_deferred = False
     # Recycle while demand holds: start the replacement first, and only when that fits in the cap,
     # then stop the old free session. A busy session is left until its job ends.
     for sid, rec in list(_live_sessions(state)):
@@ -2289,10 +2571,12 @@ def pool_tick(
         if not younger and live_n < cap and (demand_on or age >= cfg.pool_max_age_min):
             new_id = _next_session_id(state, cap)
             if new_id is not None:
-                started, usage = _boot_session(cfg, cli, new_id, notes, usage, now)
+                started, usage = _boot_session(cfg, cli, new_id, notes, usage, now, guard=guard)
                 state = load_state(cfg)
                 if started:
                     younger = state["sessions"][new_id]["state"] == "up"
+                else:
+                    boot_deferred = True  # Do not retry a refused replacement in this tick.
         if younger and _lock_free(cfg, sid) and state["sessions"].get(sid, {}).get("state") == "up":
             if age >= cfg.pool_max_age_min - RECYCLE_LEAD_MIN and (demand_on or age >= cfg.pool_max_age_min):
                 fresh = state["sessions"][sid]
@@ -2312,13 +2596,13 @@ def pool_tick(
 
     # Bring the pool up to `want`. Never a GPU, never past the cap.
     for _ in range(want - len(_live_sessions(state))):
-        if len(_live_sessions(state)) >= want:
+        if boot_deferred or len(_live_sessions(state)) >= want:
             break
         sid = _next_session_id(state, cap)
         if sid is None:
             break
         reason = "; ".join(demand_reasons) or "demand"
-        started, usage = _boot_session(cfg, cli, sid, notes, usage, now)
+        started, usage = _boot_session(cfg, cli, sid, notes, usage, now, guard=guard)
         state = load_state(cfg)
         if not started:
             break
@@ -2380,6 +2664,7 @@ def pool_tick(
         "busy_next": busy_next,
         "busy_soon": busy_soon,
         "pressure": pressure,
+        "queued": queued,
         "reasons": demand_reasons,
         "actions": [{k: v for k, v in a.items() if k != "at"} | {"at": a.get("at")} for a in actions],
         "notes": notes,
@@ -2614,6 +2899,11 @@ print(f"started pid={{sup.pid}} removed={{removed}}")
 def _require_live_claim(cfg: ColabConfig, cli: ColabCLI, claim: Claim) -> None:
     alive = _alive(cli, claim.session_id)
     if alive is None:
+        # A slow control plane can exhaust both short probes. The session is
+        # leased and nothing has been dispatched. Confirm once before upload,
+        # without extending routine pool ticks or retrying a launched command.
+        if _status_live(cli, claim.session_id, CLAIM_CONFIRM_S):
+            return
         raise PoolUnavailable(f"could not confirm liveness of {claim.session_id}")
     if not alive:
         claim.rec.update(state="dead", note="reclaimed by Colab before a job started")
@@ -2657,17 +2947,32 @@ def try_submit_on_pool(
     """Launch submit's validated bundle or raise PoolUnavailable if safe to fall back."""
     from fleet.colab_auto import _claim_pool, classify_explicit_job, detect_bootstrap_steps
 
-    if free_session(cfg) is None:
+    if not spec.queue_for_pool and free_session(cfg) is None:
         raise PoolUnavailable("no free pool session")
-    cwd = (spec.source_dir or Path.cwd()).resolve()
+    cwd = ((spec.repo_dir if spec.git_ref else None) or spec.source_dir or Path.cwd()).resolve()
+    if spec.git_ref:
+        from fleet.colab_eligible import script_invocation
+
+        # A checkout's shell script cannot vouch for a different copy in a Git archive.
+        if script_invocation(spec.command) is not None:
+            raise PoolUnavailable("cannot review a shell script by path at a Git ref")
+        if any(Path(p).name == ".colab-deny" for p in manifest["uploaded_files"]):
+            raise PoolUnavailable("Git archive contains .colab-deny")
+        if cfg.auto_max_bundle_mb > 0 and manifest["bundle_bytes"] > cfg.auto_max_bundle_mb * 1024**2:
+            raise PoolUnavailable("Git archive exceeds the pool bundle size cap")
     env, elig = classify_explicit_job(spec.command, cwd, cfg)
-    claim = _claim_pool(cfg, spec.command, cwd, env, elig)
+    claim = _claim_pool(
+        cfg, spec.command, cwd, env, elig,
+        wait_cli=cli if spec.queue_for_pool else None, wait_timeout=spec.wait_timeout,
+    )
     reserved = False
     try:
         token = uuid.uuid4().hex
         root = f"{REMOTE_ROOT}/submit/{token}"
         _require_live_claim(cfg, cli, claim)
-        staged, key = _pool_packages(cfg, cli, claim.rec, cwd)
+        # Only the archived revision knows its dependency pins. Never lend it packages,
+        # build output or automatic bootstrap steps inferred from the local checkout.
+        staged, key = _pool_packages(cfg, cli, claim.rec, None if spec.git_ref else cwd)
         repo_id = repo_id_of(cwd)
         local_build = not claim.rec.get("drive", True) and bool(key)
         warm_repo = claim.rec.get("repos", {}).get(repo_id, {})
@@ -2682,13 +2987,26 @@ def try_submit_on_pool(
         uploaded = cli.upload(claim.session_id, str(tar_path), delta)
         if uploaded.returncode:
             raise PoolUnavailable(f"upload to {claim.session_id!r} failed: {cli_detail(uploaded, 200)}")
+        from fleet.colab_auto import lake_cache_max_bytes, merge_lake_artifact_env
+
+        submit_env = {
+            "COLAB_RUN_OUT": "/content/out",
+            "COLAB_RUN_CHECKPOINT_DIR": "/content/checkpoints",
+            "COLAB_RUN_RESUME": "0",
+        }
+        submit_env, artifact_cache = merge_lake_artifact_env(
+            submit_env, list(spec.command), cfg, pool=True,
+        )
         # Transfer ownership before launch. If the transport drops after dispatch we
         # must neither replay the command on a fresh session nor lease this one again.
         with (pool_dir(cfg) / "tick.lock").open("a") as guard:
             fcntl.flock(guard, fcntl.LOCK_EX)
             if _lease_owner(claim.lock) != claim.owner:
                 raise PoolUnavailable("warm session was reclaimed before launch")
-            manifest.update(session=claim.session_id, pool=True, pool_token=token, status="launching")
+            manifest.update(
+                session=claim.session_id, pool=True, pool_token=token, status="launching",
+                artifact_cache=artifact_cache,
+            )
             save_manifest(cfg.state_dir, spec.job_id, manifest)
             tmp = claim.lock.with_suffix(".tmp")
             tmp.write_text(f"submit {token}\n", encoding="utf-8")
@@ -2700,13 +3018,10 @@ def try_submit_on_pool(
             "work_root": root + "/work",
             "out_dir": root + "/out",
             "submit_root": root,
-            "env_overrides": {
-                "COLAB_RUN_OUT": "/content/out",
-                "COLAB_RUN_CHECKPOINT_DIR": "/content/checkpoints",
-                "COLAB_RUN_RESUME": "0",
-            },
+            "env_overrides": submit_env,
+            "lake_cache_max_bytes": lake_cache_max_bytes(cfg),
         }
-        if not claim.rec.get("drive", True):
+        if not spec.git_ref and not claim.rec.get("drive", True):
             # Detached jobs execute only their allow-listed source tree. A repository
             # prepared at boot can lend its packages, just as a Drive cache does.
             job["bootstrap_steps"] = [
@@ -2813,12 +3128,11 @@ def run_pool_job(
     Raises ``PoolUnavailable`` before anything runs when the session or its cache cannot be
     used, so the caller takes the one-shot path instead."""
     from fleet.colab_auto import (
-        AUTO_EXIT_SENTINEL,
-        REMOTE_AUTO_WATCH_TEMPLATE,
         _script_bootstrap_args,
         detect_bootstrap_steps,
         prepare_auto_bundle,
         pack_return_code,
+        stream_auto_watch,
         unpack_auto_return,
     )
     from fleet.colab_eligible import script_runtime_env
@@ -2854,7 +3168,12 @@ def run_pool_job(
 
     tree = f"{REMOTE_ROOT}/work/{repo_id}"
     out_dir = f"{REMOTE_ROOT}/out/{job_id}"
+    from fleet.colab_auto import lake_cache_max_bytes, merge_lake_artifact_env
+
     env_overrides, interpreter_fix = script_runtime_env(list(command), cwd, home, cfg)
+    env_overrides, artifact_cache = merge_lake_artifact_env(
+        env_overrides, list(command), cfg, pool=True,
+    )
     job_cfg = {
         "job_id": job_id,
         "cmd": list(remote_cmd),
@@ -2864,6 +3183,7 @@ def run_pool_job(
         "out_dir": out_dir,
         "env_overrides": env_overrides,
         "interpreter_fix": interpreter_fix,
+        "lake_cache_max_bytes": lake_cache_max_bytes(cfg),
     }
     try:
         res_up = cli.upload(session_id, str(bundle.tar_path), f"{REMOTE_ROOT}/delta.tar.gz")
@@ -2921,6 +3241,7 @@ def run_pool_job(
             "attempt_balance_start_cu": usage_start.balance_cu if usage_start else None,
             "exit_code": None,
             "cu_spent": 0.0,
+            "artifact_cache": artifact_cache,
         }
         save_manifest(cfg.state_dir, job_id, manifest)
         append_ledger(
@@ -2941,49 +3262,16 @@ def run_pool_job(
                 "sync": "delta" if bundle.delta_from_sync else "full",
             },
         )
-        watch_code = REMOTE_AUTO_WATCH_TEMPLATE.format(
-            poll_s=max(1, int(poll_interval_s)), sentinel=AUTO_EXIT_SENTINEL, out_dir=out_dir
+        finished, rc, session_lost = stream_auto_watch(
+            cli,
+            session_id,
+            out_dir=out_dir,
+            poll_interval_s=poll_interval_s,
+            out=out,
+            err=err,
+            mac_slice_s=WATCH_SLICE_S,
+            session_still_usable=lambda: _alive(cli, session_id),
         )
-
-        def _emit_line(chunk: str) -> None:
-            for line in chunk.splitlines(keepends=True):
-                if AUTO_EXIT_SENTINEL in line:
-                    before = line.split(AUTO_EXIT_SENTINEL, 1)[0]
-                    if before:
-                        out.write(before)
-                        out.flush()
-                    continue
-                out.write(line)
-                out.flush()
-
-        finished = False
-        rc: int | None = None
-        session_lost = False
-        # Each watch is bounded: a websocket that stalls without closing left `colab exec
-        # --timeout 0` waiting forever after the job had exited (11 Dec 2026, 15 min hung on
-        # an 8 s build). The watcher resumes from .watch_offset, so re-watching repeats nothing.
-        dead_checks = 0
-        while dead_checks < 3:
-            res_w = cli.exec_code_stream(
-                session_id, watch_code, timeout=0, hard_timeout=WATCH_SLICE_S, on_stdout=_emit_line
-            )
-            if res_w.stderr:
-                print(redact_url_queries(res_w.stderr)[-500:], file=err, flush=True)
-            m_done = re.search(re.escape(AUTO_EXIT_SENTINEL) + r"(\S+)", res_w.stdout)
-            if m_done:
-                raw_rc = m_done.group(1)
-                rc = int(raw_rc) if raw_rc.lstrip("-").isdigit() else 1
-                finished = True
-                break
-            if "MISSING_PID" in res_w.stdout:
-                rc = 1
-                break
-            if _alive(cli, session_id):
-                dead_checks = 0
-                continue
-            dead_checks += 1
-            if dead_checks >= 3:
-                session_lost = True
 
         bytes_downloaded = 0
         written: list[str] = []

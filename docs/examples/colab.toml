@@ -27,6 +27,8 @@ end_of_cycle_floor_cu = 50.0
 # refill_day = 3
 # Maximum concurrent active Colab sessions allowed before falling back to local.
 max_active_sessions = 3
+# Shared local admission limit for warm sessions and dedicated runtimes, including launches.
+max_runtimes = 2
 # What a CPU runtime costs, CU/hour, used to estimate a job before the ledger holds enough of
 # its runs; after that the ledger's own median is used.
 cu_per_hour_cpu = 0.5
@@ -43,9 +45,11 @@ allowed_gpus = ["T4", "L4", "G4", "A100", "H100"]
 [pool]
 # A warm Colab session, so a short job (a Lean build above all) starts in seconds instead of
 # paying the bootstrap each time. `colab-run pool up|status|down`.
-# Sessions `pool up` keeps by default. At most 2, and never every Colab session slot: one
-# stays free for one-off jobs.
+# Sessions `pool up` keeps by default. At most 2, subject to max_runtimes and
+# one less than max_active_sessions.
 max_size = 2
+# Keep one warm session free beyond the busy ones while the credit pace says PUSH (default false).
+spare_when_push = false
 # Colab deletes a runtime when it is idle and caps its life (12 hours in its FAQ). A session
 # this old is recycled between jobs; nothing keeps an idle one busy against Colab's timeout.
 max_age_min = 720
@@ -96,9 +100,18 @@ mem_guard_frac = 0.85
 # Optional JSONL log for routing decisions.
 decision_log = "~/.local/state/fleet/routing-decisions.jsonl"
 
+[lean]
+# Share Lake's content-addressed artifact cache across development Colab builds (lake/lean
+# commands via colab-run auto). Verification jobs never use it.
+dev_artifact_cache = true
+dev_artifact_cache_max_gb = 60
+
 [auto]
 # Set enabled = false as a global kill switch to require explicit --colab-ok again.
 enabled = true
+# Optional: memory class for fresh automatic CPU runtimes when the warm pool is full.
+# When omitted, matches [pool] high_mem (default true). --high-mem on the CLI still forces high-mem.
+# high_mem = false
 # Extra executable names treated as Colab-eligible compute tools.
 extra_tools = []
 # Tool names forced local even if normally eligible.

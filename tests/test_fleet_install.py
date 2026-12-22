@@ -44,3 +44,25 @@ def test_the_stable_signature_passes_and_a_wrong_identifier_fails(tmp_path, monk
     assert m.expected_ok(tmp_path / "x", "diskmap", "org.example.fleet", "ABCDE12345")[0]
     assert not m.expected_ok(tmp_path / "x", "placement", "org.example.fleet", "ABCDE12345")[0]
     assert not m.expected_ok(tmp_path / "x", "diskmap", "org.example.fleet", "ZZZZZ99999")[0]
+
+
+def test_installing_heavy_slot_keeps_the_launcher_link(tmp_path, monkeypatch):
+    m = load()
+    launcher = tmp_path / "repo" / "box-entry"
+    launcher.parent.mkdir()
+    launcher.write_text("#!/bin/bash\n")
+    bins = tmp_path / "bin"
+    bins.mkdir()
+    (bins / "heavy-slot").symlink_to(launcher)
+    built = tmp_path / "built"
+    built.write_text("binary")
+    monkeypatch.setattr(m, "staging_dir", lambda: tmp_path)
+    monkeypatch.setattr(m, "designated_requirement", lambda p: "")
+    monkeypatch.setattr(m.subprocess, "run", lambda *a, **k: m.subprocess.CompletedProcess(a, 0, "", ""))
+    monkeypatch.setattr(m, "run", lambda *a, **k: m.subprocess.CompletedProcess(a, 0, "", ""))
+    cfg = {"install_dir": bins, "prefix": "org.example.fleet"}
+    for tool in ("heavy-slot", "diskmap"):
+        assert m.sign_and_install(built, tool, cfg, "", True) == 0
+    assert (bins / "heavy-slot").is_symlink()
+    assert (bins / "native" / "heavy-slot").read_text() == "binary"
+    assert (bins / "diskmap").read_text() == "binary"
