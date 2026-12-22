@@ -955,7 +955,98 @@ def set_aside(ledger, name, requested, now):
     return bool(at and now - at < GIVE_UP_FOR_S and requested <= at)
 
 
+UNANSWERED_FOR_S = 6 * 3600  # how long the folders on a drive the VM could not open wait behind the rest
+
+
+def drive_of(path):
+    """The external drive a path is on, or None for the Mac's own disk."""
+    parts = pathlib.PurePosixPath(expand(path)).parts
+    return '/Volumes/' + parts[2] if len(parts) > 2 and parts[1] == 'Volumes' else None
+
+
+def unanswered(ledger, now):
+    return {d for d, at in (ledger.get('unanswered') or {}).items() if 0 <= now - int(at) < UNANSWERED_FOR_S}
+
+
+def note_drives(ledger, scoped, status, now):
+    """Remember the drives of a scope whose container could not start, and forget them once one does. No run is
+    recorded when the container never starts, so GIVE_UP_AFTER cannot count it. Returns whether the ledger changed."""
+    drives = {d for d in (drive_of(s['path']) for s in scoped['sources']) if d}
+    known = dict(ledger.get('unanswered') or {})
+    if status.get('container'):
+        new = {d: at for d, at in known.items() if d not in drives}
+    elif 'container not running' in (status.get('problems') or []):
+        new = {**known, **{d: now for d in drives}}
+    else:
+        return False
+    if new == known:
+        return False
+    ledger['unanswered'] = new
+    return True
+
+
+STALLED_FOR_S = 2 * 3600  # a run that has sent nothing for this long, with its readers stuck on a file, is over
+
+
+def seconds_without_progress(ledger, observed, now):
+    """How long the running backup has sent nothing. The byte count and when it last changed are kept in the ledger."""
+    if not observed.get('running'):
+        ledger.pop('moved', None)
+        return 0
+    mark = [(observed.get('last_start') or {}).get('at'), (observed.get('progress') or {}).get('sent_bytes')]
+    moved = ledger.get('moved') or {}
+    if moved.get('mark') != mark or int(moved['at']) > now:
+        moved = ledger['moved'] = {'mark': mark, 'at': now}
+    return now - int(moved['at'])
+
+
+# One line for each upload process: pid, D when it waits on a file, processor time, characters read, reads.
+READERS = r'''for d in "${PROC:-/proc}"/[0-9]*; do
+  read -r s < "$d/stat" || continue
+  case "$s" in *"(idevsutil"*") D "*) w=D;; *"(idevsutil"*) w=-;; *) continue;; esac
+  set -- ${s##*) }
+  echo "${d##*/} $w $((${12} + ${13})) $(grep -E '^(rchar|syscr):' "$d/io" | tr -dc '0-9\n' | tr '\n' ' ')"
+done 2>/dev/null'''
+READERS_GAP_S = 60
+
+
+def readers_stuck(cfg):
+    """True when an upload process has waited on one file for a minute and none of them has read anything in it; None
+    when that cannot be told. A slow disk also shows state D, but the counts move, and a walk over file names, which
+    reads nothing, uses processor time (22 Dec 2026: four stuck processes, and nothing moved at all)."""
+    rc, out, _e = exec_(cfg, f"{READERS}\necho ==\nsleep {READERS_GAP_S}\n{READERS}", READERS_GAP_S + 60)
+    before, mark, after = out.partition('==\n')
+    if rc != 0 or not mark:
+        return None
+    before, after = ({r[0]: r[1:] for r in map(str.split, part.splitlines())} for part in (before, after))
+    waiting = [pid for pid, row in after.items() if row[0] == 'D' and before.get(pid) == row]
+    if not waiting:
+        return False
+    if any(len(row) != 4 for row in (*before.values(), *after.values())):
+        return None   # the counts could not be read
+    return {p: r[2:] for p, r in before.items()} == {p: r[2:] for p, r in after.items()}
+
+
+def stop_stalled(cfg):
+    """Stop the VM under a run whose readers cannot be interrupted. What was already uploaded stays uploaded.
+    Returns whether it stopped."""
+    exec_(cfg, f"sync -f {CLIENT}/idriveIt", 60)   # the client's own files, sign-in included
+    # Docker would start this container again with the VM, and open the same file. The next tick starts what it needs.
+    run(cfg, ['docker', 'update', '--restart=no', NAME], timeout=60)
+    run(cfg, ['limactl', 'stop', '-f', cfg['vm']], timeout=300)
+    return vm_status(cfg)[0] != 'Running'
+
+
 def cycle_choice(cfg, ledger, now):
+    """The next scope. One on a drive that did not answer waits (a privacy dialog held the USB drives on 22 Dec 2026
+    while the Mac's own disk was fine). With nothing else left the answer is None, rest: every try leaves one more
+    request behind the dialog, and enough of those stop the whole Mac from reading its drives."""
+    stuck = unanswered(ledger, now)
+    name, scoped = choose_scope(cfg, ledger, now, stuck)
+    return (None, None) if stuck and name == 'bulk' else (name, scoped)
+
+
+def choose_scope(cfg, ledger, now, stuck=frozenset()):
     # New verified folders get their own completion receipt, rather than waiting
     # for an entire archive drive to finish. Exact configured batches keep their
     # existing order and names, including an already-running phase.
@@ -975,6 +1066,8 @@ def cycle_choice(cfg, ledger, now):
                 continue
             if int(stamp) <= 0 or int(stamp) > now + 120:
                 continue
+            if drive_of(path) in stuck:
+                continue
             name = 'verified-offload-' + hashlib.sha256(path.encode()).hexdigest()[:16]
             if set_aside(ledger, name, int(stamp), now):
                 continue
@@ -992,7 +1085,7 @@ def cycle_choice(cfg, ledger, now):
                          if any(path == expand(root).rstrip('/') or path.startswith(expand(root).rstrip('/') + '/')
                                 for root in batch['paths'])] or [0])
         expected_paths = sorted(expand(p).rstrip('/') for p in batch['paths'])
-        if set_aside(ledger, batch['name'], requested, now):
+        if set_aside(ledger, batch['name'], requested, now) or any(drive_of(p) in stuck for p in batch['paths']):
             continue
         if (not completed or sorted(receipt.get('paths', [])) != expected_paths
                 or now - completed >= float(batch.get('every_h', 24)) * 3600
@@ -1050,9 +1143,28 @@ def cycle(cfg, dry=False):
     success = observed.get('last_success') or {}
     phase = ledger.get('phase', 'bulk')
     cycle_problems = []
+    idle_s = seconds_without_progress(ledger, observed, now)
+    stuck = readers_stuck(cfg) if idle_s >= STALLED_FOR_S else False
+    stopped = False
+    if stuck is None:
+        cycle_problems.append(f'{phase} has sent nothing for {idle_s // 60} min and its upload processes could not be checked')
+    elif stuck and dry:
+        observed['actions'].append(f'would stop a run that has sent nothing for {idle_s // 60} min')
+    elif stuck:
+        stopped = stop_stalled(cfg)
+        cycle_problems.append(f'{"stopped " if stopped else ""}{phase}: it had sent nothing for {idle_s // 60} min'
+                              + ('' if stopped else ' and could not be stopped'))
+    if stopped:
+        note_drives(ledger, phase_cfg, {'container': False, 'problems': ['container not running']}, now)
+        ledger.pop('moved', None)
+        # The next tick reads this file. It must not find a start there that a run before it could seem to complete,
+        # and the scope is still due.
+        observed.update(running=False, container=False, host_vm='down', progress=None, last_start={'stopped': now})
+        tmp = STATE / 'status.json.tmp'
+        tmp.write_text(json.dumps(observed, indent=1) + '\n'); os.replace(tmp, STATE / 'status.json')
     phase_sources = [s for s in plan(phase_cfg, busy=busy(cfg)) if not s['missing'] and not s['waiting']]
     phase_spec = spec_hash(phase_cfg, phase_sources)
-    if (not observed.get('running') and start.get('spec') == phase_spec
+    if (not stopped and not observed.get('running') and start.get('spec') == phase_spec
             and observed.get('spec') == phase_spec and success.get('status') == 'Success'
             and success.get('failed') == 0 and start.get('source_paths')
             and int(success.get('epoch') or 0) >= int(start.get('at') or now) - 120):
@@ -1073,27 +1185,29 @@ def cycle(cfg, dry=False):
     # A priority run that ended without a receipt (failed, cancelled, or files IDrive would not take)
     # is retried, not skipped: its scope stays first in the order. After GIVE_UP_AFTER such runs it is
     # set aside for a day with a problem that names what failed, so it cannot block the queue.
+    # A stalled run leaves no log but counts too: the drive may answer again while one file on it does not.
     last = observed.get('last') or {}
     receipt = ledger.get('receipts', {}).get(phase, {})
     attempts = ledger.setdefault('attempts', {})
     if receipt and int((receipt.get('start') or {}).get('at') or 0) >= int(start.get('at') or 0) > 0:
         attempts.pop(phase, None)
     elif (phase != 'bulk' and not observed.get('running') and start.get('spec') == phase_spec
-            and int(start.get('at') or 0) > 0 and int(last.get('epoch') or 0) >= int(start['at']) - 120):
+            and int(start.get('at') or 0) > 0
+            and (stopped or int(last.get('epoch') or 0) >= int(start['at']) - 120)):
         tried = attempts.setdefault(phase, [])
         if int(start['at']) not in tried:
             tried.append(int(start['at']))
         if len(tried) >= GIVE_UP_AFTER:
             failed = ', '.join(f['path'] for f in (last.get('failures') or [])[:5])
-            cycle_problems.append(f"priority scope {phase} ended {len(tried)} times without a receipt "
-                                  f"(last: {last.get('status')}, {last.get('failed')} failed{': ' + failed if failed else ''}); "
+            how = 'stalled' if stopped else f"{last.get('status')}, {last.get('failed')} failed{': ' + failed if failed else ''}"
+            cycle_problems.append(f"priority scope {phase} ended {len(tried)} times without a receipt (last: {how}); "
                                   f"set aside for {GIVE_UP_FOR_S // 3600} h")
             ledger.setdefault('gave_up', {})[phase] = now
             attempts.pop(phase, None)
     apply_receipts(observed, ledger)
     wanted, next_cfg = cycle_choice(cfg, ledger, now)
     if observed.get('running'):
-        if phase == 'bulk' and wanted != 'bulk' and cfg.get('preempt_bulk_for_priority'):
+        if phase == 'bulk' and wanted not in (None, 'bulk') and cfg.get('preempt_bulk_for_priority'):
             if dry:
                 observed['actions'].append('would pause bulk for priority ' + wanted)
                 return observed
@@ -1114,11 +1228,22 @@ def cycle(cfg, dry=False):
         observed['configured_sources'] = plan(cfg, busy=busy(cfg))
         return observed
     # Persist the phase first, so a restart uses the same mount scope.
+    resting = wanted is None
+    if resting:
+        wanted, next_cfg = phase, phase_cfg
+        observed['actions'] = []   # they say what a real tick would have done
     ledger.update(phase=wanted, phase_config=next_cfg)
-    tmp = ledger_path.with_suffix('.json.tmp')
-    tmp.write_text(json.dumps(ledger, indent=1) + '\n'); os.replace(tmp, ledger_path)
+    def save():
+        tmp = ledger_path.with_suffix('.json.tmp')
+        tmp.write_text(json.dumps(ledger, indent=1) + '\n'); os.replace(tmp, ledger_path)
+    save()
     # Never expose provisional credits while switching mounts between phases.
-    status = tick(next_cfg, publish=False)
+    status = observed if resting else tick(next_cfg, publish=False)
+    if not resting and note_drives(ledger, next_cfg, status, now):
+        save()
+    if waiting := sorted(unanswered(ledger, now)):
+        cycle_problems.append(f"the VM could not open {', '.join(waiting)}; folders there wait{', nothing else is due' if resting else ''} "
+                              f"(tried again within {UNANSWERED_FOR_S // 3600} h)")
     apply_receipts(status, ledger)
     status.setdefault('problems', []).extend(cycle_problems)
     status['cycle'] = {'phase': wanted, 'receipts': ledger.get('receipts', {})}

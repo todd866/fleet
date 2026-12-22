@@ -355,6 +355,209 @@ class Retry(unittest.TestCase):
 if __name__ == "__main__":
     unittest.main()
 
+class StuckDrive(unittest.TestCase):
+    """22 Dec 2026: the VM hung opening one USB drive, so no run ever started and none was counted. The queue waited on
+    that drive for good, and folders on the Mac's own disk were not backed up either."""
+    A, B = '/Volumes/Alpha/games', '/Volumes/Beta/tars'
+    NOT_UP = {'container': False, 'running': False, 'problems': ['container not running']}
+
+    def base(self):
+        return cfg(sources=[{'name': 'Alpha', 'path': '/Volumes/Alpha'}, {'name': 'Beta', 'path': '/Volumes/Beta'},
+                            {'name': 'own', 'path': '/srv/own'}],
+                   priority_batches=[{'name': 'own', 'paths': ['/srv/own']}, {'name': 'beta', 'paths': ['/Volumes/Beta']}],
+                   scope_verified_requests=True, request_order=[self.A])
+
+    def passes(self, *steps):
+        """Run one cycle per (time, what the tick reported). Returns the folders tried and the last status."""
+        import tempfile, json, copy
+        from unittest.mock import patch
+        tried = []
+        with tempfile.TemporaryDirectory() as tmp:
+            state = Path(tmp)
+            (state / 'priority-requests.json').write_text(json.dumps({self.A: 100, self.B: 100}))
+            for now, outcome in steps:
+                with patch.object(M, 'STATE', state), patch.object(M.time, 'time', return_value=now), \
+                        patch.object(M, 'plan', return_value=[]), \
+                        patch.object(M, 'tick', side_effect=[{}, copy.deepcopy(outcome)]) as tick:
+                    status = M.cycle(self.base())
+                tried.append([s['path'] for s in tick.call_args_list[-1].args[0]['sources']])
+        return tried, status
+
+    def test_a_drive_that_does_not_answer_goes_to_the_back_of_the_queue(self):
+        tried, status = self.passes((1000, self.NOT_UP), (2800, self.NOT_UP), (4600, {'container': True, 'running': True}))
+        self.assertEqual(tried, [[self.A], [self.B], ['/srv/own']])
+        self.assertTrue(any('/Volumes/Alpha' in p and '/Volumes/Beta' in p for p in status['problems']), status['problems'])
+
+    def test_it_is_tried_again_later_and_the_fault_clears_when_it_answers(self):
+        later = 1000 + M.UNANSWERED_FOR_S
+        tried, status = self.passes((1000, self.NOT_UP), (later, {'container': True, 'running': True}))
+        self.assertEqual(tried, [[self.A], [self.A]])
+        self.assertEqual(status['problems'], [])
+
+    STUCK = '10 D 41 500 7 \n11 - 5 90 2 \n==\n10 D 41 500 7 \n11 - 6 90 2 \n'   # 11 polls the line: processor time, no reads
+    MOVING = '10 D 41 500 7 \n==\n10 D 43 900 8 \n'   # a slow disk: waiting both times, and reading
+
+    def cycle_once(self, ledger, now, ticks, readers=MOVING, vm='Stopped', base=None):
+        """One cycle on a saved ledger. Returns (status, saved ledger, tick calls, host commands)."""
+        import tempfile, json, copy
+        from unittest.mock import patch
+        with tempfile.TemporaryDirectory() as tmp:
+            state = Path(tmp)
+            (state / 'cycle.json').write_text(json.dumps(ledger))
+            with patch.object(M, 'STATE', state), patch.object(M.time, 'time', return_value=now), \
+                    patch.object(M, 'plan', return_value=[]), \
+                    patch.object(M, 'exec_', return_value=(0 if readers else 127, readers, '')), \
+                    patch.object(M, 'vm_status', return_value=(vm, [])), \
+                    patch.object(M, 'run', return_value=(0, '', '')) as run, \
+                    patch.object(M, 'tick', side_effect=copy.deepcopy(ticks)) as tick:
+                status = M.cycle(base or self.base())
+            return status, json.loads((state / 'cycle.json').read_text()), tick.call_args_list, [c.args[1] for c in run.call_args_list]
+
+    def done(self, *names):
+        paths = {'own': ['/srv/own'], 'beta': ['/Volumes/Beta']}
+        return {n: {'completed_at': 1000, 'start': {'at': 900}, 'paths': paths[n]} for n in names}
+
+    def test_with_only_stuck_drives_left_it_rests_and_says_so(self):
+        ledger = {'receipts': self.done('own'), 'unanswered': {'/Volumes/Beta': 1000}, 'phase': 'own',
+                  'phase_config': M.priority_config(self.base(), self.base()['priority_batches'][0])}
+        status, saved, ticks, _run = self.cycle_once(ledger, 2000, [{'running': False, 'actions': [], 'problems': []}])
+        self.assertEqual([t.kwargs.get('dry') for t in ticks], [True])   # looked, started nothing
+        self.assertTrue(any('/Volumes/Beta' in p and 'nothing else is due' in p for p in status['problems']), status)
+        self.assertEqual(saved['phase'], 'own')
+
+    def stalled(self, since):
+        return {'receipts': {}, 'phase': 'beta', 'moved': {'mark': [100, 5000], 'at': since},
+                'phase_config': M.priority_config(self.base(), self.base()['priority_batches'][1])}
+
+    RUNNING = {'running': True, 'container': True, 'last_start': {'at': 100}, 'progress': {'sent_bytes': 5000}, 'actions': [], 'problems': []}
+
+    def test_a_run_that_sends_nothing_for_hours_is_stopped_and_the_rest_goes_on(self):
+        now = 10000 + M.STALLED_FOR_S
+        status, saved, ticks, ran = self.cycle_once(self.stalled(10000), now, [self.RUNNING, {'container': True, 'running': True}], self.STUCK)
+        # Docker must not start the same container again when the VM comes back: it would open the same file.
+        self.assertEqual(ran, [['docker', 'update', '--restart=no', M.NAME], ['limactl', 'stop', '-f', 'v']])
+        self.assertEqual([s['path'] for s in ticks[-1].args[0]['sources']], ['/srv/own'])
+        self.assertEqual(saved['unanswered'], {'/Volumes/Beta': now})
+        self.assertTrue(any('stopped beta' in p for p in status['problems']), status['problems'])
+
+    def test_a_slow_scan_a_recent_byte_or_a_new_byte_keeps_the_run(self):
+        late = 10000 + M.STALLED_FOR_S
+        moved = {**self.RUNNING, 'progress': {'sent_bytes': 6000}}
+        for now, seen, readers in ((late, self.RUNNING, self.MOVING), (late, self.RUNNING, '10 - 1 5 5 \n==\n10 - 1 5 5 \n'),
+                                   (late, self.RUNNING, '10 D 1 5 5 \n==\n10 D 9 5 5 \n'),   # a walk over file names reads nothing
+                                   (late, self.RUNNING, '10 D 1 5 5 \n11 - 1 5 5 \n==\n10 D 1 5 5 \n11 - 1 8 6 \n'),   # another one reads
+                                   (late, self.RUNNING, '10 D 1 5 5 \n==\n12 D 1 5 5 \n'),
+                                   (late, self.RUNNING, '==\n'), (late - 60, self.RUNNING, self.STUCK), (late, moved, self.STUCK)):
+            _status, saved, ticks, ran = self.cycle_once(self.stalled(10000), now, [seen, {'container': True, 'running': True}], readers)
+            self.assertEqual(ran, [])
+            self.assertEqual([s['path'] for s in ticks[-1].args[0]['sources']], ['/Volumes/Beta'])
+        self.assertEqual(saved['moved'], {'mark': [100, 6000], 'at': late})
+
+    def test_the_stall_clock_runs_across_ticks(self):
+        ledger = {k: v for k, v in self.stalled(0).items() if k != 'moved'}
+        stops = []
+        for minutes in range(0, 151, 30):
+            _s, ledger, _t, ran = self.cycle_once(ledger, 10000 + minutes * 60, [self.RUNNING, {'container': True, 'running': True}], self.STUCK)
+            if ran:
+                stops.append(minutes)
+                break
+        self.assertEqual(stops, [120])
+        self.assertNotIn('moved', ledger)
+
+    def test_a_stop_that_fails_or_a_check_that_fails_is_reported_and_changes_nothing(self):
+        now = 10000 + M.STALLED_FOR_S
+        for readers, vm, said in ((self.STUCK, 'Running', 'could not be stopped'), ('', 'Stopped', 'could not be checked'),
+                                  ('10 D 41 \n==\n10 D 41 \n', 'Stopped', 'could not be checked')):   # counts not readable
+            status, saved, ticks, _ran = self.cycle_once(self.stalled(10000), now, [self.RUNNING, {'container': True, 'running': True}], readers, vm)
+            self.assertTrue(any(said in p for p in status['problems']), status['problems'])
+            self.assertEqual((saved['phase'], saved.get('unanswered'), saved['moved']['at']), ('beta', None, 10000))
+            self.assertEqual([s['path'] for s in ticks[-1].args[0]['sources']], ['/Volumes/Beta'])
+
+    def test_a_stopped_run_earns_no_receipt_from_the_run_before_it(self):
+        from unittest.mock import patch
+        now = 10000 + M.STALLED_FOR_S
+        spec = M.spec_hash(M.priority_config(self.base(), self.base()['priority_batches'][1]), [])
+        before = {'epoch': 60, 'status': 'Success', 'failed': 0, 'considered': 1, 'backed_up': 1, 'present': 0}
+        seen = {**self.RUNNING, 'spec': spec, 'last_success': before, 'last': before,
+                'last_start': {'at': 100, 'spec': spec, 'source_paths': {'Beta': {'path': '/Volumes/Beta'}}}}
+        ledger = self.stalled(10000); ledger['moved']['mark'] = [100, 5000]
+        with patch.object(M, 'count_source_files', return_value=1):
+            status, saved, _t, _r = self.cycle_once(ledger, now, [seen, {'container': True, 'running': True}], self.STUCK)
+        self.assertEqual((saved['receipts'], saved['attempts']), ({}, {'beta': [100]}))
+        self.assertFalse(any('file-count' in p for p in status['problems']), status['problems'])
+
+    def test_the_next_tick_does_not_find_the_stopped_run(self):
+        import json, tempfile
+        from unittest.mock import patch
+        with tempfile.TemporaryDirectory() as tmp:
+            state = Path(tmp); seen = []
+            (state / 'cycle.json').write_text(json.dumps(self.stalled(10000)))
+            (state / 'status.json').write_text(json.dumps(self.RUNNING))
+            def tick(_cfg, dry=False, **_k):
+                seen.append(json.loads((state / 'status.json').read_text()))
+                return {**self.RUNNING, 'actions': [], 'problems': []}
+            with patch.object(M, 'STATE', state), patch.object(M.time, 'time', return_value=10000 + M.STALLED_FOR_S), \
+                    patch.object(M, 'plan', return_value=[]), patch.object(M, 'exec_', return_value=(0, self.STUCK, '')), \
+                    patch.object(M, 'vm_status', return_value=('Stopped', [])), \
+                    patch.object(M, 'run', return_value=(0, '', '')), patch.object(M, 'tick', side_effect=tick):
+                M.cycle(self.base())
+        self.assertEqual([s['last_start'] for s in seen], [{'at': 100}, {'stopped': 10000 + M.STALLED_FOR_S}])
+        self.assertFalse(seen[1]['running'])
+        # Still due, though another scope succeeded an hour ago.
+        self.assertTrue(M.due(20000, {'epoch': 16400, 'status': 'Success', 'failed': 0}, 24, 'spec', seen[1]['last_start'], False))
+
+    def test_one_bad_file_on_a_drive_that_answers_is_set_aside_after_three_stalls(self):
+        now = 10000 + M.STALLED_FOR_S
+        beta = M.priority_config(self.base(), self.base()['priority_batches'][1])
+        seen = {**self.RUNNING, 'last_start': {'at': 1000, 'spec': M.spec_hash(beta, [])}}
+        ledger = {**self.stalled(10000), 'moved': {'mark': [1000, 5000], 'at': 10000}, 'attempts': {'beta': [1, 2]}}
+        _s, saved, _t, _r = self.cycle_once(ledger, now, [seen, {'container': True, 'running': True}], self.STUCK)
+        self.assertEqual((saved['gave_up'], saved['unanswered']), ({'beta': now}, {'/Volumes/Beta': now}))
+
+    def test_a_stall_on_the_macs_own_disk_cannot_hold_the_queue_for_ever(self):
+        now = 10000 + M.STALLED_FOR_S
+        own = M.priority_config(self.base(), self.base()['priority_batches'][0])
+        seen = {**self.RUNNING, 'last_start': {'at': 1000, 'spec': M.spec_hash(own, [])}}
+        ledger = {**self.stalled(10000), 'moved': {'mark': [1000, 5000], 'at': 10000},
+                  'phase': 'own', 'phase_config': own, 'attempts': {'own': [1, 2]}}
+        status, saved, ticks, _r = self.cycle_once(ledger, now, [seen, {'container': True, 'running': True}], self.STUCK)
+        self.assertEqual(saved['gave_up'], {'own': now})
+        self.assertEqual([s['path'] for s in ticks[-1].args[0]['sources']], ['/Volumes/Beta'])
+        self.assertTrue(any('own ended 3 times' in p and 'stalled' in p for p in status['problems']), status['problems'])
+
+    def test_rest_after_a_stop_does_not_claim_a_running_machine_or_work_it_did_not_do(self):
+        now = 10000 + M.STALLED_FOR_S
+        ledger = {**self.stalled(10000), 'receipts': {'own': {'completed_at': now, 'start': {'at': now}, 'paths': ['/srv/own']}}}
+        seen = {**self.RUNNING, 'host_vm': 'Running', 'actions': ['would start backup']}
+        status, _saved, ticks, _r = self.cycle_once(ledger, now, [seen], self.STUCK)
+        self.assertEqual(len(ticks), 1)
+        self.assertEqual((status['host_vm'], status['running'], status['progress']), ('down', False, None))
+        self.assertFalse(any(a.startswith('would') for a in status['actions']), status['actions'])
+
+    def test_a_running_bulk_is_not_interrupted_to_rest(self):
+        base = {**self.base(), 'preempt_bulk_for_priority': True}
+        ledger = {'receipts': self.done('own', 'beta'), 'unanswered': {'/Volumes/Gone': 1500}, 'phase': 'bulk', 'phase_config': base}
+        _s, saved, ticks, _r = self.cycle_once(ledger, 2000, [self.RUNNING, {'container': True, 'running': True}], base=base)
+        self.assertEqual((saved['phase'], len(ticks)), ('bulk', 2))
+
+    def test_the_reader_sample_reads_state_and_bytes(self):
+        import subprocess, tempfile
+        with tempfile.TemporaryDirectory() as tmp:
+            for pid, stat, io in (('10', '10 (idevsutil_dedup) D 1 4 4 0 4 6 1 2 3 4 30 11 0 0', 'rchar: 500\nwchar: 3\nsyscr: 7\n'),
+                                  ('11', '11 (idevsutil_dedup) S 1 4 4 0 4 6 1 2 3 4 3 2 0 0', 'rchar: 90\nwchar: 3\nsyscr: 2\n'),
+                                  ('12', '12 (bash) D 1 4', 'rchar: 1\nsyscr: 1\n')):
+                d = Path(tmp) / pid; d.mkdir(); (d / 'stat').write_text(stat + '\n'); (d / 'io').write_text(io)
+            (Path(tmp) / '13').mkdir()   # ended between the listing and the read
+            done = subprocess.run(['sh', '-c', M.READERS], env={'PROC': tmp, 'PATH': '/usr/bin:/bin'}, capture_output=True, text=True)
+        self.assertEqual((done.returncode, done.stdout), (0, '10 D 41 500 7 \n11 - 5 90 2 \n'))
+
+    def test_a_fault_with_no_external_drive_in_it_blames_no_drive(self):
+        c = self.base()
+        ledger = {'receipts': {}}
+        self.assertFalse(M.note_drives(ledger, M.priority_config(c, c['priority_batches'][0]), dict(self.NOT_UP), 1000))
+        self.assertNotIn('unanswered', ledger)
+
+
 class PriorityCycle(unittest.TestCase):
     def test_scoped_mount_keeps_existing_cloud_path_and_masks(self):
         base=cfg(sources=[{'name':'Archive','path':'/Volumes/Archive','mask':[{'path':'laptop/cache','why':'cache'}]}])
