@@ -1157,11 +1157,9 @@ def cycle(cfg, dry=False):
     if stopped:
         note_drives(ledger, phase_cfg, {'container': False, 'problems': ['container not running']}, now)
         ledger.pop('moved', None)
-        # The next tick reads this file. It must not find a start there that a run before it could seem to complete,
-        # and the scope is still due.
+        # The next tick must not find a start in the status that a run before it could seem to complete, and the
+        # scope is still due.
         observed.update(running=False, container=False, host_vm='down', progress=None, last_start={'stopped': now})
-        tmp = STATE / 'status.json.tmp'
-        tmp.write_text(json.dumps(observed, indent=1) + '\n'); os.replace(tmp, STATE / 'status.json')
     phase_sources = [s for s in plan(phase_cfg, busy=busy(cfg)) if not s['missing'] and not s['waiting']]
     phase_spec = spec_hash(phase_cfg, phase_sources)
     if (not stopped and not observed.get('running') and start.get('spec') == phase_spec
@@ -1231,6 +1229,10 @@ def cycle(cfg, dry=False):
     resting = wanted is None
     if resting:
         wanted, next_cfg = phase, phase_cfg
+    # A VM that was just stopped holds its files for some seconds more (23 Dec 2026: "variable store is already in
+    # use"), so the next tick starts it, as after a stuck container.
+    done = resting or stopped
+    if done:
         observed['actions'] = []   # they say what a real tick would have done
     ledger.update(phase=wanted, phase_config=next_cfg)
     def save():
@@ -1238,8 +1240,8 @@ def cycle(cfg, dry=False):
         tmp.write_text(json.dumps(ledger, indent=1) + '\n'); os.replace(tmp, ledger_path)
     save()
     # Never expose provisional credits while switching mounts between phases.
-    status = observed if resting else tick(next_cfg, publish=False)
-    if not resting and note_drives(ledger, next_cfg, status, now):
+    status = observed if done else tick(next_cfg, publish=False)
+    if not done and note_drives(ledger, next_cfg, status, now):
         save()
     if waiting := sorted(unanswered(ledger, now)):
         cycle_problems.append(f"the VM could not open {', '.join(waiting)}; folders there wait{', nothing else is due' if resting else ''} "

@@ -433,11 +433,14 @@ class StuckDrive(unittest.TestCase):
 
     def test_a_run_that_sends_nothing_for_hours_is_stopped_and_the_rest_goes_on(self):
         now = 10000 + M.STALLED_FOR_S
-        status, saved, ticks, ran = self.cycle_once(self.stalled(10000), now, [self.RUNNING, {'container': True, 'running': True}], self.STUCK)
+        status, saved, ticks, ran = self.cycle_once(self.stalled(10000), now, [self.RUNNING], self.STUCK)
         # Docker must not start the same container again when the VM comes back: it would open the same file.
         self.assertEqual(ran, [['docker', 'update', '--restart=no', M.NAME], ['limactl', 'stop', '-f', 'v']])
-        self.assertEqual([s['path'] for s in ticks[-1].args[0]['sources']], ['/srv/own'])
+        self.assertEqual(len(ticks), 1)   # the VM is not started in the same pass: it still holds its files
+        self.assertEqual((saved['phase'], [s['path'] for s in saved['phase_config']['sources']]), ('own', ['/srv/own']))
         self.assertEqual(saved['unanswered'], {'/Volumes/Beta': now})
+        _s, _saved, ticks, _r = self.cycle_once(saved, now + 1800, [{'running': False}, {'container': True, 'running': True}])
+        self.assertEqual([s['path'] for s in ticks[-1].args[0]['sources']], ['/srv/own'])
         self.assertTrue(any('stopped beta' in p for p in status['problems']), status['problems'])
 
     def test_a_slow_scan_a_recent_byte_or_a_new_byte_keeps_the_run(self):
@@ -486,25 +489,12 @@ class StuckDrive(unittest.TestCase):
         self.assertEqual((saved['receipts'], saved['attempts']), ({}, {'beta': [100]}))
         self.assertFalse(any('file-count' in p for p in status['problems']), status['problems'])
 
-    def test_the_next_tick_does_not_find_the_stopped_run(self):
-        import json, tempfile
-        from unittest.mock import patch
-        with tempfile.TemporaryDirectory() as tmp:
-            state = Path(tmp); seen = []
-            (state / 'cycle.json').write_text(json.dumps(self.stalled(10000)))
-            (state / 'status.json').write_text(json.dumps(self.RUNNING))
-            def tick(_cfg, dry=False, **_k):
-                seen.append(json.loads((state / 'status.json').read_text()))
-                return {**self.RUNNING, 'actions': [], 'problems': []}
-            with patch.object(M, 'STATE', state), patch.object(M.time, 'time', return_value=10000 + M.STALLED_FOR_S), \
-                    patch.object(M, 'plan', return_value=[]), patch.object(M, 'exec_', return_value=(0, self.STUCK, '')), \
-                    patch.object(M, 'vm_status', return_value=('Stopped', [])), \
-                    patch.object(M, 'run', return_value=(0, '', '')), patch.object(M, 'tick', side_effect=tick):
-                M.cycle(self.base())
-        self.assertEqual([s['last_start'] for s in seen], [{'at': 100}, {'stopped': 10000 + M.STALLED_FOR_S}])
-        self.assertFalse(seen[1]['running'])
-        # Still due, though another scope succeeded an hour ago.
-        self.assertTrue(M.due(20000, {'epoch': 16400, 'status': 'Success', 'failed': 0}, 24, 'spec', seen[1]['last_start'], False))
+    def test_the_next_tick_does_not_find_the_stopped_run_and_the_scope_stays_due(self):
+        now = 10000 + M.STALLED_FOR_S
+        status, _saved, _t, _r = self.cycle_once(self.stalled(10000), now, [self.RUNNING], self.STUCK)
+        self.assertEqual((status['last_start'], status['running']), ({'stopped': now}, False))
+        # Due, though another scope succeeded an hour ago.
+        self.assertTrue(M.due(20000, {'epoch': 16400, 'status': 'Success', 'failed': 0}, 24, 'spec', status['last_start'], False))
 
     def test_one_bad_file_on_a_drive_that_answers_is_set_aside_after_three_stalls(self):
         now = 10000 + M.STALLED_FOR_S
@@ -521,8 +511,7 @@ class StuckDrive(unittest.TestCase):
         ledger = {**self.stalled(10000), 'moved': {'mark': [1000, 5000], 'at': 10000},
                   'phase': 'own', 'phase_config': own, 'attempts': {'own': [1, 2]}}
         status, saved, ticks, _r = self.cycle_once(ledger, now, [seen, {'container': True, 'running': True}], self.STUCK)
-        self.assertEqual(saved['gave_up'], {'own': now})
-        self.assertEqual([s['path'] for s in ticks[-1].args[0]['sources']], ['/Volumes/Beta'])
+        self.assertEqual((saved['gave_up'], saved['phase']), ({'own': now}, 'beta'))
         self.assertTrue(any('own ended 3 times' in p and 'stalled' in p for p in status['problems']), status['problems'])
 
     def test_rest_after_a_stop_does_not_claim_a_running_machine_or_work_it_did_not_do(self):
