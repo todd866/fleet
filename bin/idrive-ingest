@@ -1027,6 +1027,20 @@ def readers_stuck(cfg):
     return {p: r[2:] for p, r in before.items()} == {p: r[2:] for p, r in after.items()}
 
 
+DRIVE_HUNG_S = 600  # `df` takes a moment; one this old has asked a drive that does not answer
+
+
+def drive_hung(cfg):
+    """Seconds the client has waited for `df`, or 0. It runs `df` before it reads a file, and every mounted drive must
+    answer that. On 23 Dec 2026 one never did: no upload process ever started, so readers_stuck had nothing to look
+    at, and the run held the queue for 7 h 45 min. When the processes cannot be listed the answer is 0: the slower
+    check still stands behind this one."""
+    rc, out, _e = exec_(cfg, 'ps -eo etimes=,comm=', 30)
+    rows = map(str.split, out.splitlines() if rc == 0 else [])
+    age = max((int(r[0]) for r in rows if len(r) == 2 and r[1] == 'df' and r[0].isdigit()), default=0)
+    return age if age >= DRIVE_HUNG_S else 0
+
+
 def stop_stalled(cfg):
     """Stop the VM under a run whose readers cannot be interrupted. What was already uploaded stays uploaded.
     Returns whether it stopped."""
@@ -1144,18 +1158,20 @@ def cycle(cfg, dry=False):
     phase = ledger.get('phase', 'bulk')
     cycle_problems = []
     idle_s = seconds_without_progress(ledger, observed, now)
-    stuck = readers_stuck(cfg) if idle_s >= STALLED_FOR_S else False
-    stopped = False
+    hung_s = drive_hung(cfg) if observed.get('running') else 0
+    stuck = bool(hung_s) or (readers_stuck(cfg) if idle_s >= STALLED_FOR_S else False)
+    why = f'had sent nothing for {idle_s // 60} min' if not hung_s else f'asked for a drive that had not answered for {hung_s // 60} min'
+    stopped = drive_to_blame = False
     if stuck is None:
         cycle_problems.append(f'{phase} has sent nothing for {idle_s // 60} min and its upload processes could not be checked')
     elif stuck and dry:
-        observed['actions'].append(f'would stop a run that has sent nothing for {idle_s // 60} min')
+        observed['actions'].append(f'would stop a run that {why}')
     elif stuck:
         stopped = stop_stalled(cfg)
-        cycle_problems.append(f'{"stopped " if stopped else ""}{phase}: it had sent nothing for {idle_s // 60} min'
-                              + ('' if stopped else ' and could not be stopped'))
+        cycle_problems.append(f'{"stopped " if stopped else ""}{phase}: it {why}' + ('' if stopped else ' and could not be stopped'))
     if stopped:
-        note_drives(ledger, phase_cfg, {'container': False, 'problems': ['container not running']}, now)
+        blamed = note_drives(ledger, phase_cfg, {'container': False, 'problems': ['container not running']}, now)
+        drive_to_blame = bool(hung_s) and blamed
         ledger.pop('moved', None)
         # The next tick must not find a start in the status that a run before it could seem to complete, and the
         # scope is still due.
@@ -1183,7 +1199,8 @@ def cycle(cfg, dry=False):
     # A priority run that ended without a receipt (failed, cancelled, or files IDrive would not take)
     # is retried, not skipped: its scope stays first in the order. After GIVE_UP_AFTER such runs it is
     # set aside for a day with a problem that names what failed, so it cannot block the queue.
-    # A stalled run leaves no log but counts too: the drive may answer again while one file on it does not.
+    # A stalled run leaves no log but counts too: the drive may answer again while one file on it does not. One that
+    # never got past `df` opened no file, so it says nothing about the scope: only its drive waits.
     last = observed.get('last') or {}
     receipt = ledger.get('receipts', {}).get(phase, {})
     attempts = ledger.setdefault('attempts', {})
@@ -1191,7 +1208,7 @@ def cycle(cfg, dry=False):
         attempts.pop(phase, None)
     elif (phase != 'bulk' and not observed.get('running') and start.get('spec') == phase_spec
             and int(start.get('at') or 0) > 0
-            and (stopped or int(last.get('epoch') or 0) >= int(start['at']) - 120)):
+            and ((stopped and not drive_to_blame) or int(last.get('epoch') or 0) >= int(start['at']) - 120)):
         tried = attempts.setdefault(phase, [])
         if int(start['at']) not in tried:
             tried.append(int(start['at']))

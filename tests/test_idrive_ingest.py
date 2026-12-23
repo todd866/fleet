@@ -523,6 +523,31 @@ class StuckDrive(unittest.TestCase):
         self.assertEqual((status['host_vm'], status['running'], status['progress']), ('down', False, None))
         self.assertFalse(any(a.startswith('would') for a in status['actions']), status['actions'])
 
+    HUNG = '27700 cron\n27700 idrive\n27698 df\n27698 grep\n'   # the client's first act, `df`, unanswered for hours
+
+    def test_a_client_a_drive_never_answered_is_stopped_early_and_only_the_drive_is_blamed(self):
+        now = 10000 + 1800   # long before STALLED_FOR_S, and there is no upload process to look at
+        beta = M.priority_config(self.base(), self.base()['priority_batches'][1])
+        seen = {**self.RUNNING, 'progress': None, 'last_start': {'at': 1000, 'spec': M.spec_hash(beta, [])}}
+        ledger = {**self.stalled(10000), 'moved': {'mark': [1000, None], 'at': 10000}, 'attempts': {'beta': [1, 2]}}
+        status, saved, ticks, ran = self.cycle_once(ledger, now, [seen], self.HUNG)
+        self.assertEqual(ran, [['docker', 'update', '--restart=no', M.NAME], ['limactl', 'stop', '-f', 'v']])
+        self.assertEqual((saved['unanswered'], saved['phase'], len(ticks)), ({'/Volumes/Beta': now}, 'own', 1))
+        self.assertEqual((saved.get('gave_up'), saved['attempts']), (None, {'beta': [1, 2]}))
+        self.assertTrue(any('stopped beta' in p and 'had not answered' in p for p in status['problems']), status['problems'])
+
+    def test_a_hang_with_no_drive_to_blame_still_counts_against_the_folder(self):
+        own = M.priority_config(self.base(), self.base()['priority_batches'][0])
+        seen = {**self.RUNNING, 'last_start': {'at': 1000, 'spec': M.spec_hash(own, [])}}
+        ledger = {**self.stalled(10000), 'phase': 'own', 'phase_config': own, 'attempts': {'own': [1, 2]}}
+        _s, saved, _t, _r = self.cycle_once(ledger, 11800, [seen, {'container': True, 'running': True}], self.HUNG)
+        self.assertEqual(saved['gave_up'], {'own': 11800})
+
+    def test_a_quick_df_or_one_that_cannot_be_seen_keeps_the_run(self):
+        for seen in ('30 df\n900 idrive\n', '900 dfx\n', 'garbage\n', ''):
+            _s, saved, _t, ran = self.cycle_once(self.stalled(10000), 11800, [self.RUNNING, {'container': True, 'running': True}], seen)
+            self.assertEqual((ran, saved['phase']), ([], 'beta'))
+
     def test_a_running_bulk_is_not_interrupted_to_rest(self):
         base = {**self.base(), 'preempt_bulk_for_priority': True}
         ledger = {'receipts': self.done('own', 'beta'), 'unanswered': {'/Volumes/Gone': 1500}, 'phase': 'bulk', 'phase_config': base}
