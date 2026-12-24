@@ -1789,7 +1789,9 @@ def _idrive_ingest(name, status, cfg, now):
     used = (f"; IDrive {_num(storage['used_gb'])} of {_num(storage['total_gb'])} GB"
             if storage.get("used_gb") is not None and storage.get("total_gb") else "")
     checked = status.get("checked_at")
-    if not checked or now - int(checked) > 2 * 3600:
+    # A laptop runs only in its night window and stops the VM in between; `window_hold` says so.
+    quiet_h = 26 if status.get("window_hold") and status.get("host_vm") == "Stopped" else 2
+    if not checked or now - int(checked) > quiet_h * 3600:
         age = "never" if not checked else _hours((now - int(checked)) / 3600)
         return _row(key, "fail", "backup", label, "stale", "tick stopped",
                     f"status.json last written {age} ago; the idrive-ingest job is not ticking{used}")

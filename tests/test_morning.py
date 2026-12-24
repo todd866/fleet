@@ -138,6 +138,13 @@ class Thresholds(unittest.TestCase):
         self.assertEqual(self.status(ingest(last_success_epoch=NOW_S - 80 * HOUR), key), "fail")
         self.assertEqual(self.status(ingest(checked_at=NOW_S - 3 * HOUR), key), "fail")
         self.assertEqual(self.status(ingest(problems=["VM Stopped"]), key), "fail")
+        # A laptop backs up only at night: outside its window the VM is stopped on purpose and nothing is written
+        # until the next one. That is not a stopped job until a whole window has been missed.
+        held = dict(window_hold="outside 16:00-22:00 UTC", host_vm="Stopped")
+        self.assertEqual(self.status(ingest(checked_at=NOW_S - 17 * HOUR, **held), key), "pass")
+        self.assertEqual(self.status(ingest(checked_at=NOW_S - 27 * HOUR, **held), key), "fail")
+        self.assertEqual(self.status(ingest(checked_at=NOW_S - 17 * HOUR, last_success_epoch=NOW_S - 80 * HOUR, **held), key), "fail")
+        self.assertEqual(self.status(ingest(checked_at=NOW_S - 3 * HOUR, **dict(held, host_vm="Running")), key), "fail")
         self.assertEqual(self.status(ingest(last_success={"considered": 1000, "failed": 4}), key), "warn")
         seeding = dict(last_success_epoch=None, last_success=None, running=True, started_at=NOW_S - 30 * HOUR,
                        progress={"scanned": 5000})
