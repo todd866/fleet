@@ -126,6 +126,8 @@ def _gather():
         "cool_c": _cool_target(),
         "queue": _queue(),
         "vpn_gateway": _vpn_gateway(),
+        # Whether Claude is still signed in here (fleet/morning/sign_ins.py, noted by the hourly collect).
+        "sign_ins": _json(HOME / ".local/state/fleet/sign-ins.json"),
     }
     if not (HOME / "Library/Application Support/IDriveforMac").exists() and not pathlib.Path("/Applications/IDrive.app").exists():
         reading.pop("idrive")

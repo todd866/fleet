@@ -154,6 +154,11 @@ def _collect(argv, gather=None, run=None):
     except Exception as exc:
         print(f'usage collector: {type(exc).__name__}; snapshot continues', file=sys.stderr)
     try:
+        from .sign_ins import collect as collect_sign_ins
+        collect_sign_ins(base)
+    except Exception as exc:
+        print(f'sign-in check: {type(exc).__name__}; snapshot continues', file=sys.stderr)
+    try:
         document = collect_local(config, here=here, now=now, home=base, run=run, gather=gather)
         write_snapshot(snapshot_dir(base), document)
     except ValueError as exc:

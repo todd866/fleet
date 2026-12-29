@@ -302,6 +302,8 @@ def _backups(name, host, config, now):
         gdrive_row = _gdrive_sources(name, host["gdrive_backup"], now)
         if gdrive_row is not None:
             rows.append(gdrive_row)
+    if isinstance(host.get("sign_ins"), dict):
+        rows.extend(_sign_ins(name, host["sign_ins"], now))
     if isinstance(host.get("ai_transcripts"), dict):
         rows.append(_ai_transcripts(name, host["ai_transcripts"], now))
     if isinstance(host.get("ai_transcripts_web"), dict):
@@ -1995,6 +1997,20 @@ def _gdrive_sources(name, gdrive, now):
         datum = f"{len(lagging)} behind"
         detail = "; ".join(lagging)
     return _row(f"backup:{name}:gdrive", worst, "backup", f"{name} google drive", value, datum, detail)
+
+
+def _sign_ins(name, record, now):
+    """A Mac where Claude was signed in and no longer is: its scheduled Claude jobs are passed over in silence.
+    A Mac where it never was gets no row."""
+    rec = record.get("claude")
+    if not isinstance(rec, dict) or not isinstance(rec.get("last_in"), (int, float)):
+        return []
+    key, label = f"signin:{name}:claude", f"{name} Claude sign-in"
+    if rec.get("signed_in") is not False:
+        return [_row(key, "pass", "agent", label, "signed in", "signed in", "")]
+    return [_row(key, "fail", "agent", label, "signed out", "signed in",
+                 f"last signed in {_hours(round((now - rec['last_in']) / 3600, 1))} ago; Claude jobs on {name} are "
+                 f"skipped until the owner runs `claude auth login` there")]
 
 
 def _ai_transcripts(name, status, now):
