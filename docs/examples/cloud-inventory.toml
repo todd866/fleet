@@ -1,6 +1,7 @@
 # Cloud folder sizes. Copy to ~/.config/fleet/cloud-inventory.toml and edit.
 # `remote` is the rclone remote, colon included, plus a bucket path when the
 # remote is a whole account. `depth` is how many folder levels to size (default 2).
+# `skip` lists folders not to size (one with too many files to list daily); the output names them.
 # A remote `rclone listremotes` does not have is skipped. Names here are examples.
 
 [[remote]]
