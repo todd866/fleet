@@ -1558,15 +1558,19 @@ class ProbeJobsResilience(unittest.TestCase):
         from unittest import mock
         from fleet.morning import probe
 
-        summary = {"drives": [{"name": "Example USB", "volume_uuids": ["USB-1"]}], "locations": [
+        # diskmap lists every volume it has ever seen as a drive, the installer included.
+        summary = {"drives": [{"name": "Example USB", "volume_uuids": ["USB-1"]},
+                              {"name": "Example Installer", "volume_uuids": ["IMG-1"]}], "locations": [
             {"name": name, "mounted": True, "free_bytes": 0} for name in ("Example Installer", "Example USB", "Example Stick")]}
         read_only = {"Example Installer", "Example USB"}
+        size = {"Example Installer": 497 << 20, "Example USB": 2 << 40, "Example Stick": 4 << 30}
         with mock.patch.object(probe, "_diskutil", return_value={}), \
                 mock.patch.object(Path, "exists", lambda self: True), \
                 mock.patch.object(probe.os, "statvfs", lambda p: SimpleNamespace(
-                    f_flag=probe.os.ST_RDONLY if Path(p).name in read_only else 0)):
+                    f_flag=probe.os.ST_RDONLY if Path(p).name in read_only else 0,
+                    f_frsize=4096, f_blocks=size[Path(p).name] // 4096)):
             names = [r["name"] for r in probe._disks_from_summary(summary)]
-        # A listed drive that has gone read-only is still shown: that is a fault.
+        # A drive that has gone read-only is still shown: that is a fault. So is a small stick that can be written.
         self.assertEqual(names, ["Example USB", "Example Stick"])
 
     def test_running_job_with_wrapper_sigterm_exit_15_passes(self):

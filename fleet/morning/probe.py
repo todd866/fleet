@@ -185,9 +185,10 @@ def _disks_from_summary(summary):
             uuids.append(loc["volume_uuid"])
         trend = loc.get("trend_bytes") or {}
         mounted = True if "mounted" not in loc else bool(loc.get("mounted"))
-        if mounted and name != "internal" and name not in by_name:
+        if mounted and name != "internal":
             vol = pathlib.Path("/Volumes") / name
-            if vol.exists() and (_mounted_readonly(vol) or _is_readonly_disk_image(_diskutil(vol))):
+            if vol.exists() and (_installer_image(vol)
+                                 or (name not in by_name and _is_readonly_disk_image(_diskutil(vol)))):
                 continue
         rows.append({
             "name": name,
@@ -302,14 +303,18 @@ def _mounted_volumes():
     return [row for row in rows if row]
 
 
-def _mounted_readonly(path):
-    """An installer image, usually. Asked of the file system, because diskutil gives no answer in time on a busy Mac,
-    and a mounted installer was then reported as a full drive. Only for volumes the drive list does not name: a
-    listed drive that has gone read-only is a fault to show."""
+INSTALLER_MAX_BYTES = 32 * 10 ** 9
+
+
+def _installer_image(path):
+    """A small volume mounted read-only: an installer image, not a drive that filled up. Asked of the file system,
+    because diskutil gives no answer in time on a busy Mac. Not decided by name: diskmap lists every volume it has
+    seen as a drive. A real drive that has gone read-only is larger than this, and is a fault to show."""
     try:
-        return bool(os.statvfs(path).f_flag & os.ST_RDONLY)
+        st = os.statvfs(path)
     except OSError:
         return False
+    return bool(st.f_flag & os.ST_RDONLY) and st.f_blocks * st.f_frsize <= INSTALLER_MAX_BYTES
 
 
 def _is_readonly_disk_image(info):
