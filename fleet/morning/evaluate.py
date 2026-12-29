@@ -1279,6 +1279,7 @@ def _gdrive_path_covered(entry, dest, rel_path):
     for _length, src, root in matching:
         name = str(src.get("name") or "")
         packs = {str(p).strip("/") for p in (src.get("packs") or []) if str(p).strip("/")}
+        masks = [str(m).strip("/") for m in (src.get("masks") or []) if str(m).strip("/")]
         prefix = f"{name}:pack:"
         for key in receipts:
             if isinstance(key, str) and key.startswith(prefix):
@@ -1293,7 +1294,9 @@ def _gdrive_path_covered(entry, dest, rel_path):
             pack_abs = f"{root}/{pack_rel}"
             done = _gdrive_pack_ok(receipts.get(f"{name}:pack:{pack_rel}"))
             if _under(dest, pack_abs):
-                enclosing.append((len(pack_abs), done))
+                # A finished pack never held what is masked inside it (gdrive-backup's pruner).
+                left_out = any(m.startswith(pack_rel + "/") and _under(dest, f"{root}/{m}") for m in masks)
+                enclosing.append((len(pack_abs), done and not left_out))
             elif _under(pack_abs, dest) and not done:
                 inner_incomplete = True
         if enclosing:
@@ -1312,7 +1315,6 @@ def _gdrive_path_covered(entry, dest, rel_path):
                     return True
 
         # Source-level file sync covers unmasked paths.
-        masks = [str(m).strip("/") for m in (src.get("masks") or []) if str(m).strip("/")]
         if any(_under(dest, f"{root}/{m}") for m in masks):
             continue
         if _gdrive_run_ok(receipts.get(name)):
