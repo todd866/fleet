@@ -553,6 +553,7 @@ class PersonalPass(unittest.TestCase):
         self.cfg = dict(CFG, require_ac=False, skip_dataless=[], slice_s=1800, first_pass_free_gb=850,
                         exclude=["/Library/Caches/", "/Pictures/Old/"])
         self.calls, self.free, self.to_send = [], 0.0, dict(SIZES)
+        self.measured, self.can_measure = [], False   # most tests are about the plan made on the hub
         self.patches = [patch.object(M, "STATE", self.state), patch.object(M, "HOME", self.home),
                         patch.object(M, "METERED", self.state / "METERED_LINK")]
         for item in self.patches:
@@ -571,6 +572,10 @@ class PersonalPass(unittest.TestCase):
         def fake_copy(args, handle, used_cfg):
             sources = [arg.split("/./", 1)[1] for arg in args if "/./" in arg]
             which = ",".join(sources) if "--relative" in args else "full"
+            if "--rsync-path" not in args:   # measured on the laptop itself, never on the hub
+                self.measured.append(which)
+                handle.write(f"Total transferred file size: {sum(SIZES[s] for s in sources) * GB:,} bytes\n")
+                return SimpleNamespace(returncode=0 if self.can_measure else 23)
             step = "plan" if "--dry-run" in args else "copy"
             self.calls.append((which, step, args, used_cfg.get("slice_s")))
             if step == "copy" and which in (stops or {}):
@@ -624,6 +629,42 @@ class PersonalPass(unittest.TestCase):
         self.assertEqual([r["path"] for r in rows], ["Documents", "Music/Liked"])
         self.assertIn("first pass needs 850", st["state"])
         self.assertNotIn("last_success_epoch", st)
+
+    def test_a_set_that_fits_whole_waits_for_the_drive_once_not_twice(self):
+        self.can_measure = True
+        st = self.run_once(free=100)   # Documents 20 and Music 10 fit whole; Projects (400) does not
+        self.assertEqual(self.steps(), [("Projects", "plan"), ("Documents", "copy"), ("Music/Liked", "copy")])
+        self.assertEqual(self.states(st)["Documents"], "ok")
+        small = st["personal"]["sets"][1]
+        self.assertEqual((small["planned_bytes"], round(small["required_free_gb"])), (20 * GB, 62))
+        copy = next(args for which, step, args, _ in self.calls if (which, step) == ("Documents", "copy"))
+        self.assertIn("-ge " + str(int(62 * 1e9 / 1024)), copy[copy.index("--rsync-path") + 1])   # rechecked on the hub
+        self.calls.clear(), self.measured.clear()
+        self.run_once(full=False, preflight_cache_h=-1)   # -1: the last plan is already old
+        self.assertEqual((self.measured, self.steps()), ([], [("Projects", "plan")]))   # known to be too big
+
+    def test_a_set_too_big_to_send_whole_is_still_planned_against_what_the_hub_holds(self):
+        self.can_measure, self.to_send["Projects"] = True, 3   # 400 GB in all, 3 of it new
+        st = self.run_once(free=100, full=False)
+        self.assertEqual(self.states(st)["Projects"], "ok")
+        self.assertEqual(self.steps()[:2], [("Projects", "plan"), ("Projects", "copy")])
+
+    def test_a_dry_run_reports_the_real_plan(self):
+        self.can_measure = True
+        self.run_once(free=2000, dry=True, full=False)
+        self.assertEqual((self.measured, {step for _, step in self.steps()}), ([], {"plan"}))
+
+    def test_the_local_measure_counts_what_a_copy_would_send_and_touches_nothing(self):
+        (self.home / "Documents/a.txt").write_bytes(b"x" * 1000)
+        (self.home / "Documents/cache").mkdir()
+        (self.home / "Documents/cache/b.bin").write_bytes(b"x" * 5000)
+        (self.home / "Music/Liked/c.m4a").write_bytes(b"x" * 300)
+        self.state.mkdir(exist_ok=True)
+        exclude = self.state / "exclude.txt"
+        exclude.write_text("/Documents/cache/\n")
+        got = M.whole_bytes(self.cfg, exclude, ["Documents", "Music/Liked"], self.state / "size.log")
+        self.assertEqual(got, 1300)
+        self.assertIsNone(M.whole_bytes(self.cfg, exclude, ["Gone"], self.state / "size.log"))
 
     def test_each_set_is_checked_against_what_is_free_after_the_sets_before_it(self):
         self.to_send["Music/Liked"] = 40   # 84 GB with headroom and reserve: fits in 100, not in the 80 left

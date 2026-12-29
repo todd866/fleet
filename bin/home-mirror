@@ -58,6 +58,7 @@ import re
 import signal
 import subprocess
 import sys
+import tempfile
 import time
 
 HOME = pathlib.Path.home()
@@ -65,7 +66,9 @@ CONFIG = pathlib.Path(os.environ.get("HOME_MIRROR_CONFIG", HOME / ".config/fleet
 STATE = pathlib.Path(os.environ.get("HOME_MIRROR_STATE", HOME / ".local/state/home-mirror"))
 RSYNC = next((p for p in ("/opt/homebrew/bin/rsync", "/usr/local/bin/rsync") if os.path.exists(p)), "rsync")
 REMOTE_RSYNC = "/opt/homebrew/bin/rsync"
-SLOT_WAIT_S = 7200
+# The hub's disk queue serves whoever has waited longest, so giving up early means starting again at the back:
+# at two hours, with seven jobs queued, neither laptop's Messages was copied all day (29 Dec 2026).
+SLOT_WAIT_S = 43200
 SLOT_READY = "home-mirror: receiver acquired disk slot"
 METERED = HOME / ".local/state/METERED_LINK"
 WILD = re.compile(r"([*?\[\]\\])")
@@ -421,19 +424,8 @@ def rsync_args(cfg, exclude_file, stamp, dry=False, verify=False, sources=None):
     if script or ready:
         script += ready + f'exec {REMOTE_RSYNC} "$@"'
         remote = receiver + f"/bin/sh -c {sh(script)} home-mirror{extra}"
-    keep = dataless_filter(exclude_file)
-    # Hide retired data and temporary builds from the sender. Explicit receiver
-    # protection also keeps earlier mirror copies safe under --delete-excluded.
-    # The tutor CI tests intentionally create unreadable mock files here.
-    # Keep normal agent history and the rest of each CI run in scope.
-    transient = ("/.agent-bin/", "/.local/state/*-local-ci/runs/*-local-ci-*/tmp/agent-files-*/",
-                 "/Projects/*/.worktrees/**/.lake.seeding/",
-                 "/Projects/*/.worktrees/**/.next/cache/")
     args = [RSYNC, "-aHX", "--delete", "--delete-excluded", "--partial", "--stats",
-            "--backup", f"--backup-dir={dest}-versions/{stamp}",
-            *([f"--filter=merge {keep}"] if keep.exists() else []),   # first: protect evicted files' copies
-            *(f"--filter={rule} {pattern}" for pattern in transient for rule in ("H", "P")),
-            "--exclude-from", str(exclude_file), "--rsync-path", remote,
+            "--backup", f"--backup-dir={dest}-versions/{stamp}", *selection_args(exclude_file), "--rsync-path", remote,
             "-e", "ssh -o BatchMode=yes -o ConnectTimeout=20 -o ServerAliveInterval=30"]
     if cfg.get("bwlimit_kib"):
         args.append(f"--bwlimit={int(cfg['bwlimit_kib'])}")
@@ -444,6 +436,30 @@ def rsync_args(cfg, exclude_file, stamp, dry=False, verify=False, sources=None):
     if sources is not None:
         return args + ["--relative", *[f"{HOME}/./{rel}" for rel in sources], f"{cfg['hub']}:{dest}/"]
     return args + [str(HOME) + "/", f"{cfg['hub']}:{dest}/"]
+
+
+def selection_args(exclude_file):
+    """The rules that decide which files a copy sends, the same for a copy, a plan and a local measure."""
+    keep = dataless_filter(exclude_file)
+    # Hide retired data and temporary builds from the sender. Explicit receiver
+    # protection also keeps earlier mirror copies safe under --delete-excluded.
+    # The tutor CI tests intentionally create unreadable mock files here.
+    # Keep normal agent history and the rest of each CI run in scope.
+    transient = ("/.agent-bin/", "/.local/state/*-local-ci/runs/*-local-ci-*/tmp/agent-files-*/",
+                 "/Projects/*/.worktrees/**/.lake.seeding/",
+                 "/Projects/*/.worktrees/**/.next/cache/")
+    return [*([f"--filter=merge {keep}"] if keep.exists() else []),   # first: protect evicted files' copies
+            *(f"--filter={rule} {pattern}" for pattern in transient for rule in ("H", "P")),
+            "--exclude-from", str(exclude_file)]
+
+
+def whole_bytes(cfg, exclude_file, sources, log):
+    """What a set would send if the hub held none of it, measured on this Mac without the hub's drive.
+    No copy of the set can need more. None when it could not be measured."""
+    with tempfile.TemporaryDirectory(prefix="home-mirror-") as empty, log.open("w") as handle:
+        done = guarded_copy([RSYNC, "-aHX", "--stats", "--dry-run", *selection_args(exclude_file), "--relative",
+                             *[f"{HOME}/./{rel}" for rel in sources], empty + "/"], handle, dict(cfg, slice_s=0))
+    return stats(log.read_text(errors="replace")).get("bytes") if done.returncode in (0, 24) else None
 
 
 def stats(text):
@@ -598,7 +614,23 @@ def copy_pass(cfg, rec, save, now, dry, shared, sources=None, promised=0.0):
         rec["state"] = shared["failed"]
         return rec
     stamp = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime(now))
-    if cfg.get("preflight_space") or sources is not None:
+    whole = free = None
+    if sources is not None and not dry:
+        # A plan against the hub waits its turn for the drive, then the copy waits again. A set that would fit
+        # even if all of it had to be sent needs no such plan. One already known to be too big is not measured.
+        free, known = remote_free_gb(cfg), rec.get("whole_bytes")
+        if free is not None and (known is None or needed_gb(cfg, known) <= free):
+            rec["state"] = "preflight: measuring on this Mac"
+            save()
+            whole = whole_bytes(cfg, exclude_file, sources, plan_log)
+            if whole is not None:
+                rec["whole_bytes"] = whole
+    if whole is not None and needed_gb(cfg, whole) <= free:
+        needed = needed_gb(cfg, whole)
+        capacity(rec, free, needed)
+        rec.update(planned_bytes=whole, required_free_gb=needed)
+        cfg = dict(cfg, required_free_gb=needed)
+    elif cfg.get("preflight_space") or sources is not None:
         rec["state"] = "preflight: waiting for disk and checking incremental size"
         save()
         with plan_log.open("w") as handle:
