@@ -10,6 +10,7 @@ volume is also a source, caches, the VM's own disk) are blanked with an empty tm
   idrive-ingest tick [--dry-run]   keep VM and container up; back up once a day; write status.json
   idrive-ingest plan               the sources and masks this Mac would use now
   idrive-ingest status             status.json, summarised
+  idrive-ingest stop-frozen        stop the VM, only if the client has not moved for a minute while waiting on a file
   idrive-ingest request PATH TIME  queue cloud confirmation after local verification
   idrive-ingest build              build the client image in the VM (fetches the installer)
   idrive-ingest login              the owner signs in to IDrive inside the container (interactive)
@@ -1000,13 +1001,20 @@ def seconds_without_progress(ledger, observed, now):
     return now - int(moved['at'])
 
 
-# One line for each upload process: pid, D when it waits on a file, processor time, characters read, reads.
-READERS = r'''for d in "${PROC:-/proc}"/[0-9]*; do
+def process_sample(*names):
+    """Shell that prints one line for each process so named: pid, D when it waits on a file, processor time, characters
+    read, reads."""
+    arms = ' '.join(f'*"({n}"*") D "*) w=D;; *"({n}"*) w=-;;' for n in names)
+    return r'''for d in "${PROC:-/proc}"/[0-9]*; do
   read -r s < "$d/stat" || continue
-  case "$s" in *"(idevsutil"*") D "*) w=D;; *"(idevsutil"*) w=-;; *) continue;; esac
+  case "$s" in ARMS *) continue;; esac
   set -- ${s##*) }
   echo "${d##*/} $w $((${12} + ${13})) $(grep -E '^(rchar|syscr):' "$d/io" | tr -dc '0-9\n' | tr '\n' ' ')"
-done 2>/dev/null'''
+done 2>/dev/null'''.replace('ARMS', arms)
+
+
+READERS = process_sample('idevsutil')                           # the upload processes
+CLIENT_PROCESSES = process_sample('idevsutil', 'idrive', 'df')  # and the rest of the client
 READERS_GAP_S = 60
 
 
@@ -1049,6 +1057,28 @@ def stop_stalled(cfg):
     run(cfg, ['docker', 'update', '--restart=no', NAME], timeout=60)
     run(cfg, ['limactl', 'stop', '-f', cfg['vm']], timeout=300)
     return vm_status(cfg)[0] != 'Running'
+
+
+def client_frozen(cfg):
+    """True when a client process waits on a file and in a minute not one of them read anything, used the processor,
+    started or ended. False also when that cannot be told."""
+    rc, out, _e = exec_(cfg, f"{CLIENT_PROCESSES}\necho ==\nsleep {READERS_GAP_S}\n{CLIENT_PROCESSES}", READERS_GAP_S + 60)
+    before, mark, after = out.partition('==\n')
+    rows = [line.split() for line in before.splitlines()]
+    return (rc == 0 and bool(mark) and [line.split() for line in after.splitlines()] == rows
+            and all(len(row) == 5 for row in rows) and any(row[1] == 'D' for row in rows))
+
+
+def stop_frozen(cfg):
+    """For a schedule that has interrupted the client and still sees it: end it only if it is frozen. A process that
+    waits for a file macOS will not open cannot be interrupted, so a polite stop alone would wait for it for ever
+    (30 Dec 2026: ~/Downloads, behind an unanswered privacy dialog). The caller holds run.lock."""
+    if not client_frozen(cfg):
+        print('idrive-ingest: the client is not frozen, or could not be looked at: left alone')
+        return 1
+    stopped = stop_stalled(cfg)
+    print('idrive-ingest: ' + ('stopped a frozen client' if stopped else 'a frozen client could not be stopped'))
+    return 0 if stopped else 1
 
 
 def cycle_choice(cfg, ledger, now):
@@ -1286,6 +1316,7 @@ def main(argv=None):
     request.add_argument("verified_at", type=int)
     sub.add_parser("plan")
     sub.add_parser("status")
+    sub.add_parser("stop-frozen")
     sub.add_parser("build")
     sub.add_parser("login")
     imp = sub.add_parser("import-login")
@@ -1332,6 +1363,8 @@ def main(argv=None):
     if args.cmd == "status":
         print((STATE / "status.json").read_text() if (STATE / "status.json").exists() else "no status yet")
         return 0
+    if args.cmd == "stop-frozen":
+        return stop_frozen(cfg)
     if args.cmd == "build":
         return build(cfg)
     if args.cmd == "login":

@@ -9,6 +9,7 @@ import importlib.machinery
 import importlib.util
 import unittest
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -564,6 +565,44 @@ class StuckDrive(unittest.TestCase):
             (Path(tmp) / '13').mkdir()   # ended between the listing and the read
             done = subprocess.run(['sh', '-c', M.READERS], env={'PROC': tmp, 'PATH': '/usr/bin:/bin'}, capture_output=True, text=True)
         self.assertEqual((done.returncode, done.stdout), (0, '10 D 41 500 7 \n11 - 5 90 2 \n'))
+
+    def stop_frozen(self, before, after=None, rc=0):
+        """`idrive-ingest stop-frozen` on a VM whose client processes look like this, a minute apart."""
+        import io, contextlib
+        ran, out = [], before + '==\n' + (before if after is None else after)
+        with mock.patch.object(M, 'load_config', return_value={'vm': 'v'}), \
+                mock.patch.object(M, 'exec_', side_effect=lambda _c, script, _t: (rc, out, '') if '==' in script else (0, '', '')), \
+                mock.patch.object(M, 'run', side_effect=lambda _c, args, timeout=0: ran.append(args) or (0, '', '')), \
+                mock.patch.object(M, 'vm_status', return_value=('Stopped', None)), contextlib.redirect_stdout(io.StringIO()):
+            return M.main(['stop-frozen']), ran
+
+    def test_a_client_frozen_on_a_file_is_stopped_when_asked(self):
+        # 30 Dec 2026: the helper and `df` waited for ~/Downloads, which macOS would not open; an interrupt cannot end them.
+        code, ran = self.stop_frozen('232 D 1 1343488 90 \n323 D 0 12 3 \n')
+        self.assertEqual((code, ran), (0, [['docker', 'update', '--restart=no', M.NAME], ['limactl', 'stop', '-f', 'v']]))
+
+    def test_a_client_that_moves_or_cannot_be_seen_is_never_stopped_when_asked(self):
+        frozen = '232 D 1 500 9 \n'
+        for name, before, after, rc in (
+                ('it read something', frozen, '232 D 1 900 9 \n', 0),
+                ('it used the processor', frozen, '232 D 2 500 9 \n', 0),
+                ('another process works on', frozen + '40 - 5 90 2 \n', frozen + '40 - 6 90 2 \n', 0),
+                ('one ended meanwhile', frozen + '40 - 5 90 2 \n', frozen, 0),
+                ('nothing waits on a file', '232 - 1 500 9 \n', None, 0),
+                ('no client at all', '', None, 0),
+                ('its counts are hidden', '232 D 1 \n', None, 0),
+                ('the VM did not answer', frozen, None, 1)):
+            with self.subTest(name):
+                self.assertEqual(self.stop_frozen(before, after, rc), (1, []))
+
+    def test_the_client_sample_covers_the_helper_and_df(self):
+        import subprocess, tempfile
+        with tempfile.TemporaryDirectory() as tmp:
+            for pid, stat in (('10', '10 (idrive) D 1 4 4 0 4 6 1 2 3 4 1 0 0 0'), ('11', '11 (df) D 1 4 4 0 4 6 1 2 3 4 0 0 0 0'),
+                              ('12', '12 (idevsutil_dedup) S 1 4 4 0 4 6 1 2 3 4 3 2 0 0'), ('13', '13 (cron) D 1 4 4 0 4 6 1 2 3 4 0 0 0 0')):
+                d = Path(tmp) / pid; d.mkdir(); (d / 'stat').write_text(stat + '\n'); (d / 'io').write_text('rchar: 5\nsyscr: 7\n')
+            done = subprocess.run(['sh', '-c', M.CLIENT_PROCESSES], env={'PROC': tmp, 'PATH': '/usr/bin:/bin'}, capture_output=True, text=True)
+        self.assertEqual(done.stdout, '10 D 1 5 7 \n11 D 0 5 7 \n12 - 5 5 7 \n')
 
     def test_a_fault_with_no_external_drive_in_it_blames_no_drive(self):
         c = self.base()
