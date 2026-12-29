@@ -1554,6 +1554,21 @@ class ProbeJobsResilience(unittest.TestCase):
             rows = probe._disks_from_summary(summary)
         self.assertEqual([r["name"] for r in rows], ["internal", "Example USB"])
 
+    def test_an_installer_image_is_skipped_even_when_diskutil_gives_no_answer(self):
+        from unittest import mock
+        from fleet.morning import probe
+
+        summary = {"drives": [{"name": "Example USB", "volume_uuids": ["USB-1"]}], "locations": [
+            {"name": name, "mounted": True, "free_bytes": 0} for name in ("Example Installer", "Example USB", "Example Stick")]}
+        read_only = {"Example Installer", "Example USB"}
+        with mock.patch.object(probe, "_diskutil", return_value={}), \
+                mock.patch.object(Path, "exists", lambda self: True), \
+                mock.patch.object(probe.os, "statvfs", lambda p: SimpleNamespace(
+                    f_flag=probe.os.ST_RDONLY if Path(p).name in read_only else 0)):
+            names = [r["name"] for r in probe._disks_from_summary(summary)]
+        # A listed drive that has gone read-only is still shown: that is a fault.
+        self.assertEqual(names, ["Example USB", "Example Stick"])
+
     def test_running_job_with_wrapper_sigterm_exit_15_passes(self):
         snap = {"hosts": {"primary": host(jobs=[{
             "label": "com.example.agy-control-api",

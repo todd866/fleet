@@ -187,7 +187,7 @@ def _disks_from_summary(summary):
         mounted = True if "mounted" not in loc else bool(loc.get("mounted"))
         if mounted and name != "internal" and name not in by_name:
             vol = pathlib.Path("/Volumes") / name
-            if vol.exists() and _is_readonly_disk_image(_diskutil(vol)):
+            if vol.exists() and (_mounted_readonly(vol) or _is_readonly_disk_image(_diskutil(vol))):
                 continue
         rows.append({
             "name": name,
@@ -300,6 +300,16 @@ def _mounted_volumes():
         if row:
             rows.append(row)
     return [row for row in rows if row]
+
+
+def _mounted_readonly(path):
+    """An installer image, usually. Asked of the file system, because diskutil gives no answer in time on a busy Mac,
+    and a mounted installer was then reported as a full drive. Only for volumes the drive list does not name: a
+    listed drive that has gone read-only is a fault to show."""
+    try:
+        return bool(os.statvfs(path).f_flag & os.ST_RDONLY)
+    except OSError:
+        return False
 
 
 def _is_readonly_disk_image(info):
