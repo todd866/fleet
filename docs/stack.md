@@ -94,4 +94,6 @@ uploads).
 that Mac, and names the steps only a person can do (a password, a sign-in) instead of attempting
 them. Run without `--apply` it changes nothing and lists drift, so the same recipe keeps the Macs
 already in the fleet honest. Step 3, restoring each data set from its master, and a tested
-restore from IDrive are the next pieces.
+restore from IDrive are the next pieces. From Google both kinds of copy come back with one command, on any
+Mac that has rclone, zstd and the drive password: `gdrive-backup restore SOURCE/PATH OUT` for a file or
+folder kept in the packs, `gdrive-backup get current/SOURCE/PATH OUT` for a file sent singly.
