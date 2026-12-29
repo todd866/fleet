@@ -481,7 +481,7 @@ def _host_snapshot(name, raw, registry_host, config, health, now, registered=Non
             idrive = int(latest["observed_mtime"])
     if "idrive" in raw or name in (backups.get("idrive_hosts") or []) or idrive is not None or _has_kind(health_host, "idrive"):
         row["idrive"] = raw.get("idrive") if "idrive" in raw else (None if idrive is None else {"last_epoch": idrive})
-    for key in ("idrive_ingest", "server_health", "lulu_audit", "data_map", "signatures", "home_mirror", "ai_transcripts", "ai_transcripts_web", "offload_queue", "agent_bin", "free_space_guard", "mac_setup", "placement", "unclaimed", "cloud", "diskmap_access", "gdrive_backup", "vpn_gateway"):
+    for key in ("idrive_ingest", "server_health", "lulu_audit", "data_map", "signatures", "home_mirror", "box_mirror", "ai_transcripts", "ai_transcripts_web", "offload_queue", "agent_bin", "free_space_guard", "mac_setup", "placement", "unclaimed", "cloud", "diskmap_access", "gdrive_backup", "vpn_gateway"):
         if isinstance(raw.get(key), dict) and raw[key]:
             row[key] = raw[key]
     if isinstance(raw.get("placement_datasets"), list) and raw["placement_datasets"]:
@@ -1098,12 +1098,14 @@ def _placement(home, hosts, here=None):
     """The newest placement status, plus the newest unclaimed-folder reading.
 
     `placement status` runs hourly on the Mac that holds the peer caches; its snapshot brings
-    the result to the Mac that writes the digest. The same job writes `unclaimed.json`
+    the result to the Mac that writes the digest. A status that read no other Mac (anyone can run
+    `placement status` anywhere) is used only when there is no better one from the last day: to it,
+    everything on the other Macs is missing or misplaced. The same job writes `unclaimed.json`
     (`placement-unclaimed --write`). `source` names the Mac the status came from. Each file
     is chosen on its own `generated` time, so a fresh unclaimed reading is not hidden by an
     older status, and the reverse.
     """
-    status = _newest_doc(home, hosts, here, "status.json", "placement")
+    status = _newest_doc(home, hosts, here, "status.json", "placement", prefer=_saw_peers)
     unclaimed = _newest_doc(home, hosts, here, "unclaimed.json", "unclaimed")
     if status is None and unclaimed is None:
         return None
@@ -1183,7 +1185,12 @@ def _dataset_claims(path):
     return claims
 
 
-def _newest_doc(home, hosts, here, filename, snapshot_key):
+def _saw_peers(doc):
+    return bool(doc.get("peers"))
+
+
+def _newest_doc(home, hosts, here, filename, snapshot_key, prefer=None):
+    """The newest reading; with `prefer`, the newest that passes it unless that is a day behind."""
     found = []
     local = _read_json(Path(home) / ".local/state/placement" / filename)
     if isinstance(local, dict) and local:
@@ -1203,7 +1210,9 @@ def _newest_doc(home, hosts, here, filename, snapshot_key):
         except (TypeError, ValueError):
             return 0
 
-    source, doc = max(found, key=generated)
+    newest = max(found, key=generated)
+    better = [item for item in found if prefer and prefer(item[1]) and generated(newest) - generated(item) < 86400]
+    source, doc = max(better, key=generated) if better else newest
     return {**doc, "source": source}
 
 

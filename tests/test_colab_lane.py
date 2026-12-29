@@ -3445,7 +3445,7 @@ class TestColabPace(unittest.TestCase):
             append_balance(state, 2312.0, at=now)
             self.assertEqual(compute_pace(cfg, now=now, ledger_rows=_spend(now, 85.0)).state, "ON PACE")
             self.assertEqual(compute_pace(cfg, now=now, ledger_rows=_spend(now, 85.0), balance_rows=[]).state, "UNKNOWN")
-            self.assertEqual(effective_floor_cu(cfg), 600.0)  # nothing on disk yet: the mid-cycle floor
+            self.assertEqual(effective_floor_cu(cfg, now=now), 600.0)  # nothing on disk yet: the mid-cycle floor
         self.assertEqual(classify_burn(100.0, 89.9), "PUSH")  # under 90% of target
         self.assertEqual(classify_burn(100.0, 90.1), "ON PACE")
         self.assertEqual(classify_burn(100.0, 109.9), "ON PACE")

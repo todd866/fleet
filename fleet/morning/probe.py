@@ -108,6 +108,8 @@ def _gather():
         "data_map": _json(HOME / ".local/state/fleet/data-map/status.json"),
         # A laptop's copy of its home on the hub (home-mirror), where this Mac pushes one.
         "home_mirror": _json(HOME / ".local/state/home-mirror/status.json"),
+        # Server-to-hub copy (bin/box-mirror), read from local state only (never the drive).
+        "box_mirror": _box_mirror(),
         # This Mac's AI agent transcripts copied into the hub's archive (bin/ai-transcripts, hourly).
         "ai_transcripts": _json(HOME / ".local/state/ai-transcripts/status.json"),
         "ai_transcripts_web": _json(HOME / ".local/state/ai-transcripts/web.json"),
@@ -1079,7 +1081,23 @@ def _gdrive_backup(home=None):
             "masks": sorted(mask_set),
             "packs": sorted(packs),
         })
-    return {"home": str(home), "sources": sources, "receipts": receipts}
+    raw_skip = site_cfg.get("skip")
+    skip_list = [str(item) for item in raw_skip if isinstance(item, str) and item] if isinstance(raw_skip, list) else []
+    return {"home": str(home), "sources": sources, "skip": skip_list, "receipts": receipts}
+
+
+def _box_mirror(home=None):
+    """Status of the server-to-hub copy (bin/box-mirror), from local state only (never the drive)."""
+    home = pathlib.Path(home) if home is not None else HOME
+    status = _json(home / ".local/state/box-mirror/status.json")
+    if isinstance(status, dict):
+        return status
+    agents = home / "Library/LaunchAgents"
+    try:
+        has_job = agents.is_dir() and any(agents.glob("*.box-mirror.plist"))
+    except OSError:
+        has_job = False
+    return {"error": "no status file"} if has_job else None
 
 
 def _placement_datasets(home=None):

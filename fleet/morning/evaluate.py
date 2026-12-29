@@ -296,6 +296,12 @@ def _backups(name, host, config, now):
         rows.append(_mac_setup(name, host["mac_setup"], now))
     if host.get("home_mirror") is not None:
         rows.extend(_home_mirror(name, host["home_mirror"], cfg, now))
+    if host.get("box_mirror") is not None:
+        rows.append(_box_mirror(name, host["box_mirror"], now))
+    if host.get("gdrive_backup") is not None:
+        gdrive_row = _gdrive_sources(name, host["gdrive_backup"], now)
+        if gdrive_row is not None:
+            rows.append(gdrive_row)
     if isinstance(host.get("ai_transcripts"), dict):
         rows.append(_ai_transcripts(name, host["ai_transcripts"], now))
     if isinstance(host.get("ai_transcripts_web"), dict):
@@ -1405,7 +1411,7 @@ def _personal_only(viols):
 
 
 def _gap_labels(viols):
-    """`master empty on hub, not placed on hub,shared`: one label per kind of gap, in first-seen
+    """`master empty on hub, not listed for this copy on hub,shared`: one label per kind of gap, in first-seen
     order; host-specific gaps name their hosts."""
     labels = {}
     for viol in viols:
@@ -1418,6 +1424,9 @@ def _gap_labels(viols):
             label, specific = detail, False
         elif code == "misplaced" and detail == "archive":
             label, specific = "archive held", True
+        elif code == "misplaced" and detail == "not placed":
+            # The set IS on that Mac, and its entry does not list the Mac under keep or pins.
+            label, specific = "not listed for this copy", True
         else:
             label, specific = detail, code in ("master", "misplaced")
         hosts = labels.setdefault(label, [])
@@ -1844,6 +1853,148 @@ def _idrive_ingest(name, status, cfg, now):
         if status_word == "fail" and now - int(since) < seed_fail_h:
             status_word = "warn"   # a long run is under way; the stale success is not the last word
     return _row(key, status_word, "backup", label, row.value, row.datum, detail + used)
+
+
+def _epoch_num(value):
+    """Positive numeric epoch, rejecting booleans, strings, NaN and infinities."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    if value != value or value in (float("inf"), float("-inf")) or value <= 0:
+        return None
+    return float(value)
+
+
+def _box_mirror(name, status, now):
+    """Server-to-hub copy (bin/box-mirror): catches a silent stop on the hub drive before the
+    server is the only copy. Pass under 6 h since the last home copy, warn from 6 h, fail from
+    24 h or when never copied; a status older than 3 h fails because the job itself has stopped."""
+    key, label = f"backup:{name}:box-mirror", f"{name} server copy"
+    if not isinstance(status, dict):
+        return _row(key, "fail", "backup", label, "unreadable", "bad status", "box-mirror status is unreadable")
+    if status.get("error"):
+        return _row(key, "fail", "backup", label, "none", "no status", str(status["error"]))
+    checked = _epoch_num(status.get("checked"))
+    checked_age = None if checked is None else (now - checked) / 3600
+    stopped = checked_age is None or checked_age > 3
+    raw_ok = status.get("home_last_ok")
+    home_ok = _epoch_num(raw_ok)
+    home_unparseable = raw_ok is not None and home_ok is None
+    home_age = None if home_ok is None else (now - home_ok) / 3600
+    raw_bad = status.get("repos_bad")
+    bad_unparseable = raw_bad is not None and not isinstance(raw_bad, list)
+    repos_bad = [str(r) for r in raw_bad if r not in (None, "")] if isinstance(raw_bad, list) else []
+    raw_state = status.get("home_state")
+    home_state = raw_state.strip() if isinstance(raw_state, str) else ("" if raw_state is None else str(raw_state))
+
+    if home_age is None or home_age >= 24:
+        word = "fail"
+    elif home_age >= 6:
+        word = "warn"
+    else:
+        word = "pass"
+    if stopped or bad_unparseable:
+        word = _worse(word, "fail")
+    if repos_bad:
+        word = _worse(word, "warn")
+
+    parts = []
+    if home_age is not None:
+        parts.append(f"last home copy {_hours(max(home_age, 0))} ago")
+    elif home_unparseable:
+        parts.append("home_last_ok unreadable")
+    else:
+        parts.append("no home copy yet")
+    if checked_age is None:
+        parts.append("checked time unreadable; the job has stopped")
+    elif checked_age > 3:
+        parts.append(f"last checked {_hours(checked_age)} ago; the job has stopped")
+    if repos_bad:
+        parts.append("failed repos: " + ", ".join(repos_bad))
+    elif bad_unparseable:
+        parts.append("repos_bad unreadable")
+    elif isinstance(status.get("repos_ok"), int) and not isinstance(status.get("repos_ok"), bool):
+        parts.append(f"{status['repos_ok']} repos ok")
+    if home_state and home_state != "ok":
+        parts.append(f"home copy: {home_state}")
+
+    if stopped:
+        value = "stale" if checked_age is not None else "unreadable"
+        datum = "the job has stopped"
+    elif home_age is None:
+        value = "unreadable" if home_unparseable else "none"
+        datum = "bad timestamp" if home_unparseable else "no home copy"
+    else:
+        value = _hours(max(home_age, 0))
+        datum = (f"{len(repos_bad)} repo{'s' if len(repos_bad) != 1 else ''} failed"
+                 if repos_bad else "since home copy")
+    return _row(key, word, "backup", label, value, datum, "; ".join(parts))
+
+
+def _gdrive_sources(name, gdrive, now):
+    """Whole personal sources in encrypted Google Drive backup (bin/gdrive-backup), ignoring
+    packs, requests, media items and site-skipped sources. Current under 72 h, behind from 72 h
+    or when never finished, red past 7 days or when last tried over 72 h ago without being
+    current; an unmounted drive warns rather than turning red."""
+    if not isinstance(gdrive, dict) or not gdrive:
+        return None
+    raw_sources = gdrive.get("sources")
+    if not isinstance(raw_sources, list):
+        return None
+    raw_skip = gdrive.get("skip")
+    skip = {str(s) for s in raw_skip if isinstance(s, str)} if isinstance(raw_skip, list) else set()
+    personal, seen = [], set()
+    for src in raw_sources:
+        if not isinstance(src, dict):
+            continue
+        sname = src.get("name")
+        if isinstance(sname, str) and sname and sname not in skip and sname not in seen:
+            seen.add(sname)
+            personal.append(sname)
+    if not personal:
+        return None
+    receipts = gdrive.get("receipts")
+    if not isinstance(receipts, dict):
+        receipts = {}
+
+    worst, current, ok_ages, lagging = "pass", 0, [], []
+    for sname in personal:
+        raw_rec = receipts.get(sname)
+        rec = raw_rec if isinstance(raw_rec, dict) else None
+        if rec is None:
+            mark = "warn"
+            lagging.append(f"{sname}: never finished, never tried (no receipt)")
+            worst = _worse(worst, mark)
+            continue
+        ok_ts = _epoch_num(rec.get("last_ok"))
+        try_ts = _epoch_num(rec.get("last_attempt"))
+        ok_age = None if ok_ts is None else (now - ok_ts) / 3600
+        try_age = None if try_ts is None else (now - try_ts) / 3600
+        raw_res = rec.get("last_result")
+        result = raw_res.strip() if isinstance(raw_res, str) else ("" if raw_res is None else str(raw_res))
+        if ok_age is not None and ok_age < 72:
+            mark = "pass"
+            current += 1
+            ok_ages.append(max(ok_age, 0))
+        else:
+            mark = "warn"
+            if (ok_age is not None and ok_age > 168) or (try_age is not None and try_age > 72):
+                mark = "fail"
+            if result == "not mounted" and mark == "fail":
+                mark = "warn"
+            ok_text = f"last ok {_hours(max(ok_age, 0))} ago" if ok_age is not None else "never finished"
+            try_text = f"tried {_hours(max(try_age, 0))} ago" if try_age is not None else "never tried"
+            lagging.append(f"{sname}: {ok_text}, {try_text} ({result or 'no result'})")
+        worst = _worse(worst, mark)
+
+    total = len(personal)
+    value = f"{current} of {total} current"
+    if not lagging:
+        datum = f"oldest {_hours(max(ok_ages))}"
+        detail = f"all {total} personal sources current within 72 h (oldest {_hours(max(ok_ages))} ago)"
+    else:
+        datum = f"{len(lagging)} behind"
+        detail = "; ".join(lagging)
+    return _row(f"backup:{name}:gdrive", worst, "backup", f"{name} google drive", value, datum, detail)
 
 
 def _ai_transcripts(name, status, now):
