@@ -150,6 +150,9 @@ pub struct Dataset {
     pub played_within_days: Option<u32>,
     #[serde(default, skip_serializing_if = "is_false")]
     pub icloud: bool,
+    /// Where home-mirror copies this set in its order: lower first, none counts as 0. Placement itself ignores it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub priority: Option<i64>,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub offsite: String,
     /// Volumes that should hold encrypted copies. A name here is not a verified copy.
@@ -170,6 +173,7 @@ impl Default for Dataset {
             pins: Vec::new(),
             played_within_days: None,
             icloud: false,
+            priority: None,
             offsite: String::new(),
             replica_volumes: Vec::new(),
         }

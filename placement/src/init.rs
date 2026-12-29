@@ -158,6 +158,7 @@ pub fn fleet_policy(drives_json: &str, datasets_json: &str) -> Result<Policy, St
             keep,
             pins: Vec::new(),
             played_within_days: None,
+            priority: None,
             icloud,
             offsite,
             replica_volumes: replicas,

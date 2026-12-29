@@ -1277,3 +1277,11 @@ fn diskmap_config_names_the_peers_but_never_this_mac() {
     assert_eq!(peers_from_diskmap(cfg, "primary"), vec!["hub".to_string(), "shared".to_string()]);
     assert!(peers_from_diskmap("nope", "primary").is_empty());
 }
+
+#[test]
+fn a_set_may_carry_the_mirrors_priority_and_a_typo_is_still_refused() {
+    let set = |field: &str| format!("[[dataset]]\nname = \"Notes\"\nclass = \"personal-unique\"\npaths = [\"Notes\"]\n{field}\n");
+    assert_eq!(load_policy(&set("priority = -5")).unwrap().datasets[0].priority, Some(-5));
+    assert_eq!(load_policy(&set("")).unwrap().datasets[0].priority, None);
+    assert!(load_policy(&set("prioritty = 1")).unwrap_err().contains("unknown field"));
+}
