@@ -630,6 +630,15 @@ class PersonalPass(unittest.TestCase):
         self.assertIn("first pass needs 850", st["state"])
         self.assertNotIn("last_success_epoch", st)
 
+    def test_a_small_set_gets_time_to_finish(self):
+        self.can_measure = True
+        with patch.object(M, "SMALL_SET_BYTES", 15 * GB):   # Music is 10, Documents 20
+            self.run_once(free=100)
+        turns = {which: slice_s for which, step, _, slice_s in self.calls if step == "copy"}
+        self.assertEqual({w: turns[w] for w in turns if w in ("Documents", "Music/Liked")},
+                         {"Documents": 1800, "Music/Liked": 5400})
+        self.assertEqual(M.turn_s(dict(slice_s=0), 1), 0)   # no slices at all stays no slices
+
     def test_a_set_that_fits_whole_waits_for_the_drive_once_not_twice(self):
         self.can_measure = True
         st = self.run_once(free=100)   # Documents 20 and Music 10 fit whole; Projects (400) does not

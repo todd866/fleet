@@ -128,6 +128,8 @@ def _gather():
         "vpn_gateway": _vpn_gateway(),
         # Whether Claude is still signed in here (fleet/morning/sign_ins.py, noted by the hourly collect).
         "sign_ins": _json(HOME / ".local/state/fleet/sign-ins.json"),
+        # What Tailscale itself complains of here, and since when (bin/ts-watchdog, every 2 min).
+        "tailscale": _json(HOME / ".local/state/ts-watchdog/health.json"),
     }
     if not (HOME / "Library/Application Support/IDriveforMac").exists() and not pathlib.Path("/Applications/IDrive.app").exists():
         reading.pop("idrive")

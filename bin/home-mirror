@@ -579,6 +579,16 @@ def set_logs(name):
     return STATE / "personal" / f"{slug}.plan.log", STATE / "personal" / f"{slug}.rsync.log"
 
 
+SMALL_SET_BYTES = 5 * 10**9
+
+
+def turn_s(cfg, whole):
+    """How long a set of WHOLE bytes may hold the hub's disk. A small one gets three slices, time to finish: on
+    30 Dec 2026 1.8 GB of messages ran out of its half hour and went to the back of a queue three hours long."""
+    slice_s = int(cfg.get("slice_s") or 0)
+    return slice_s * 3 if whole <= SMALL_SET_BYTES else slice_s
+
+
 def copy_pass(cfg, rec, save, now, dry, shared, sources=None, promised=0.0):
     """One copy, recorded in `rec` (its own part of status.json): the exclude list, a size plan
     checked against the free space, then the copy, which yields the hub's disk slot after `slice_s`
@@ -629,7 +639,7 @@ def copy_pass(cfg, rec, save, now, dry, shared, sources=None, promised=0.0):
         needed = needed_gb(cfg, whole)
         capacity(rec, free, needed)
         rec.update(planned_bytes=whole, required_free_gb=needed)
-        cfg = dict(cfg, required_free_gb=needed)
+        cfg = dict(cfg, required_free_gb=needed, slice_s=turn_s(cfg, whole))
     elif cfg.get("preflight_space") or sources is not None:
         rec["state"] = "preflight: waiting for disk and checking incremental size"
         save()

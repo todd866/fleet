@@ -304,6 +304,8 @@ def _backups(name, host, config, now):
             rows.append(gdrive_row)
     if isinstance(host.get("sign_ins"), dict):
         rows.extend(_sign_ins(name, host["sign_ins"], now))
+    if isinstance(host.get("tailscale"), dict):
+        rows.append(_tailscale(name, host["tailscale"], now))
     if isinstance(host.get("ai_transcripts"), dict):
         rows.append(_ai_transcripts(name, host["ai_transcripts"], now))
     if isinstance(host.get("ai_transcripts_web"), dict):
@@ -2013,6 +2015,16 @@ def _sign_ins(name, record, now):
     return [_row(key, "fail", "agent", label, "signed out", "signed in",
                  f"last signed in {_hours(round((now - rec['last_in']) / 3600, 1))} ago; Claude jobs on {name} are "
                  f"skipped until the owner runs `claude auth login` there")]
+
+
+def _tailscale(name, record, now):
+    """Tailscale's own warning, once it has lasted an hour. A Mac can be online and still broken: for five days in
+    Dec 2026 the laptop answered only through a relay abroad, every copy to the hub crawled, and no row said so."""
+    key, label, since = f"tailscale:{name}", f"{name} Tailscale", record.get("since")
+    if not isinstance(since, (int, float)) or now - since < 3600:
+        return _row(key, "pass", "other", label, "healthy", "no lasting warning", "")
+    return _row(key, "warn", "other", label, "warning", f"for {_hours(round((now - since) / 3600, 1))}",
+                f"{record.get('warning') or 'no text'} Copies to and from {name} may go through a slow relay")
 
 
 def _ai_transcripts(name, status, now):
