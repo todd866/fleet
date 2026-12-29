@@ -1005,3 +1005,40 @@ fn relay_mine_recovers_an_interrupted_take() {
     let _ = fs::remove_dir_all(&state);
     let _ = fs::remove_dir_all(&config);
 }
+
+#[test]
+fn hook_does_not_wait_for_its_input_to_close() {
+    // Whatever starts the hook may keep the pipe open; with the event or without one, it must answer.
+    for (event, limit_s) in [(r#"{"session_id":"open-pipe","cwd":"/tmp"}"#, 2), ("", 8)] {
+        let _guard = TEST_LOCK.lock().unwrap();
+        let (state, config) = temp_dirs();
+        let mut child = Command::new(bin())
+            .env("HOME", state.join("home"))
+            .env("AGENT_MAIL_SSH", "/usr/bin/false")
+            .env_remove("AGENT_MAIL_SESSION")
+            .env_remove("AGENT_MAIL_ROLE")
+            .env("AGENT_MAIL_DIR", &state)
+            .env("AGENT_MAIL_CONFIG", &config)
+            .args(["unread", "--hook"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn agent-mail");
+        let mut held_open = child.stdin.take().unwrap();
+        held_open.write_all(event.as_bytes()).unwrap();
+        held_open.flush().unwrap();
+        let started = std::time::Instant::now();
+        let mut done = None;
+        while done.is_none() && started.elapsed().as_secs() < limit_s {
+            done = child.try_wait().unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        let _ = child.kill();
+        let _ = child.wait();
+        drop(held_open);
+        assert!(done.is_some_and(|s| s.success()), "hook still waiting with event {event:?}");
+        let _ = fs::remove_dir_all(&state);
+        let _ = fs::remove_dir_all(&config);
+    }
+}

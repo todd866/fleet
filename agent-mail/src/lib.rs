@@ -866,6 +866,33 @@ fn print_json(project: &str, reader: &str, msgs: &[Value]) {
     );
 }
 
+/// How long a hook waits for its event. The event is one JSON object, written at once.
+const HOOK_INPUT_WAIT: Duration = Duration::from_secs(3);
+
+/// The hook's event, read until it is a complete JSON value, the input ends, or `wait` is up.
+/// Waiting only for the end held a session's prompt for as long as whatever started the hook kept
+/// the pipe open (120 s and more on 25 and 26 Dec 2026). The reading thread ends with the process.
+fn read_hook_event<R: Read + Send + 'static>(mut input: R, wait: Duration) -> String {
+    let (tx, rx) = std::sync::mpsc::channel::<Vec<u8>>();
+    thread::spawn(move || {
+        let mut part = [0u8; 65536];
+        while let Ok(n) = input.read(&mut part) {
+            if n == 0 || tx.send(part[..n].to_vec()).is_err() {
+                break;
+            }
+        }
+    });
+    let end = Instant::now() + wait;
+    let mut got = Vec::new();
+    while let Ok(part) = rx.recv_timeout(end.saturating_duration_since(Instant::now())) {
+        got.extend(part);
+        if serde_json::from_slice::<Value>(&got).is_ok() {
+            break;
+        }
+    }
+    String::from_utf8_lossy(&got).into_owned()
+}
+
 fn hook_context(raw: &str) -> (Option<String>, Option<PathBuf>) {
     let Ok(v) = serde_json::from_str::<Value>(raw) else {
         return (None, None);
@@ -926,9 +953,7 @@ fn cmd_unread(args: &[String]) -> i32 {
     let inbox = d.join("inbox.jsonl");
     let legacy = flags.provider.is_none();
     let hook_ev = if flags.hook {
-        let mut buf = String::new();
-        let _ = io::stdin().read_to_string(&mut buf);
-        buf
+        read_hook_event(io::stdin(), HOOK_INPUT_WAIT)
     } else {
         String::new()
     };
