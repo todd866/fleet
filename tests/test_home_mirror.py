@@ -574,6 +574,9 @@ class PersonalPass(unittest.TestCase):
             which = ",".join(sources) if "--relative" in args else "full"
             if "--rsync-path" not in args:   # measured on the laptop itself, never on the hub
                 self.measured.append(which)
+                if "measure" in (stops or {}):
+                    handle.write(stops["measure"][1])
+                    return SimpleNamespace(returncode=stops["measure"][0])
                 handle.write(f"Total transferred file size: {sum(SIZES[s] for s in sources) * GB:,} bytes\n")
                 return SimpleNamespace(returncode=0 if self.can_measure else 23)
             step = "plan" if "--dry-run" in args else "copy"
@@ -750,6 +753,67 @@ class PersonalPass(unittest.TestCase):
         self.placement.unlink()
         (self.state / "status.json").unlink()
         self.assertEqual(self.run_once(free=2000, stops={"full": STOPPED})["state"], M.STOPPED)
+
+    def test_a_stopped_set_has_used_a_turn_like_a_slice(self):
+        for n in (1, 2):   # the same first set is stopped twice, its default number of turns
+            self.calls.clear()
+            st = self.run_once(free=2000, stops={"Projects": STOPPED})
+            self.assertEqual([w for w, step in self.steps() if step == "copy"], ["Projects"])
+            self.assertEqual(st["personal"]["sets"][0]["slice_hits"], n)
+        self.calls.clear()
+        st = self.run_once(stops={"Projects": STOPPED})
+        self.assertEqual([w for w, step in self.steps() if step == "copy"], ["Documents", "Music/Liked", "Projects"])
+        self.assertEqual(st["personal"]["copied_paths"], ["Documents", "Music/Liked"])
+        st = self.run_once()
+        self.assertNotIn("slice_hits", st["personal"]["sets"][0])
+
+    def test_a_plan_stopped_by_the_laptop_has_used_a_turn_too(self):
+        def stopped_plan(args, handle, used_cfg):
+            handle.write(STOPPED[1])
+            return SimpleNamespace(returncode=75)
+        rec = {"name": "Projects", "paths": ["Projects"], "state": ""}
+        with patch.object(M, "remote_free_gb", return_value=2000.0), patch.object(M, "guarded_copy", stopped_plan):
+            M.copy_pass(dict(self.cfg), rec, lambda: None, 100, False, {}, sources=["Projects"])
+        self.assertEqual((rec["state"], rec["slice_hits"]), (M.STOPPED, 1))
+
+    def test_a_shared_laptop_copies_its_smallest_unfinished_sets_first(self):
+        self.can_measure = True
+        with patch.object(M, "idle_allowed", return_value=True):
+            st = self.run_once(free=2000, full=False, require_idle=True, stops={"Documents": STOPPED})
+            self.assertEqual([w for w, step in self.steps() if step == "copy"], ["Music/Liked", "Documents"])
+            self.assertEqual({s["name"]: s["whole_bytes"] // GB for s in st["personal"]["sets"]},
+                             {"Projects": 400, "Documents": 20, "Music": 10})
+            self.assertEqual([s["name"] for s in st["personal"]["sets"]], ["Projects", "Documents", "Music"])
+            # The sizes are kept: the next short window goes to copying, not to measuring every set again.
+            self.measured.clear(), self.calls.clear()
+            self.run_once(full=False, require_idle=True, stops={"Documents": STOPPED})
+            self.assertEqual((self.measured, [w for w, step in self.steps() if step == "copy"]),
+                             (["Documents"], ["Documents"]))
+
+    def test_a_set_that_cannot_be_measured_goes_last_and_is_not_measured_every_time(self):
+        cfg = dict(self.cfg, require_idle=True)
+        sets = [{"name": "A", "paths": ["Documents"], "state": "waiting for space: x"},
+                {"name": "B", "paths": ["Notes"], "whole_bytes": 5}]
+        with patch.object(M, "guarded_copy", return_value=SimpleNamespace(returncode=23)) as measure:
+            for now in (10**9, 10**9 + 3600):
+                self.assertTrue(M.size_sets(cfg, sets, lambda: None, now, {"lines": []}))
+                self.assertEqual((measure.call_count, sets[0]["state"]), (1, "waiting for space: x"))
+            self.assertTrue(M.size_sets(cfg, sets, lambda: None, 10**9 + 8 * 86400, {"lines": []}))
+            self.assertEqual(measure.call_count, 2)
+        self.assertEqual([s["name"] for s in M.order_personal_todo(sets, cfg)], ["B", "A"])
+
+    def test_a_shared_laptop_picked_up_while_sets_are_measured_starts_no_copy(self):
+        with patch.object(M, "idle_allowed", return_value=True):
+            st = self.run_once(free=2000, full=False, require_idle=True, stops={"measure": STOPPED})
+        self.assertEqual((self.steps(), self.measured), ([], ["Projects"]))
+        self.assertEqual(set(self.states(st).values()), {M.STOPPED})
+        for rec in st["personal"]["sets"]:   # no set had its turn, and none is put off as unmeasurable
+            self.assertFalse({"slice_hits", "measured_epoch"} & set(rec))
+
+    def test_a_laptop_of_ones_own_keeps_the_files_order_and_measures_nothing_ahead(self):
+        self.can_measure = True
+        self.run_once(free=2000, full=False, stops={"Projects": STOPPED})
+        self.assertEqual((self.measured, self.steps()), (["Projects"], [("Projects", "copy")]))
 
     def test_a_set_that_did_not_fit_is_not_planned_again_soon_and_the_others_still_are(self):
         st = self.run_once(free=50)

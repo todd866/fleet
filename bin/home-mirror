@@ -73,7 +73,7 @@ SLOT_READY = "home-mirror: receiver acquired disk slot"
 METERED = HOME / ".local/state/METERED_LINK"
 WILD = re.compile(r"([*?\[\]\\])")
 # The fleet's one reader of placement.toml data sets is the morning probe's. TOML needs Python 3.11
-# and this script also runs under macOS's own older python3, so the reader is run by whichever
+# and the probe is also run by older interpreters, so the reader is run by whichever
 # interpreter has it.
 PROBE = pathlib.Path(__file__).resolve().parents[1] / "fleet/morning/probe.py"
 READ_DATASETS = ("import json, pathlib, runpy, sys; "
@@ -282,6 +282,11 @@ def idle_allowed(cfg):
         return False
 
 
+def may_run(cfg):
+    """Whether this laptop still lets a copy go on: not in use, on mains, not on a metered link."""
+    return idle_allowed(cfg) and (not cfg.get("require_ac") or on_ac()) and not METERED.exists()
+
+
 def guarded_copy(args, handle, cfg, slice_s=None):
     """End our process group cleanly if the shared laptop becomes active, loses mains, or uses its disk slice."""
     limit = int(cfg.get("slice_s") or 0) if slice_s is None else int(slice_s)
@@ -319,7 +324,7 @@ def guarded_copy(args, handle, cfg, slice_s=None):
                     handle.write(f"\nSlice used ({limit}s); partial copy retained, continues next pass.\n")
                     handle.flush()
                     return subprocess.CompletedProcess(args, 75)
-                if not idle_allowed(cfg) or (cfg.get("require_ac") and not on_ac()) or METERED.exists():
+                if not may_run(cfg):
                     handle.write("\nDeferred: laptop activity, power or network changed; partial copy retained.\n")
                     handle.flush()
                     return subprocess.CompletedProcess(args, 75)
@@ -589,18 +594,9 @@ def turn_s(cfg, whole):
     return slice_s * 3 if whole <= SMALL_SET_BYTES else slice_s
 
 
-def copy_pass(cfg, rec, save, now, dry, shared, sources=None, promised=0.0):
-    """One copy, recorded in `rec` (its own part of status.json): the exclude list, a size plan
-    checked against the free space, then the copy, which yields the hub's disk slot after `slice_s`
-    and resumes next time. `sources` makes it one personal data set, named by `rec`: it always
-    plans, and its space check is its own plan plus the reserve; a dry run stops at that plan, with
-    `promised` GB already spoken for by the sets planned before it. `shared` carries the exclude
-    list from one copy of a run to the next, so cloud placeholders are scanned once."""
-    plan_log, log = (STATE / "preflight.log", STATE / "rsync.log") if sources is None else set_logs(rec["name"])
-    log.parent.mkdir(parents=True, exist_ok=True)
-    rec.update(attempt_epoch=now)
-    for old_result in ('rc', 'duration_s'):
-        rec.pop(old_result, None)
+def exclude_list(cfg, rec, save, shared):
+    """The file of patterns every copy of this run leaves out, written once a run: `shared` holds the
+    list, or why it could not be made."""
     exclude_file = STATE / "exclude.txt"
     if "lines" not in shared and "failed" not in shared:
         rec["state"] = "preparing: checking cloud placeholders"
@@ -620,6 +616,28 @@ def copy_pass(cfg, rec, save, now, dry, shared, sources=None, promised=0.0):
                 "".join(f"H {p}\nP {p}\n" for p in (rsync_pattern(rel) for rel in placeholders)))
         except (RuntimeError, OSError, subprocess.SubprocessError) as exc:
             shared["failed"] = f"failed: {exc}"
+    return exclude_file
+
+
+def turn_used(rec):
+    """This set had its turn and did not finish. A turn cut short by the laptop counts like a used slice: on a
+    shared Mac with one short window in days, the first set took every window and the nine after it got none."""
+    rec["slice_hits"] = int(rec.get("slice_hits") or 0) + 1
+
+
+def copy_pass(cfg, rec, save, now, dry, shared, sources=None, promised=0.0):
+    """One copy, recorded in `rec` (its own part of status.json): the exclude list, a size plan
+    checked against the free space, then the copy, which yields the hub's disk slot after `slice_s`
+    and resumes next time. `sources` makes it one personal data set, named by `rec`: it always
+    plans, and its space check is its own plan plus the reserve; a dry run stops at that plan, with
+    `promised` GB already spoken for by the sets planned before it. `shared` carries the exclude
+    list from one copy of a run to the next, so cloud placeholders are scanned once."""
+    plan_log, log = (STATE / "preflight.log", STATE / "rsync.log") if sources is None else set_logs(rec["name"])
+    log.parent.mkdir(parents=True, exist_ok=True)
+    rec.update(attempt_epoch=now)
+    for old_result in ('rc', 'duration_s'):
+        rec.pop(old_result, None)
+    exclude_file = exclude_list(cfg, rec, save, shared)
     if "failed" in shared:
         rec["state"] = shared["failed"]
         return rec
@@ -655,6 +673,7 @@ def copy_pass(cfg, rec, save, now, dry, shared, sources=None, promised=0.0):
                 rec["state"] = "deferred: destination reserve changed"
             elif plan.returncode == 75 and "Deferred:" in plan_text:
                 rec["state"] = STOPPED
+                turn_used(rec)
             else:
                 rec["state"] = f"failed: capacity preflight (see {plan_log.relative_to(STATE)})"
             return rec
@@ -685,9 +704,10 @@ def copy_pass(cfg, rec, save, now, dry, shared, sources=None, promised=0.0):
         rec.pop("slice_hits", None)
     elif not dry and done.returncode == 75 and "Slice used (" in text:
         rec["state"] = "slice used, continues"
-        rec["slice_hits"] = int(rec.get("slice_hits") or 0) + 1
+        turn_used(rec)
     elif not dry and done.returncode == 75 and "Deferred:" in text:
         rec["state"] = STOPPED   # the laptop came into use, lost mains or went metered: not a failure
+        turn_used(rec)
     elif not dry and re.search(r"disk-slot:.*(?:is busy|not started)", text):
         rec["state"] = "deferred: hub disk busy (disk-slot)"
     elif not dry and "destination reserve changed" in text:
@@ -699,8 +719,10 @@ def copy_pass(cfg, rec, save, now, dry, shared, sources=None, promised=0.0):
 
 def order_personal_todo(todo, cfg):
     """Order due personal sets so a multi-slice set cannot starve smaller sets behind it.
-    A set gets up to `slice_yield_after` consecutive slices (default 2) before rotating behind
-    due sets in earlier fairness buckets; ties keep placement.toml's priority and file order."""
+    A set gets up to `slice_yield_after` consecutive turns (default 2) before rotating behind
+    due sets in earlier fairness buckets; ties keep placement.toml's priority and file order. On a
+    shared laptop the sets with no copy yet go before the others in their bucket, smallest first, so
+    that a short window finishes something."""
     yield_after = int(cfg.get("slice_yield_after", 2) or 0)
     if yield_after <= 0:
         return list(todo)
@@ -711,7 +733,42 @@ def order_personal_todo(todo, cfg):
             hits = 1
         return hits // yield_after
 
-    return sorted(todo, key=bucket)
+    def key(rec):
+        if not cfg.get("require_idle") or rec.get("last_success_epoch"):
+            return bucket(rec), 1, 0
+        size = rec.get("whole_bytes")
+        return bucket(rec), 0, float("inf") if size is None else size
+
+    return sorted(todo, key=key)
+
+
+REMEASURE_S = 7 * 86400
+
+
+def size_sets(cfg, todo, save, now, shared):
+    """On a shared laptop: measure, on this Mac and once, each set with no copy and no known size, so the
+    smallest can go first. One that cannot be measured is left for a week. False when the laptop is wanted."""
+    unknown = [s for s in todo if not s.get("last_success_epoch") and s.get("whole_bytes") is None
+               and not 0 <= now - int(s.get("measured_epoch") or 0) < REMEASURE_S]
+    if not cfg.get("require_idle") or not unknown:
+        return True
+    exclude_file = exclude_list(cfg, unknown[0], save, shared)
+    if "failed" in shared:
+        return True   # the first copy reports it
+    for rec in unknown:
+        before = rec.get("state")   # a plan that waits for space, or a used slice, is still that after this
+        rec["state"] = "measuring on this Mac"
+        save()
+        log = set_logs(rec["name"])[0]
+        log.parent.mkdir(parents=True, exist_ok=True)
+        size = whole_bytes(cfg, exclude_file, rec["paths"], log)
+        if size is None and "\nDeferred: laptop activity" in log.read_text(errors="replace"):
+            return False
+        rec.update(state=before, measured_epoch=now)
+        if size is not None:
+            rec["whole_bytes"] = size
+        save()
+    return True
 
 
 def personal_walk(cfg, personal, todo, free, save, now, dry, force, shared):
@@ -848,6 +905,10 @@ def passes(cfg, status, sets, previous, save, now, force, dry, full):
     if do_personal:
         personal.update(attempt_epoch=now)
         personal.pop("rc", None)
+        if not dry:
+            if not size_sets(cfg, todo, save, now, shared):
+                return stop(STOPPED)
+            todo = order_personal_todo(todo, cfg)
         yielded, free = personal_walk(cfg, personal, todo, free, save, now, dry, force, shared)
         personal.update(duration_s=int(time.time()) - now, dataless_skipped=shared.get("dataless", 0))
         if yielded:
