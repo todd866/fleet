@@ -1474,3 +1474,24 @@ class TickSecurity(unittest.TestCase):
                                run=lambda *a, **k: calls.append(list(a[1])) or (0, "", ""), runs=[])
         self.assertEqual(status["unmountable_masks"], [])
         self.assertTrue(any(".Trash" in str(a) for a in calls if "run" in a[:2]))
+
+
+class LiveErrors(unittest.TestCase):
+    def test_status_counters_include_failures_missing_from_the_run_log(self):
+        with mock.patch.object(M, "exec_", return_value=(0, "101 20\n102 0\n103 7\n101 30\n", "")):
+            self.assertEqual(M.worker_errors({}, 100), 57)
+
+    def test_missing_stale_and_unreadable_are_not_zero(self):
+        for result in ((0, "", ""), (0, "99 999\n", ""), (0, "101 invalid", ""), (1, "101 0", "")):
+            with mock.patch.object(M, "exec_", return_value=result):
+                self.assertIsNone(M.worker_errors({}, 100))
+        with mock.patch.object(M, "exec_", return_value=(0, "99 33\n101 0\n", "")):
+            self.assertEqual(M.worker_errors({}, 100), 0)
+            self.assertIsNone(M.worker_errors({}, None))
+
+    def test_change_in_errors_is_not_byte_progress(self):
+        ledger = {}
+        s = {'running': True, 'last_start': {'at': 100}, 'progress': {'sent_bytes': 10, 'file_errors': 3}}
+        M.seconds_without_progress(ledger, s, 200)
+        s['progress']['file_errors'] = 8
+        self.assertEqual(M.seconds_without_progress(ledger, s, 240), 40)

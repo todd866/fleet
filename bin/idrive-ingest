@@ -489,9 +489,38 @@ def parse_progress(tail):
     return out or None
 
 
+def worker_errors(cfg, started):
+    """Current worker error counters, including files the client may retry.
+    Never use these provisional figures for credit or stall detection.
+    Read only timestamps and counts. A previous run can leave status files.
+    """
+    if not started:
+        return None
+    rc, text, _ = exec_(cfg, r"""
+        for f in /opt/IDriveForLinux/idriveIt/user_profile/*/*/Backup/DefaultBackupSet/STATUS_FILE_[0-9]*; do
+            [ -f "$f" ] || continue
+            case "${f##*/STATUS_FILE_}" in *[!0-9]*) continue ;; esac
+            stamp=$(stat -c %Y "$f") || exit 1
+            awk -v stamp="$stamp" '$1 == "ERROR_COUNT_FILES" && $2 == "=" { print stamp, $3 }' "$f" || exit 1
+        done
+    """, timeout=10)
+    if rc:
+        return None
+    counts = []
+    for line in text.splitlines():
+        fields = line.split()
+        if len(fields) != 2 or not all(x.isdecimal() for x in fields):
+            return None
+        stamp, count = map(int, fields)
+        if stamp >= started:
+            counts.append(count)
+    return sum(counts) if counts else None
+
+
 def parse_workers(text):
     """The client's PROGRESS_DETAILS_<n> files, joined with '==' lines: per worker, line 3 is the
-    bytes it has sent and line 4 the run's total. The log's own '%' is one file's, not the run's.
+    bytes processed including files IDrive already held (legacy field sent_bytes),
+    and line 4 the run's total. The log's own '%' is one file's, not the run's.
     While the client still lists files the total reads 'Calculating...': the bytes count all the same, because
     seconds_without_progress goes by them."""
     done, total, seen = 0, 0, False
@@ -883,6 +912,9 @@ def tick(cfg, dry=False, *, publish=True):
         _rc, details, _e = exec_(cfg, "for f in /opt/IDriveForLinux/idriveIt/user_profile/*/*/Backup/"
                                       "DefaultBackupSet/PROGRESS_DETAILS_*; do cat \"$f\"; echo; echo ==; done 2>/dev/null")
         progress.update(parse_workers(details) or {})
+        errors = worker_errors(cfg, last_start.get("at"))
+        if errors is not None:
+            progress["file_errors"] = errors
         progress = progress or None
     made = STATE / "login-backup.tar"
     made = int(made.stat().st_mtime) if made.exists() else 0
