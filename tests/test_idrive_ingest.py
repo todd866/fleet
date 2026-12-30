@@ -392,9 +392,6 @@ class Retry(unittest.TestCase):
             self.assertTrue(any('set aside' in p for p in result['problems']))
 
 
-if __name__ == "__main__":
-    unittest.main()
-
 class StuckDrive(unittest.TestCase):
     """22 Dec 2026: the VM hung opening one USB drive, so no run ever started and none was counted. The queue waited on
     that drive for good, and folders on the Mac's own disk were not backed up either."""
@@ -1520,3 +1517,7 @@ class LiveErrors(unittest.TestCase):
         M.seconds_without_progress(ledger, s, 200)
         s['progress']['file_errors'] = 8
         self.assertEqual(M.seconds_without_progress(ledger, s, 240), 40)
+
+
+if __name__ == "__main__":
+    unittest.main()

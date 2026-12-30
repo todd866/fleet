@@ -272,12 +272,17 @@ def idle_allowed(cfg):
     if not cfg.get("require_idle"):
         return True
     try:
+        need = int(cfg.get("idle_seconds", 300))
         if os.stat("/dev/console").st_uid != os.getuid():
-            return False
+            # Another account's login owns the screen, and keeps it for days after its owner has gone.
+            # Only with other_login_idle_seconds set does an untouched Mac count as free then.
+            if not cfg.get("other_login_idle_seconds"):
+                return False
+            need = max(need, int(cfg["other_login_idle_seconds"]))
         result = subprocess.run(["/usr/sbin/ioreg", "-c", "IOHIDSystem"],
                                 capture_output=True, text=True, timeout=10)
         found = re.search(r'"HIDIdleTime"\s*=\s*(\d+)', result.stdout)
-        return bool(found and int(found.group(1)) >= int(cfg.get("idle_seconds", 300)) * 10**9)
+        return bool(found and int(found.group(1)) >= need * 10**9)
     except (OSError, subprocess.SubprocessError):
         return False
 

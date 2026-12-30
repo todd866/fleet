@@ -250,9 +250,6 @@ class Skips(unittest.TestCase):
             self.assertIn("unreachable", M.run_once(CFG)["state"])
 
 
-if __name__ == "__main__":
-    unittest.main()
-
 class CapacitySafety(unittest.TestCase):
     def test_receiver_rechecks_capacity_inside_disk_slot(self):
         cfg = dict(CFG, required_free_gb=12, free_path='/Volumes/D')
@@ -384,6 +381,29 @@ class CapacityFigures(unittest.TestCase):
         self.assertEqual(run(17, **first), ("waiting for space: 17 GB free, first pass needs 50", 0))
         self.assertEqual(run(47, **first), ("waiting for space: 47 GB free, first pass needs 50", 0))
         self.assertEqual(run(68, **first), (None, 1))
+
+
+class SharedLaptopInUse(unittest.TestCase):
+    def allowed(self, idle_s, other_login, **cfg):
+        """Whether a copy may go on, `idle_s` after the last touch, with another account's login on the screen or not."""
+        text = "" if idle_s is None else f'"HIDIdleTime" = {idle_s * 10**9}'
+        uid = os.getuid() + (1 if other_login else 0)
+        with patch.object(M.os, "stat", return_value=SimpleNamespace(st_uid=uid)), \
+                patch.object(M.subprocess, "run", return_value=SimpleNamespace(stdout=text)):
+            return M.idle_allowed(dict({"require_idle": True, "idle_seconds": 300}, **cfg))
+
+    def test_another_login_on_the_screen_blocks_unless_the_setting_says_otherwise(self):
+        self.assertTrue(self.allowed(400, False))
+        self.assertFalse(self.allowed(200, False))
+        self.assertFalse(self.allowed(64576, True))       # as before: no setting, no copy
+
+    def test_with_the_setting_an_untouched_mac_is_free_whoever_is_logged_in(self):
+        cfg = {"other_login_idle_seconds": 3600}
+        self.assertTrue(self.allowed(3600, True, **cfg))
+        self.assertFalse(self.allowed(3599, True, **cfg))
+        self.assertFalse(self.allowed(None, True, **cfg))  # no reading counts as in use
+        self.assertFalse(self.allowed(200, True, other_login_idle_seconds=60))  # never laxer than idle_seconds
+        self.assertTrue(self.allowed(400, False, **cfg))   # one's own login keeps the short limit
 
 
 class BackupScheduling(unittest.TestCase):
@@ -991,3 +1011,7 @@ class PersonalReplicas(unittest.TestCase):
         held = M.held_since(self.CFG, run=run)
         self.assertEqual([held(100), held(200), held(100), held(200)], [190, None, 190, None])
         self.assertEqual(len(calls), 2)
+
+
+if __name__ == "__main__":
+    unittest.main()

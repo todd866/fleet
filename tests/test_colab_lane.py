@@ -615,10 +615,6 @@ class TestDryRunAndLifecycle(unittest.TestCase):
         compile(REMOTE_PACK_OUT, "<remote_pack_out>", "exec")
 
 
-if __name__ == "__main__":
-    unittest.main()
-
-
 class JobIdFromRelativeDirTest(unittest.TestCase):
     def test_dot_dir_dry_run_gets_a_job_id(self):
         import subprocess, tempfile
@@ -3659,3 +3655,7 @@ class TestColabPace(unittest.TestCase):
         ):
             with self.subTest(knob=knob):
                 self.assertIn(knob, text)
+
+
+if __name__ == "__main__":
+    unittest.main()
