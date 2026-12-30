@@ -16,6 +16,9 @@ Config ~/.config/fleet/home-mirror.json:
    "skip_dataless": ["Desktop", "Documents"]}
 `exclude` lines are rsync patterns, anchored at the home folder when they start with "/"; a line may
 be {"pattern": ..., "why": ...} so every skip says why (a coverage audit reads the reasons).
+Optional `personal_subsets` maps batch names to lists of direct child folders, for example
+{"work": ["Projects/one", "Projects/two"]}. Each batch has its own reserve check and receipt
+at the usual destination. The parent still runs and only its own success counts for it.
 `first_pass_free_gb`: the first pass waits until the destination has this much free.
 Files that are cloud placeholders (dataless) under `skip_dataless` are never read: reading one
 makes the cloud download it. Deleted or changed files are moved to `<dest>-versions/<stamp>` on
@@ -174,6 +177,32 @@ def personal_sets(cfg, run=subprocess.run):
         if found:
             out["sets"].append({"name": str(ds.get("name")),
                                 "paths": sorted(p for p in found if not any(p.startswith(q + "/") for q in found))})
+    # Only add independent turns for existing personal roots. Never expand a
+    # glob or follow a link supplied as a batch path. Do not shrink the parent.
+    roots = {rel for row in out["sets"] for rel in row["paths"]}
+    logs = {set_logs(row["name"]) for row in out["sets"]}
+    for label, paths in cfg.get("personal_subsets", {}).items():
+        name = f"Subset {label}"
+        if set_logs(name) in logs or not isinstance(paths, list) or not paths:
+            raise ValueError(f"invalid or duplicate personal subset: {name}")
+        logs.add(set_logs(name))
+        selected = set()
+        for rel in paths:
+            if not isinstance(rel, str) or home_relative(rel) != rel or WILD.search(rel):
+                raise ValueError(f"invalid path in {name}")
+            folder = HOME / rel
+            if str(pathlib.PurePosixPath(rel).parent) not in roots:
+                why = "parent is not an available personal root"
+            elif rel in excluded:
+                why = "excluded in home-mirror.json"
+            elif not folder.is_dir() or folder.resolve() != HOME.resolve() / rel:
+                why = "missing or linked directory"
+            else:
+                selected.add(rel)
+                continue
+            out["skipped"].append({"path": rel, "dataset": name, "why": why})
+        if selected:
+            out["sets"].append({"name": name, "paths": sorted(selected), "subset": True})
     if not out["sets"]:
         out["state"] = "not applicable: no personal data set of placement.toml is on this Mac"
     return out
@@ -220,8 +249,12 @@ def summarise(personal, cfg, problem=None):
     sets = personal.get("sets") or []
     done = [s for s in sets if s.get("last_success_epoch")]
     waiting = [s for s in sets if str(s.get("state")).startswith("waiting for space")]
+    # A pending parent plan already includes the bytes of its children.
+    pending = {p for s in waiting for p in s.get("paths", [])}
+    charged = [s for s in waiting if not s.get("subset") or
+               not all(str(pathlib.PurePosixPath(p).parent) in pending for p in s["paths"])]
     personal.update(sets_total=len(sets), sets_copied=len(done), sets_waiting=len(waiting),
-                    planned_bytes=sum(s.get("planned_bytes") or 0 for s in waiting),
+                    planned_bytes=sum(s.get("planned_bytes") or 0 for s in charged),
                     **{key: sum(s.get(key) or 0 for s in done) for key in ("files", "bytes", "total_bytes")})
     personal.pop("required_free_gb", None)
     if waiting:

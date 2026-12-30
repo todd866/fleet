@@ -626,6 +626,38 @@ class PersonalPass(unittest.TestCase):
     def states(self, status):
         return {s["name"]: s["state"] for s in status["personal"]["sets"]}
 
+    def test_subset_fits_without_crediting_its_parent_or_the_full_pass(self):
+        (self.home / "Documents/Scans").mkdir()
+        self.to_send["Documents/Scans"] = 1
+        st = self.run_once(free=45, personal_subsets={"small": ["Documents/Scans"]})
+        self.assertIn(("Documents/Scans", "copy"), self.steps())
+        self.assertEqual(self.states(st)["Subset small"], "ok")
+        self.assertTrue(self.states(st)["Documents"].startswith("waiting for space"))
+        # Placement must not infer a full parent replica from a successful child.
+        self.assertEqual(st["personal"]["copied_paths"], [])
+        self.assertNotIn("last_success_epoch", st["personal"])
+        self.assertNotIn("last_success_epoch", st)
+
+    def test_subset_is_bounded_by_placement_exclusions_links_and_the_reserve(self):
+        (self.home / "Documents/Scans").mkdir()
+        (self.home / "Documents/alias").symlink_to(self.home / "Games")
+        (self.home / "Documents/omit").mkdir()
+        self.cfg["exclude"].append("/Documents/omit/")
+        self.to_send["Documents/Scans"] = 1
+        st = self.run_once(free=41, personal_subsets={"small": [
+            "Documents/Scans", "Documents/alias", "Documents/omit", "Games/foo", "Documents/absent"]})
+        row = next(s for s in st["personal"]["sets"] if s["name"] == "Subset small")
+        self.assertEqual(row["paths"], ["Documents/Scans"])
+        self.assertTrue(row["state"].startswith("waiting for space"))
+        self.assertNotIn(("Documents/Scans", "copy"), self.steps())
+        self.assertEqual(st["personal"]["planned_bytes"], 430 * GB)
+
+    def test_invalid_subset_paths_and_log_collisions_are_rejected(self):
+        for groups in ({"a": ["Documents/../Games"]}, {"a": ["Documents/*"]},
+                       {"a": ["Documents/a"], "A": ["Documents/b"]}):
+            with self.assertRaises(ValueError):
+                M.personal_sets(dict(self.cfg, personal_subsets=groups))
+
     def test_a_big_first_set_waits_and_the_small_sets_after_it_are_copied(self):
         st = self.run_once(free=100)   # Projects needs 400 x 1.1 + the 40 GB reserve
         personal = st["personal"]
