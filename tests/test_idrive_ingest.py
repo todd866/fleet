@@ -202,6 +202,16 @@ class Runs(unittest.TestCase):
         self.assertEqual(M.parse_workers(text), {"sent_bytes": 250, "total_bytes": 1000, "percent": 25.0})
         self.assertIsNone(M.parse_workers(""))
 
+    def test_bytes_count_while_the_client_still_works_out_the_total(self):
+        # 30 Dec 2026, a 4-million-file run that lists and sends at the same time: with no count, the stall check saw a
+        # run that had sent nothing for 34 hours, and one bad minute of the disk would have stopped it.
+        text = "Incremental Backup\n1.30 GB\n14934177503\nCalculating...\n281620.48\n/backup/A/x.jsonl\n884996788\n63%\n"
+        self.assertEqual(M.parse_workers(text + "\n==\n" + text), {"sent_bytes": 2 * 14934177503})
+        self.assertIsNone(M.parse_workers("Full Backup\n1 KB\nCalculating...\nCalculating...\n"))
+        ledger = {'moved': {'mark': [100, None], 'at': 1}}
+        seen = {'running': True, 'last_start': {'at': 100}, 'progress': M.parse_workers(text)}
+        self.assertEqual(M.seconds_without_progress(ledger, seen, 9000), 0)
+
 
 class Held(unittest.TestCase):
     def test_a_success_holds_the_sources_of_its_own_start_only(self):
