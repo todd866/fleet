@@ -1260,6 +1260,17 @@ class CoverageCredit(unittest.TestCase):
         self.assertEqual(look(None, ['/h/lib/originals'])[1], ['H/o'])
         self.assertEqual(look(0, ['/h/lib/originals'], 0)[1], ['H/o'])
 
+    def test_a_run_under_way_is_not_judged_by_the_success_before_it(self):
+        # 31 Dec 2026: 85 originals finished, the whole library started, and the library "fell from 330636 to 85".
+        done = {'epoch': 1000, 'status': 'Success', 'failed': 0, 'considered': 85}
+        audit = {'counted_for': 1000, 'files_on_disk': 5000}
+        def look(at):
+            return M.coverage_problems(audit, done, {'at': at, 'sources': ['H/lib']}, {'H/lib': 330636})
+        self.assertEqual(look(2200), ([], []))
+        self.assertEqual(M.holds({'H/lib': 7}, done, {'at': 2200, 'sources': ['H/lib']}), {'H/lib': 7})
+        problems, blocked = look(990)                      # its own run is still judged, gap and fall
+        self.assertEqual((len(problems), blocked), (2, ['H/lib']))
+
     def test_considered_fell_is_more_than_thirty_percent(self):
         self.assertFalse(M.considered_fell(1000, 700))
         self.assertTrue(M.considered_fell(1000, 699))

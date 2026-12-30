@@ -330,10 +330,14 @@ def coverage_problems(audit, success, last_start, baseline, may_shrink=()):
     max(1000, 1% of considered). A source is also named when this run considered more
     than 30% fewer files than the previous successful run that included it, unless its folder is in
     `may_shrink` (macOS clears the Photos originals it has in iCloud) and every file on disk was considered.
+    A success from before this start is another run's, often of other folders: nothing to compare (as in `holds`).
     """
     shrinks = {expand(p).rstrip('/') for p in may_shrink or ()}
     problems, blocked = [], []
     if not success:
+        return problems, blocked
+    at, epoch = _count((last_start or {}).get("at")), _count(success.get("epoch"))
+    if at and epoch is not None and at - 120 > epoch:
         return problems, blocked
     sources = list((last_start or {}).get("sources") or [])
     considered = success.get("considered")
