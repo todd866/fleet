@@ -972,6 +972,16 @@ class WholePass(unittest.TestCase):
         _result, ledger = self.run_cycle(self.RUN, 0, compared=self.found(1400, newer=400))
         self.assertEqual((ledger['passes']['home']['difference'], ledger['passes']['home']['compared']['older']), (400, 0))
 
+    def test_the_general_run_waits_when_idrive_does_not_say_how_much_room_is_left(self):
+        # 31 Dec 2026, on a laptop: the client gave no answer as a batch ended; no figure counted as room enough, and the general
+        # run went on for 47 minutes with less free than the config keeps for the batches.
+        result, ledger = self.run_cycle(self.RUN, 1000, leave=0.1)
+        self.assertIn('did not say', ' '.join(result['notes']))
+        self.assertNotIn('started backup', result['actions'])
+        self.assertFalse(result.get('running'))
+        roomy = self.run_cycle(self.RUN, 1000, leave=0.1, storage={'used_gb': 100.0, 'total_gb': 1000.0})[0]
+        self.assertTrue(roomy.get('running'))
+
     def test_a_folder_that_cannot_be_listed_is_named_and_does_not_hold_the_queue(self):
         shut = dict(self.found(1000, unlisted=1), unlisted_folders=["find: '/backup/H/private': Permission denied"])
         result, ledger = self.run_cycle(self.RUN, 0, compared=shut)
@@ -1085,8 +1095,7 @@ class WholePass(unittest.TestCase):
         self.assertTrue(any('900 GB' in n for n in result['notes']))
         self.assertEqual(result['problems'], [])     # proof.py refuses every receipt while a problem it does not know stands
         self.assertEqual(ledger['receipts']['home']['coverage']['gap'], 0)   # what was finished is kept
-        for space in (roomy, None):
-            self.assertEqual(self.run_cycle(self.RUN, 1000, storage=space, leave=0.1)[1]['phase'], 'bulk')
+        self.assertEqual(self.run_cycle(self.RUN, 1000, storage=roomy, leave=0.1)[1]['phase'], 'bulk')
 
     def test_the_general_run_never_rests_unless_the_config_says_so(self):
         """On a laptop the general run is the home's only backup (30 Dec 2026: a fixed 10% would have ended one)."""
@@ -1345,6 +1354,11 @@ class TickSecurity(unittest.TestCase):
                     patch.object(M, "container", return_value=container or (True, spec)), \
                     patch.object(M, "run", side_effect=run or (lambda *a, **k: (0, "", ""))):
                 return M.tick(base)
+
+    def test_no_answer_about_space_keeps_the_last_known_figure(self):
+        known = {"used_gb": 8979.47, "total_gb": 10000.0}
+        status = self.run_tick(cfg(), {"login_backup_at": self.NOW, "storage": known}, [])   # storage() gives None here
+        self.assertEqual(status["storage"], known)
 
     def test_a_missing_source_is_named_and_left_out(self):
         sources = [{"name": "Gone", "path": "/no/such", "masks": [], "waiting": None, "missing": True},

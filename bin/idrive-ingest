@@ -908,7 +908,7 @@ def tick(cfg, dry=False, *, publish=True):
         "spec": have_spec,
         "mounted": mounted,
         "sources": [{k: s[k] for k in ("name", "masks", "waiting", "missing")} for s in sources],
-        "storage": storage(cfg) if is_running else previous.get("storage"),
+        "storage": (storage(cfg) if is_running else None) or previous.get("storage"),   # no answer: the last known
         "coverage": audit,
         "every_h": cfg["every_h"],
         "count_from": cfg.get("count_from") or None,
@@ -1452,9 +1452,12 @@ def cycle(cfg, dry=False):
     # Off unless the config sets a share of the plan (0.1): where the general run is the only backup of a home, a rest
     # would end that backup. It is for a hub whose general run holds much that can be had again.
     leave = cfg.get('bulk_leaves_free') or 0
-    if leave and wanted == 'bulk' and not observed.get('running') and space.get('total_gb'):
-        left = space['total_gb'] - space['used_gb']
-        if left < leave * space['total_gb']:
+    if leave and wanted == 'bulk' and not observed.get('running'):
+        left = space['total_gb'] - space['used_gb'] if space.get('total_gb') else None
+        if left is None:                # no answer is not room (31 Dec 2026)
+            wanted = next_cfg = None
+            notes.append("the general run waits: IDrive did not say how much room is left")
+        elif left < leave * space['total_gb']:
             wanted = next_cfg = None    # rest: the batches go on when they are due
             notes.append(f"the general run waits: IDrive has {left:.0f} GB free, under the {leave:.0%} kept "
                          "for the batches; leave replaceable folders out of it, or make room")
