@@ -1246,6 +1246,20 @@ class CoverageCredit(unittest.TestCase):
         self.assertFalse(M.wide_gap(0, 5))
         self.assertFalse(M.wide_gap(100, None))
 
+    def test_a_folder_that_shrinks_by_design_is_credited_when_every_file_on_disk_was_considered(self):
+        # 31 Dec 2026: macOS had cleared all but 85 of 532 Photos originals from a laptop; the run held all 85.
+        start = {'at': 100, 'sources': ['H/o'], 'source_paths': {'H/o': {'path': '/h/lib/originals', 'masks': []}}}
+        good = {'epoch': 110, 'status': 'Success', 'failed': 0, 'considered': 85}
+        def look(on_disk, shrink, considered=85):
+            audit = {'counted_for': 110, 'files_on_disk': on_disk}
+            return M.coverage_problems(audit, dict(good, considered=considered), start, {'H/o': 532}, shrink)
+        self.assertEqual(look(85, ['/h/lib/originals/']), ([], []))
+        self.assertEqual(look(85, [])[1], ['H/o'])
+        self.assertEqual(look(85, ['/h/lib'])[1], ['H/o'])          # named exactly, or the rule stands
+        self.assertEqual(look(90, ['/h/lib/originals'])[1], ['H/o'])
+        self.assertEqual(look(None, ['/h/lib/originals'])[1], ['H/o'])
+        self.assertEqual(look(0, ['/h/lib/originals'], 0)[1], ['H/o'])
+
     def test_considered_fell_is_more_than_thirty_percent(self):
         self.assertFalse(M.considered_fell(1000, 700))
         self.assertTrue(M.considered_fell(1000, 699))

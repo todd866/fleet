@@ -323,13 +323,15 @@ def source_baseline(previous):
     return out
 
 
-def coverage_problems(audit, success, last_start, baseline):
+def coverage_problems(audit, success, last_start, baseline, may_shrink=()):
     """Problems for which this success must not credit its sources, and those source names.
 
     The gap is files under /backup the client did not consider. It is too wide past
     max(1000, 1% of considered). A source is also named when this run considered more
-    than 30% fewer files than the previous successful run that included it.
+    than 30% fewer files than the previous successful run that included it, unless its folder is in
+    `may_shrink` (macOS clears the Photos originals it has in iCloud) and every file on disk was considered.
     """
+    shrinks = {expand(p).rstrip('/') for p in may_shrink or ()}
     problems, blocked = [], []
     if not success:
         return problems, blocked
@@ -346,6 +348,10 @@ def coverage_problems(audit, success, last_start, baseline):
         blocked.extend(sources)
     for name in sources:
         prev = (baseline or {}).get(name)
+        path = (((last_start or {}).get("source_paths") or {}).get(name) or {}).get("path") or ""
+        if (path.rstrip('/') in shrinks and _count(audit.get("counted_for")) == _count(success.get("epoch"))
+                and _count(audit.get("files_on_disk")) == _count(considered) != 0):
+            continue
         if considered_fell(prev, considered):
             problems.append(f"{name}: considered fell from {_count(prev)} to {_count(considered)}")
             if name not in blocked:
@@ -891,7 +897,7 @@ def tick(cfg, dry=False, *, publish=True):
     # failed==0 alone must not credit a source. The previous considered count lives in the
     # coverage audit (`source_considered`), or on the last credited success in status.
     baseline = source_baseline(previous)
-    gap_problems, blocked = coverage_problems(audit, success, credit_start, baseline)
+    gap_problems, blocked = coverage_problems(audit, success, credit_start, baseline, cfg.get('may_shrink'))
     if is_running and not running and success and not dry and audit.get("counted_for") != success["epoch"]:
         problems.append("source file count failed; no new backup credit")
         blocked = list((credit_start or {}).get("sources") or [])

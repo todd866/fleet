@@ -211,6 +211,10 @@ names every failed file and each matches a regular expression in `accept_failed`
 `/Icon\r$` for Finder's custom-icon files). The receipt then lists those files as
 `accepted_failures`. With no `accept_failed`, a `Success*` run is never a success.
 
+A run that considered more than 30% fewer files than the one before it earns no credit: a source has usually gone
+missing. `may_shrink` names the folders (exactly, no patterns) where a drop is normal, such as the originals in a Photos
+library that macOS clears once iCloud has them; there a run is credited when it considered every file on disk.
+
 One lock serializes ticks; phase state is persisted before changing mounts so restart resumes
 the same plan. Priority runs complete before bulk resumes. Existing uploaded paths remain in
 the account, and completed files are available to the client's incremental backup logic.
