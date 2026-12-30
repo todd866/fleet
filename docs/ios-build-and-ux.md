@@ -20,6 +20,11 @@ parallel xcodebuilds). `xcodebuild` and `swift` on PATH are `bin/heavy-shim`: a 
 style calls never queue. Do not call `/usr/bin/xcodebuild` by absolute path to skip the queue; a long wait in
 `heavy-slot status` means the Mac is busy, so offload (`offload-target`) or wait.
 
+Keep the iOS simulator runtime that matches the installed Xcode. On 8 Nov 2026 iOS 27.0 was removed as superseded
+by 27.1, but 27.1 supports only the iPhone Duo, so every other iPhone test was impossible until 27.3 was downloaded
+on 30 Dec (64 device types). Before removing a runtime, count what the remaining one supports:
+`xcrun simctl list runtimes -j` and read `supportedDeviceTypes`.
+
 ## Phone UX acceptance
 
 Pick the action someone opens this app to finish. Start from a realistic fixture, use the visible controls, and assert the specific result. For a reply, assert the expected thread and exactly one stored message. For a saved track, relaunch with the server unavailable and check the selected recording plays from the local file with silent audio QA. For typing, assert the expected text including spacing. Keep account changes, personal media and real outgoing messages out of these fixtures.
