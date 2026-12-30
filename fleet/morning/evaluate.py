@@ -1803,6 +1803,10 @@ def _idrive_ingest(name, status, cfg, now):
     storage = status.get("storage") or {}
     used = (f"; IDrive {_num(storage['used_gb'])} of {_num(storage['total_gb'])} GB"
             if storage.get("used_gb") is not None and storage.get("total_gb") else "")
+    copied = status.get("login_backup_at")       # the client's own login and history, copied out of its VM once a day
+    stale_login = bool(copied) and now - int(copied) > 3 * 86400
+    if stale_login:
+        used += f"; the client's login was last copied {_hours((now - int(copied)) / 3600)} ago"
     checked = status.get("checked_at")
     # A laptop runs only in its night window and stops the VM in between; `window_hold` says so.
     quiet_h = 26 if status.get("window_hold") and status.get("host_vm") == "Stopped" else 2
@@ -1851,6 +1855,8 @@ def _idrive_ingest(name, status, cfg, now):
     if gaps:
         status_word = _worse(status_word, "warn")
         detail += "; " + "; ".join(gaps)
+    if stale_login:
+        status_word = _worse(status_word, "warn")
     if success.get("failed"):
         status_word = _worse(status_word, "warn")
         detail += f"; {_num(success['failed'])} failed"

@@ -203,35 +203,54 @@ def source_find(cfg):
     return f"find /backup {prune}-type f -print0"
 
 
-def count_source_files(cfg):
-    """Count regular files on the mounted scope, pruning literal client exclusions."""
+def listing(cfg, seconds):
+    """A script for the container that lists the mounted scope's files, or None. In a drive in use, a folder inside a
+    source can go while it is being listed; find then ends with 1, though nothing is missing from the list. Its number
+    of complaints of any other kind (a source that is not there, a folder it may not open, a read error) goes to stderr
+    with the first of them; none is a success. What cannot be read back or counted is a complaint."""
     find = source_find(cfg)
     if not find:
         return None
-    cmd = f"timeout {COUNT_FOR_S} {find} | LC_ALL=C tr -cd '\\000' | wc -c"
-    rc, out, _err = exec_(cfg, "bash -o pipefail -c " + shlex.quote(cmd), COUNT_FOR_S + 60)
+    gone = """"^find: '/backup/[^/]*/.*': No such file or directory$\""""
+    return (f'{{ e=$(LC_ALL=C timeout {seconds} {find} 2>&1 1>&3); rc=$?; }} 3>&1; if [ $rc = 1 ] && [ -n "$e" ]; then '
+            f'n=$(printf "%s\\n" "$e" | grep -cv {gone}); if [ "$n" = 0 ]; then rc=0; else echo "${{n:-1}}" >&2; '
+            f'printf "%s\\n" "$e" | grep -v {gone} | head -n 20 >&2; fi; fi; exit $rc')
+
+
+def count_source_files(cfg):
+    """Count regular files on the mounted scope, pruning literal client exclusions. Any complaint is no answer: this
+    count alone proves a folder, and one that changes while it is counted is not proven."""
+    find = source_find(cfg)
+    if not find:
+        return None
+    rc, out, err = exec_(cfg, "bash -o pipefail -c " + shlex.quote(f"timeout {COUNT_FOR_S} {find} | LC_ALL=C tr -cd '\\000' | wc -c"),
+                         COUNT_FOR_S + 60)
+    if rc != 0:
+        print(f"file count ended with {rc}: {err.strip()[:500]}", file=sys.stderr)
     return int(out) if rc == 0 and out.strip().isdigit() else None
 
 
 def compare_with_index(cfg, since):
     """Every file on the mounted scope against the client's own index (idrive-ingest/compare-index.py): its counts,
     {'slow': True} when the drive could not be listed in COMPARE_FOR_S, {'many': True} when far too many files are not
-    held, or None for any fault."""
-    find = source_find(cfg)
+    held, {'fault': why} for any fault, or None without a script to run."""
     script = pathlib.Path(__file__).resolve().parent.parent / "idrive-ingest/compare-index.py"
-    if not find or not script.is_file():
+    listed = listing(cfg, COMPARE_FOR_S)
+    if not listed or not script.is_file():
         return None
     with script.open("rb") as source:
-        rc, out, _err = run(cfg, ["limactl", "shell", "--workdir", "/", cfg["vm"], "--", "python3", "-B", "-", NAME,
-                                  str(int(since)), str(COMPARE_FOR_S), find], timeout=COMPARE_FOR_S + 1800, stdin=source)
+        rc, out, err = run(cfg, ["limactl", "shell", "--workdir", "/", cfg["vm"], "--", "python3", "-B", "-", NAME,
+                                 str(int(since)), listed], timeout=COMPARE_FOR_S + 1800, stdin=source)
     try:
         found = json.loads(out) if rc == 0 else None
     except ValueError:
-        return None
-    keys = ("files", "held", "newer", "gone", "older")
+        found = None
     if found in ({"slow": True}, {"many": True}):
         return found
-    return found if isinstance(found, dict) and all(type(found.get(k)) is int for k in keys) else None
+    keys = ("files", "held", "newer", "gone", "older", "unlisted")
+    if isinstance(found, dict) and all(type(found.get(k)) is int for k in keys):
+        return found
+    return {"fault": ((err or out).strip().splitlines() or [f"ended with {rc}"])[-1][:300]}
 
 
 def without_accepted(compared, failures):
@@ -861,9 +880,14 @@ def tick(cfg, dry=False, *, publish=True):
                                       "DefaultBackupSet/PROGRESS_DETAILS_*; do cat \"$f\"; echo; echo ==; done 2>/dev/null")
         progress.update(parse_workers(details) or {})
         progress = progress or None
-    if is_running and not dry and now - int(previous.get("login_backup_at") or 0) > 86400:
-        save_login(cfg)
-        previous["login_backup_at"] = now
+    made = STATE / "login-backup.tar"
+    made = int(made.stat().st_mtime) if made.exists() else 0
+    # 20 h, not 24: a client that runs only some hours a day would slip past its window otherwise. A copy that failed
+    # is tried again after 3 h; until then its reason stands in the notes.
+    if is_running and not dry and now - made > 20 * 3600 and now - int(previous.get("login_backup_tried") or 0) > 3 * 3600:
+        previous["login_backup_tried"] = now
+        previous["login_backup_failed"] = save_login(cfg)
+        made = made if previous["login_backup_failed"] else now
     status = {
         "checked_at": now,
         "host_vm": "Running" if vm_ok else "down",
@@ -884,7 +908,9 @@ def tick(cfg, dry=False, *, publish=True):
         "coverage": audit,
         "every_h": cfg["every_h"],
         "count_from": cfg.get("count_from") or None,
-        "login_backup_at": previous.get("login_backup_at"),
+        "login_backup_at": made or None,
+        "login_backup_tried": previous.get("login_backup_tried"),
+        "login_backup_failed": previous.get("login_backup_failed"),
         "actions": actions,
         "problems": problems,
         "unmountable_masks": unmountable,
@@ -899,18 +925,24 @@ def tick(cfg, dry=False, *, publish=True):
 
 
 def save_login(cfg):
-    """The client's config (login, history) as a tar beside status.json, mode 600."""
+    """The client's config (login, history) as a tar beside status.json, mode 600. Returns why it failed, or ''."""
     target = STATE / "login-backup.tar"
     tmp = target.with_suffix(".tar.tmp")
     try:
         with open(tmp, "wb") as handle:
             os.chmod(tmp, 0o600)
             done = subprocess.run(["docker", "cp", f"{NAME}:{CLIENT}/idriveIt", "-"], stdout=handle,
-                                  stderr=subprocess.DEVNULL, timeout=600, env=env_for(cfg))
+                                  stderr=subprocess.PIPE, timeout=600, env=env_for(cfg))
         if done.returncode == 0 and tmp.stat().st_size > 0:
             os.replace(tmp, target)
-    except (OSError, subprocess.TimeoutExpired):
-        pass
+            return ""
+        wrong = done.stderr.decode(errors="replace").strip()[-200:] or f"docker cp ended with {done.returncode}"
+    except subprocess.TimeoutExpired:
+        wrong = "it was not done in 10 minutes"
+    except OSError as err:
+        wrong = str(err)
+    tmp.unlink(missing_ok=True)
+    return wrong
 
 
 def import_login(cfg, folder):
@@ -1134,19 +1166,21 @@ def whole_pass(cfg, start, last, count, compared, slow, took, now):
     key and no `gap`, and it is not a receipt, so `held` and the delete check (proof.py) do not see it. A folder that
     must be proven asks for its own scope. `compared` (compare-index.py) says why files are not held: `older` ones
     were there before the run and should have been sent. A drive too slow to list has None for its count; one that
-    could not be counted for another reason has no pass."""
+    could not be counted for another reason has no pass. `failures` names every file IDrive refused, for whoever has to
+    find it elsewhere."""
     paths = [r['path'] for r in (start.get('source_paths') or {}).values()]
     considered, sent, present, failed = (_count(last.get(k)) for k in ('considered', 'backed_up', 'present', 'failed'))
     if (count is None and not slow or not whole_sources(cfg, paths) or took < LONG_RUN_S or last.get('status') not in ('Success', 'Success*')
             or not considered or None in (sent, present, failed) or sent + present + failed != considered
             or failed > considered * 0.01):
         return None
-    explained = compared is not None and compared['older'] == 0
-    if count is not None and not explained and abs(count - considered) > considered * 0.01:
+    explained = compared is not None and not compared['older'] and not compared['unlisted']
+    # Files that came are explained by their dates. Many fewer than IDrive saw can also be a drive that dropped out.
+    if count is not None and (count < considered * 0.99 or not explained and count > considered * 1.01):
         return None
     return {'completed_at': now, 'start': start, 'paths': paths, 'epoch': last['epoch'], 'files_on_disk': count,
             'considered': considered, 'difference': None if count is None else count - considered, 'failed': failed,
-            'compared': compared}
+            'failures': (last.get('failures') or []) + (last.get('accepted_failures') or []), 'compared': compared}
 
 
 def cycle_choice(cfg, ledger, now):
@@ -1324,14 +1358,14 @@ def cycle(cfg, dry=False):
             known['faults'] = 3
             notes.append(f'{phase}: far too many files on it are not in IDrive after its run')
             return None
-        if found:
+        if fault := (found or {}).get('fault'):
+            notes.append(f"{phase}: the client's index could not be compared, so its files were only counted ({fault})")
+        elif found:
             compared = without_accepted(found, success.get('accepted_failures'))
         n = compared['files'] if compared else count_source_files(phase_cfg)
-        if whole and not found:
-            notes.append(f"{phase}: the client's index could not be compared, so its files were only counted")
         if n is None:
             known['faults'] = int(known.get('faults') or 0) + 1
-        elif n != last.get('considered') or compared and compared['older']:
+        elif n != last.get('considered') or compared and (compared['older'] or compared['unlisted']):
             known.update(files=n, compared=compared)
         return n
     def full_pass(count, slow=False):
@@ -1351,7 +1385,7 @@ def cycle(cfg, dry=False):
         accounted = (success.get('backed_up', -1) + success.get('present', -1)
                      + len(success.get('accepted_failures') or []))
         # Equal totals can hide a file that was missed behind one that came. The index cannot: every file is held.
-        all_held = not compared or compared['held'] + compared['accepted'] == compared['files']
+        all_held = not compared or not compared['unlisted'] and compared['held'] + compared['accepted'] == compared['files']
         if count is not None and count == success.get('considered') == accounted and all_held and not observed.get('problems'):
             audit['gap'] = 0
             ledger.setdefault('receipts', {})[phase] = {
@@ -1366,6 +1400,9 @@ def cycle(cfg, dry=False):
         passed = full_pass(count, slow)
     if passed:
         ledger.setdefault('passes', {})[phase] = passed
+    if shut := (compared or {}).get('unlisted'):
+        notes.append(f"{phase}: {shut} folders could not be listed, so nobody knows whether IDrive has them "
+                     f"({'; '.join(compared.get('unlisted_folders', [])[:3])})")
     if missed := (compared or {}).get('older'):
         notes.append(f"{phase}: IDrive does not hold {missed} files that were there before its run")
     # A priority run that ended without a receipt (failed, cancelled, or files IDrive would not take)
@@ -1449,6 +1486,10 @@ def cycle(cfg, dry=False):
     status.setdefault('problems', []).extend(cycle_problems)
     status['cycle'] = {'phase': wanted, 'receipts': ledger.get('receipts', {})}
     status['scope_receipts'] = list(ledger.get('receipts', {}).values())
+    if status.get('login_backup_failed'):
+        last = status.get('login_backup_at')
+        notes.append(f"the daily copy of the client's login failed ({status['login_backup_failed']}); the last good one is "
+                     + (time.strftime('of %d %b %Y', time.gmtime(last)) if last else 'missing'))
     status['notes'] = notes
     status['passes'] = list(ledger.get('passes', {}).values())   # finished runs over whole sources, not exact: no proof
     status['configured_sources'] = plan(cfg, busy=busy(cfg))

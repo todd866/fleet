@@ -82,6 +82,35 @@ class SourceCount(unittest.TestCase):
         with patch.object(M, 'exec_', side_effect=execute):
             self.assertIsNone(M.count_source_files({}))
 
+    def test_what_find_complains_about(self):
+        """GNU find's own words, from a stand-in. 30 Dec 2026 (found by the drives agent): one folder that vanished
+        during the listing ended it with 1, so a drive in use could never be counted."""
+        import subprocess, tempfile
+        absent, shut = 'No such file or directory', 'Permission denied'
+        with tempfile.TemporaryDirectory() as tmp:
+            Path(tmp, 'timeout').write_text('#!/bin/sh\nshift\nexec "$@"\n'); Path(tmp, 'timeout').chmod(0o755)
+            def ran(complaints, rc=1, script=None, shell='sh'):
+                lines = '\n'.join(f"find: '{p}': {why}" for p, why in complaints)
+                Path(tmp, 'find').write_text(f"#!/bin/sh\nprintf 'a\\0b\\0'\ncat >&2 <<'END'\n{lines}\nEND\nexit {rc}\n")
+                Path(tmp, 'find').chmod(0o755)
+                done = subprocess.run([shell, '-c', script or M.listing({}, 60)], text=True, capture_output=True, env={'PATH': f'{tmp}:/usr/bin:/bin'})
+                return done.returncode, done.stdout, done.stderr
+            vanished = [('/backup/H/was here', absent), ("/backup/H/it's gone/x", absent)]
+            for shell in ('sh', 'bash'):
+                self.assertEqual(ran(vanished, shell=shell), (0, 'a\0b\0', ''))
+                rc, out, said = ran(vanished + [('/backup/H/private', shut)], shell=shell)
+                self.assertEqual((rc, out, said.splitlines()), (1, 'a\0b\0', ['1', "find: '/backup/H/private': Permission denied"]))
+            for top in ('/backup', '/backup/H'):             # the drive itself is not there: that is not an empty drive
+                self.assertEqual(ran([(top, absent)])[0], 1)
+            self.assertEqual(ran(vanished, rc=124)[0], 124)
+            self.assertEqual(ran([], rc=2)[0], 2)
+            broken = Path(tmp, 'grep'); broken.write_text('#!/bin/sh\nexit 2\n'); broken.chmod(0o755)
+            self.assertEqual(ran(vanished)[0::2], (1, '1\n'))     # what cannot be counted is a complaint
+            broken.unlink()
+            with mock.patch.object(M, 'exec_', side_effect=lambda c, script, timeout: ran(vanished, script=script, shell='bash')), \
+                    mock.patch.object(M.sys, 'stderr'):
+                self.assertIsNone(M.count_source_files({}))       # the count that proves a folder takes no excuse
+
     def test_bad_exclusions_never_reduce_the_expected_count(self):
         from unittest.mock import patch
         with patch.object(M, 'exec_') as execute:
@@ -830,6 +859,7 @@ class CompareIndex(unittest.TestCase):
             docker.write_text(f"""#!/bin/bash
 case "$*" in
   "volume inspect"*) echo {base};;
+  *pkill*) echo stopped >> {self.tmp}/stopped;;
   *"sh -c LIST"*) {listing};;
   *"xargs -0 stat"*) cat >/dev/null; {dates};;
   *"xargs -0 sh -c"*) cat >/dev/null; {gone};;
@@ -837,7 +867,7 @@ esac
 """)
             docker.chmod(0o755); out = io.StringIO()
             with mock.patch.dict(os.environ, {'PATH': f"{self.tmp}:{os.environ['PATH']}"}), contextlib.redirect_stdout(out):
-                self.C.main('box', '100', '60', 'LIST')
+                self.C.main('box', '100', 'LIST')
             return json.loads(out.getvalue())
         both = r"printf '/backup/H/a\0/backup/H/b\0'"
         self.assertEqual(run(both, r"printf '150 /backup/H/b\0'", 'exit 9')['newer'], 1)
@@ -850,8 +880,12 @@ esac
                 run(listing, dates, 'true')
         with self.assertRaisesRegex(ValueError, 'index changed'):
             run(both, r"printf '150 /backup/H/b\0'; touch -t 203001010000 " + f"'{place}/cdp.ibenc_2.0'", 'true')
+        shut = run(both + "; printf '2\nfind: one\nfind: two\n' >&2; exit 1", r"printf '150 /backup/H/b\0'", 'true')
+        self.assertEqual((shut['unlisted'], shut['unlisted_folders'], shut['older']), (2, ['find: one', 'find: two'], 0))
+        (self.tmp / 'stopped').unlink()                          # the faults above ended their listing as well
         with mock.patch.object(self.C, 'TOO_MANY', 0):
             self.assertEqual(run(both, 'true', 'true'), {'many': True})
+        self.assertTrue((self.tmp / 'stopped').exists())          # the listing inside the container ends too
 
     def test_a_file_only_looked_at_is_not_held(self):
         out = self.compare(['/backup/H/a'], [], {'/backup/H/a': 5}, waiting=['/backup/H/a'])
@@ -877,14 +911,14 @@ esac
         self.assertEqual(((self.tmp / 'index').read_bytes(), sorted(p.name for p in self.tmp.iterdir())), (before, ['index']))
 
     def test_the_answer_from_the_vm_is_used_only_when_it_is_whole(self):
-        good = '{"files": 3, "held": 2, "newer": 1, "gone": 0, "older": 0, "older_files": []}'
+        good = '{"files": 3, "held": 2, "newer": 1, "gone": 0, "older": 0, "older_files": [], "unlisted": 0}'
         for answer in ('{"slow": true}', '{"many": true}'):
             with mock.patch.object(M, 'run', return_value=(0, answer, '')):
                 self.assertEqual(len(M.compare_with_index(cfg(), 100)), 1)
         for rc, out, want in ((0, good, 3), (1, good, None), (0, '', None), (0, '{"files": 3}', None)):
-            with mock.patch.object(M, 'run', return_value=(rc, out, '')) as ran:
+            with mock.patch.object(M, 'run', return_value=(rc, out, 'Traceback\nValueError: why')) as ran:
                 found = M.compare_with_index(cfg(client_excludes=['.lake/']), 100)
-            self.assertEqual(found and found['files'], want)
+            self.assertEqual((found.get('files'), found.get('fault')), (want, None if want else 'ValueError: why'))
         self.assertIn('*/.lake', ran.call_args.args[1][-1])
         self.assertIsNone(M.compare_with_index(cfg(client_excludes=['bad;']), 100))
 
@@ -921,12 +955,28 @@ class WholePass(unittest.TestCase):
     RUN = {'considered': 1000, 'backed_up': 300, 'present': 700}
 
     @staticmethod
-    def found(files, newer=0, older=0, gone=0):
-        return {'files': files, 'held': files - newer - older - gone, 'newer': newer, 'older': older, 'gone': gone, 'older_files': []}
+    def found(files, newer=0, older=0, gone=0, unlisted=0):
+        return {'unlisted': unlisted, 'files': files, 'held': files - newer - older - gone, 'newer': newer, 'older': older, 'gone': gone, 'older_files': []}
 
     def test_a_difference_the_index_explains_is_a_pass_whatever_its_size(self):
         _result, ledger = self.run_cycle(self.RUN, 0, compared=self.found(1400, newer=400))
         self.assertEqual((ledger['passes']['home']['difference'], ledger['passes']['home']['compared']['older']), (400, 0))
+
+    def test_a_folder_that_cannot_be_listed_is_named_and_does_not_hold_the_queue(self):
+        shut = dict(self.found(1000, unlisted=1), unlisted_folders=["find: '/backup/H/private': Permission denied"])
+        result, ledger = self.run_cycle(self.RUN, 0, compared=shut)
+        self.assertEqual((ledger['receipts'], ledger['passes']['home']['compared']['unlisted']), ({}, 1))
+        self.assertIn('/backup/H/private', result['notes'][0])
+        self.assertNotIn('passes', self.run_cycle(self.RUN, 0, compared=self.found(1400, newer=400, unlisted=1))[1])
+
+    def test_a_drive_that_dropped_out_half_way_is_no_pass(self):
+        self.assertNotIn('passes', self.run_cycle(self.RUN, 0, compared=self.found(400))[1])
+
+    def test_a_pass_names_the_files_that_failed(self):
+        failed = [{'path': '/backup/A/bad', 'reason': 'name too long'}]
+        run = {'status': 'Success*', 'considered': 1000, 'backed_up': 300, 'present': 699, 'failed': 1, 'failures': failed}
+        _result, ledger = self.run_cycle(run, 1003)
+        self.assertEqual((ledger['passes']['home']['failed'], ledger['passes']['home']['failures']), (1, failed))
 
     def test_equal_totals_that_hide_a_missed_file_earn_no_receipt(self):
         result, ledger = self.run_cycle(self.RUN, 0, compared=self.found(1000, newer=1, older=1))
@@ -1294,6 +1344,29 @@ class TickSecurity(unittest.TestCase):
         self.assertTrue(any("Gone" in p and "unopenable" in p for p in status["problems"]))
         self.assertFalse(any("Later" in p for p in status["problems"]))
         self.assertNotIn("Gone", status.get("mounted") or [])
+
+    def test_a_login_copy_that_fails_is_not_recorded_as_made(self):
+        """30 Dec 2026: a night's copy came out empty, and status.json gave its hour as the last copy."""
+        import subprocess, tempfile
+        sources = [{"name": "A", "path": "/data/a", "masks": [], "waiting": None, "missing": False}]
+        tried = mock.Mock(return_value="No space left")
+        with mock.patch.object(M, "save_login", tried):
+            status = self.run_tick(cfg(), {"login_backup_at": self.NOW}, sources)     # no file: the old record is not believed
+            self.assertEqual((status["login_backup_at"], status["login_backup_failed"]), (None, "No space left"))
+            self.run_tick(cfg(), {"login_backup_tried": self.NOW - 3600}, sources)
+            self.assertEqual(tried.call_count, 1)                                     # not at every tick: it can take minutes
+            tried.return_value = ""
+            status = self.run_tick(cfg(), {"login_backup_tried": self.NOW - 4 * 3600, "login_backup_failed": "No space left"}, sources)
+            self.assertEqual((status["login_backup_at"], status["login_backup_failed"]), (self.NOW, ""))
+        done = lambda rc, out, err: lambda *a, stdout, **k: stdout.write(out) and None or subprocess.CompletedProcess(a, rc, None, err)
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(M, "STATE", Path(tmp)), mock.patch.object(M, "env_for", return_value={}):
+            for rc, out, err, want in ((0, b"tar", b"", ""), (1, b"ta", b"container not running", "container not running"),
+                                       (0, b"", b"", "docker cp ended with 0")):
+                with mock.patch.object(M.subprocess, "run", side_effect=done(rc, out, err)):
+                    self.assertEqual(M.save_login({}), want)
+            with mock.patch.object(M.subprocess, "run", side_effect=subprocess.TimeoutExpired("docker", 600)):
+                self.assertIn("10 minutes", M.save_login({}))
+            self.assertEqual([(p.name, p.read_bytes()) for p in Path(tmp).iterdir()], [("login-backup.tar", b"tar")])   # the good one stays
 
     def test_partial_count_cannot_credit_success(self):
         sources = [{"name": "A", "path": "/data/a", "masks": [], "waiting": None, "missing": False}]

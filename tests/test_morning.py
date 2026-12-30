@@ -146,6 +146,8 @@ class Thresholds(unittest.TestCase):
         self.assertEqual(self.status(ingest(checked_at=NOW_S - 17 * HOUR, last_success_epoch=NOW_S - 80 * HOUR, **held), key), "fail")
         self.assertEqual(self.status(ingest(checked_at=NOW_S - 3 * HOUR, **dict(held, host_vm="Running")), key), "fail")
         self.assertEqual(self.status(ingest(last_success={"considered": 1000, "failed": 4}), key), "warn")
+        self.assertEqual(self.status(ingest(login_backup_at=NOW_S - 30 * HOUR), key), "pass")
+        self.assertEqual(self.status(ingest(login_backup_at=NOW_S - 80 * HOUR), key), "warn")    # its login copy keeps failing
         seeding = dict(last_success_epoch=None, last_success=None, running=True, started_at=NOW_S - 30 * HOUR,
                        progress={"scanned": 5000})
         self.assertEqual(self.status(ingest(**seeding), key), "warn")

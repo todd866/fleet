@@ -1,13 +1,14 @@
 #!/usr/bin/env python3
 """Runs inside the backup VM after a run has ended: does IDrive hold every file on disk that was there when it began?
 
-  python3 - CONTAINER SINCE SECONDS FIND_COMMAND < compare-index.py      prints one JSON line
+  python3 - CONTAINER SINCE LISTING < compare-index.py      prints one JSON line
 
 The client keeps an index of what it looked at (cdp.ibenc_2.0, SQLite): ibfolder holds full folder names and ibfile the
-names in each, both in single quotes; BACKUP_STATUS is 1 for a file IDrive holds. Every path FIND_COMMAND prints in the
+names in each, both in single quotes; BACKUP_STATUS is 1 for a file IDrive holds. Every path LISTING prints in the
 container is looked up there. A file that is not held is `newer` when it was created or changed after SINCE, `gone` when
 it is seen to have left the disk meanwhile, and `older` otherwise: a file the run should have sent and did not. A listing
-that reaches SECONDS answers {"slow": true}, more than TOO_MANY files not held {"many": true}; every other fault is an error and no answer. The index is only read, and
+that reaches its own time limit (124) answers {"slow": true}, more than TOO_MANY files not held {"many": true}. Folders
+it could not open (1, named on its stderr) are counted as `unlisted`: nobody knows what is in them. Every other fault is an error and no answer. The index is only read, and
 nothing here writes to the backup set."""
 import collections
 import glob
@@ -23,6 +24,10 @@ DATES_FOR_S = '1800'
 
 
 class TooMany(Exception):
+    pass
+
+
+class CutOff(ValueError):
     pass
 
 
@@ -61,7 +66,7 @@ def paths(stream):
         *full, rest = (rest + block).split(b'\0')
         yield from full
     if rest:
-        raise ValueError('the listing was cut off')
+        raise CutOff('the listing was cut off')
 
 
 def compare(listing, held, changed, since):
@@ -80,7 +85,7 @@ def compare(listing, held, changed, since):
             'older_files': [os.fsdecode(p) for p in older[:EXAMPLES]]}
 
 
-def main(container, since, seconds, find):
+def main(container, since, listing):
     base = subprocess.run(['docker', 'volume', 'inspect', 'idrive-config', '--format', '{{.Mountpoint}}'],
                           capture_output=True, text=True, check=True).stdout.strip()
     found = glob.glob(glob.escape(base) + '/user_profile/root/*@*/Backup/DefaultBackupSet/cdp.ibenc_2.0')
@@ -102,24 +107,29 @@ def main(container, since, seconds, find):
         return when, set(gone)
 
     before = state(found[0])
-    # The limit is inside the container: a listing cut off from here would go on reading the drive.
-    with subprocess.Popen(['docker', 'exec', container, 'timeout', seconds, 'sh', '-c', find], stdout=subprocess.PIPE) as listing:
+    with subprocess.Popen(['docker', 'exec', container, 'sh', '-c', listing], stdout=subprocess.PIPE, stderr=subprocess.PIPE) as find:
         try:
-            result = compare(paths(listing.stdout), index(found[0]), changed, int(since))
-        except TooMany:
-            listing.kill()
-            print(json.dumps({'many': True}))
-            return
-        except ValueError:
-            listing.stdout.close()
-            if listing.wait() != 124:
+            result = compare(paths(find.stdout), index(found[0]), changed, int(since))
+            complaints = os.fsdecode(find.stderr.read()).strip().splitlines()
+        except CutOff:
+            result = None
+        except BaseException as why:
+            # Ending `docker exec` leaves its command alone: the listing would go on reading the drive.
+            subprocess.run(['docker', 'exec', container, 'pkill', '-f', '^find /backup'], stderr=subprocess.DEVNULL)
+            if not isinstance(why, TooMany):
                 raise
-    if listing.returncode == 124:
+            result = {'many': True}
+    if result == {'many': True}:
+        pass
+    elif find.returncode == 124:
         result = {'slow': True}
-    elif listing.returncode:
-        raise ValueError(f'the listing ended with {listing.returncode}')
+    elif result is None or find.returncode not in (0, 1) or find.returncode == 1 and not complaints:
+        raise ValueError(f'the listing ended with {find.returncode}')
     elif state(found[0]) != before:
         raise ValueError('the index changed meanwhile')
+    else:
+        shut = complaints if find.returncode else []
+        result.update(unlisted=int(shut[0]) if shut else 0, unlisted_folders=shut[1:])
     print(json.dumps(result))
 
 
