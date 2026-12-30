@@ -46,6 +46,10 @@ the same IDrive device: two containers with one login collide.
 import argparse
 import datetime
 import hashlib
+import gzip
+import tarfile
+import tempfile
+import zlib
 import fcntl
 import copy
 import json
@@ -970,25 +974,64 @@ def tick(cfg, dry=False, *, publish=True):
     return status
 
 
+def check_login_archive(path):
+    """Read the whole gzip stream, including its CRC. Require a real payload and tar terminator."""
+    class Reader:
+        tail = b""
+        def read(self, size):
+            data = stream.read(size)
+            if data:
+                self.tail = (self.tail + data)[-1024:]
+            return data
+
+    with gzip.open(path, "rb") as stream:
+        reader = Reader()
+        with tarfile.open(fileobj=reader, mode="r|", bufsize=256 * 1024) as archive:
+            payload = False
+            for item in archive:
+                if item.isfile() and item.size > 0:
+                    payload = True
+        while reader.read(256 * 1024):
+            pass
+        return payload and reader.tail == bytes(1024)
+
+
 def save_login(cfg):
-    """The client's config (login, history) as a tar beside status.json, mode 600. Returns why it failed, or ''."""
+    """Keep the existing restore path. Both plain and gzip tar work with tar -xf FILE."""
     target = STATE / "login-backup.tar"
-    tmp = target.with_suffix(".tar.tmp")
+    tmp = None
     try:
-        with open(tmp, "wb") as handle:
-            os.chmod(tmp, 0o600)
-            done = subprocess.run(["docker", "cp", f"{NAME}:{CLIENT}/idriveIt", "-"], stdout=handle,
-                                  stderr=subprocess.PIPE, timeout=600, env=env_for(cfg))
-        if done.returncode == 0 and tmp.stat().st_size > 0:
-            os.replace(tmp, target)
-            return ""
-        wrong = done.stderr.decode(errors="replace").strip()[-200:] or f"docker cp ended with {done.returncode}"
+        with tempfile.NamedTemporaryFile(dir=STATE, prefix=".login-", delete=False) as handle:
+            tmp = pathlib.Path(handle.name)
+            # No uncompressed staging file. A short write or failed compressor must
+            # leave the previous recovery archive and its timestamp untouched.
+            with subprocess.Popen(["/usr/bin/gzip", "-1", "-c"], stdin=subprocess.PIPE,
+                                  stdout=handle, stderr=subprocess.DEVNULL) as compressor:
+                try:
+                    done = subprocess.run(["docker", "cp", f"{NAME}:{CLIENT}/idriveIt", "-"],
+                                          stdout=compressor.stdin, stderr=subprocess.PIPE,
+                                          timeout=600, env=env_for(cfg))
+                finally:
+                    compressor.stdin.close()
+                if compressor.wait() != 0:
+                    return "could not compress the recovery archive"
+            if done.returncode:
+                return done.stderr.decode(errors="replace").strip()[-200:] or f"docker cp ended with {done.returncode}"
+            os.fsync(handle.fileno())
+        if not check_login_archive(tmp):
+            return "empty or incomplete recovery archive"
+        os.replace(tmp, target)
+        tmp = None
+        return ""
     except subprocess.TimeoutExpired:
-        wrong = "it was not done in 10 minutes"
+        return "it was not done in 10 minutes"
+    except (tarfile.TarError, gzip.BadGzipFile, EOFError, zlib.error):
+        return "invalid recovery archive"
     except OSError as err:
-        wrong = str(err)
-    tmp.unlink(missing_ok=True)
-    return wrong
+        return str(err)
+    finally:
+        if tmp is not None:
+            tmp.unlink(missing_ok=True)
 
 
 def import_login(cfg, folder):

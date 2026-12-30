@@ -23,7 +23,11 @@ client backs up any path it is given and runs where it cannot touch the host.
   never runs two at once, and writes `~/.local/state/idrive-ingest/status.json`. A source marked
   `priority` that becomes available ends the running backup so the next run includes it.
 - The client's login and history live in a Docker volume in the VM; the tick saves a copy to
-  `login-backup.tar` (mode 600) once a day.
+  `login-backup.tar` (mode 600) once a day. New copies use gzip at the same path.
+  The tick checks the compressed stream and tar contents before replacing a good copy.
+  Use `tar -xf login-backup.tar` in a private empty directory for either format.
+  For a tool requiring uncompressed input, decompress a gzip copy before piping it.
+  This archive contains credentials. Keep it private and only restore with the original client stopped.
 - The fleet morning check reads `status.json` as `backup:<host>:idrive-ingest`: green while the
   last good run is under a day and a half old, amber during a first seed, red when the tick
   stops, the VM is down, or no run has succeeded for three days.

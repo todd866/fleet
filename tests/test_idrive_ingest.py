@@ -1404,15 +1404,47 @@ class TickSecurity(unittest.TestCase):
             tried.return_value = ""
             status = self.run_tick(cfg(), {"login_backup_tried": self.NOW - 4 * 3600, "login_backup_failed": "No space left"}, sources)
             self.assertEqual((status["login_backup_at"], status["login_backup_failed"]), (self.NOW, ""))
-        done = lambda rc, out, err: lambda *a, stdout, **k: stdout.write(out) and None or subprocess.CompletedProcess(a, rc, None, err)
+        import gzip, io, tarfile
+        buf = io.BytesIO()
+        data = b"synthetic backup history\n" * 50000
+        with tarfile.open(fileobj=buf, mode="w") as f:
+            item = tarfile.TarInfo("history.txt")
+            item.size = len(data)
+            f.addfile(item, io.BytesIO(data))
+        archive = buf.getvalue()
+
+        def result(rc, out, err):
+            def write(*args, stdout, **kwargs):
+                stdout.write(out)
+                return subprocess.CompletedProcess(args, rc, None, err)
+            return write
+
         with tempfile.TemporaryDirectory() as tmp, mock.patch.object(M, "STATE", Path(tmp)), mock.patch.object(M, "env_for", return_value={}):
-            for rc, out, err, want in ((0, b"tar", b"", ""), (1, b"ta", b"container not running", "container not running"),
-                                       (0, b"", b"", "docker cp ended with 0")):
-                with mock.patch.object(M.subprocess, "run", side_effect=done(rc, out, err)):
-                    self.assertEqual(M.save_login({}), want)
+            path = Path(tmp) / "login-backup.tar"
+            path.write_bytes(archive)
+            with mock.patch.object(M.subprocess, "run", side_effect=result(0, b"", b"")):
+                self.assertTrue(M.save_login({}))
+            self.assertEqual(path.read_bytes(), archive)
+            with mock.patch.object(M.subprocess, "run", side_effect=result(0, archive, b"")):
+                self.assertEqual(M.save_login({}), "")
+            good = path.read_bytes()
+            self.assertLess(len(good), len(archive))
+            self.assertEqual(gzip.decompress(good), archive)
+            self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+            self.assertEqual(subprocess.check_output(["tar", "-xOf", path, "history.txt"]), data)
+            for rc, out in [(1, archive), (0, b""), (0, b"invalid"), (0, bytes(10240)),
+                            (0, archive[:8192]), (0, archive[:512 + len(data)])]:
+                with mock.patch.object(M.subprocess, "run", side_effect=result(rc, out, b"failed")):
+                    self.assertTrue(M.save_login({}))
             with mock.patch.object(M.subprocess, "run", side_effect=subprocess.TimeoutExpired("docker", 600)):
                 self.assertIn("10 minutes", M.save_login({}))
-            self.assertEqual([(p.name, p.read_bytes()) for p in Path(tmp).iterdir()], [("login-backup.tar", b"tar")])   # the good one stays
+            with mock.patch.object(M.os, "fsync", side_effect=OSError("disk full")), \
+                 mock.patch.object(M.subprocess, "run", side_effect=result(0, archive, b"")):
+                self.assertIn("disk full", M.save_login({}))
+            self.assertEqual([(p.name, p.read_bytes()) for p in Path(tmp).iterdir()], [("login-backup.tar", good)])
+            path.write_bytes(good[:-8] + bytes(8))
+            with self.assertRaises(gzip.BadGzipFile):
+                M.check_login_archive(path)
 
     def test_partial_count_cannot_credit_success(self):
         sources = [{"name": "A", "path": "/data/a", "masks": [], "waiting": None, "missing": False}]
