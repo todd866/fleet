@@ -183,8 +183,12 @@ def unexplained_masks(cfg):
     return out
 
 
-def count_source_files(cfg):
-    """Count regular files on the mounted scope, pruning literal client exclusions."""
+COUNT_FOR_S = 2 * 3600      # a folder; the limit is inside the container, or the listing would go on after it
+COMPARE_FOR_S = 8 * 3600    # a whole drive: 548,000 folders on a slow disk (30 Dec 2026)
+
+
+def source_find(cfg):
+    """The command that lists the regular files of the mounted scope, pruning literal client exclusions, or None."""
     excludes = cfg.get("client_excludes", [])
     if not isinstance(excludes, list):
         return None
@@ -195,19 +199,53 @@ def count_source_files(cfg):
         if any(part in (".", "..") for part in entry[:-1].split("/")):
             return None
         paths.append("-path " + shlex.quote("*/" + entry[:-1]))
-    cmd = "find /backup "
-    if paths:
-        cmd += r"-type d \( " + " -o ".join(paths) + r" \) -prune -o "
-    cmd += r"-type f -print0 | LC_ALL=C tr -cd '\000' | wc -c"
-    rc, out, _err = exec_(cfg, "bash -o pipefail -c " + shlex.quote(cmd), 7200)
+    prune = r"-type d \( " + " -o ".join(paths) + r" \) -prune -o " if paths else ""
+    return f"find /backup {prune}-type f -print0"
+
+
+def count_source_files(cfg):
+    """Count regular files on the mounted scope, pruning literal client exclusions."""
+    find = source_find(cfg)
+    if not find:
+        return None
+    cmd = f"timeout {COUNT_FOR_S} {find} | LC_ALL=C tr -cd '\\000' | wc -c"
+    rc, out, _err = exec_(cfg, "bash -o pipefail -c " + shlex.quote(cmd), COUNT_FOR_S + 60)
     return int(out) if rc == 0 and out.strip().isdigit() else None
+
+
+def compare_with_index(cfg, since):
+    """Every file on the mounted scope against the client's own index (idrive-ingest/compare-index.py): its counts,
+    {'slow': True} when the drive could not be listed in COMPARE_FOR_S, {'many': True} when far too many files are not
+    held, or None for any fault."""
+    find = source_find(cfg)
+    script = pathlib.Path(__file__).resolve().parent.parent / "idrive-ingest/compare-index.py"
+    if not find or not script.is_file():
+        return None
+    with script.open("rb") as source:
+        rc, out, _err = run(cfg, ["limactl", "shell", "--workdir", "/", cfg["vm"], "--", "python3", "-B", "-", NAME,
+                                  str(int(since)), str(COMPARE_FOR_S), find], timeout=COMPARE_FOR_S + 1800, stdin=source)
+    try:
+        found = json.loads(out) if rc == 0 else None
+    except ValueError:
+        return None
+    keys = ("files", "held", "newer", "gone", "older")
+    if found in ({"slow": True}, {"many": True}):
+        return found
+    return found if isinstance(found, dict) and all(type(found.get(k)) is int for k in keys) else None
+
+
+def without_accepted(compared, failures):
+    """Files IDrive cannot store and the config accepts (accept_failed) are not files the run missed."""
+    accepted = {f.get('path') for f in failures or []} & set(compared.get('older_files') or [])
+    return dict(compared, older=compared['older'] - len(accepted), accepted=len(accepted),
+                older_files=[p for p in compared.get('older_files') or [] if p not in accepted])
 
 
 def count_gap(on_disk, considered):
     """Share of files under /backup that the last successful run did not consider."""
     if not on_disk or considered is None:
         return None
-    return round((on_disk - considered) / on_disk, 4)
+    return (on_disk - considered) / on_disk      # not rounded: 80 files of 1.7 million are a gap
 
 
 def _count(value):
@@ -1081,6 +1119,36 @@ def stop_frozen(cfg):
     return 0 if stopped else 1
 
 
+LONG_RUN_S = 2 * 3600    # a shorter run that does not count exactly is simply run again
+
+
+def whole_sources(cfg, paths):
+    """True when every path is the top of a configured source: a whole drive or home, in use while it is sent."""
+    roots = {expand(s['path']).rstrip('/') for s in cfg.get('sources') or []}
+    return bool(paths) and {expand(p).rstrip('/') for p in paths} <= roots
+
+
+def whole_pass(cfg, start, last, count, compared, slow, took, now):
+    """A finished run over whole sources that cannot have an exact count, or None. Files come and go during a run of
+    many hours, and scanning it again does not help. This record moves the queue on and nothing else: it has its own
+    key and no `gap`, and it is not a receipt, so `held` and the delete check (proof.py) do not see it. A folder that
+    must be proven asks for its own scope. `compared` (compare-index.py) says why files are not held: `older` ones
+    were there before the run and should have been sent. A drive too slow to list has None for its count; one that
+    could not be counted for another reason has no pass."""
+    paths = [r['path'] for r in (start.get('source_paths') or {}).values()]
+    considered, sent, present, failed = (_count(last.get(k)) for k in ('considered', 'backed_up', 'present', 'failed'))
+    if (count is None and not slow or not whole_sources(cfg, paths) or took < LONG_RUN_S or last.get('status') not in ('Success', 'Success*')
+            or not considered or None in (sent, present, failed) or sent + present + failed != considered
+            or failed > considered * 0.01):
+        return None
+    explained = compared is not None and compared['older'] == 0
+    if count is not None and not explained and abs(count - considered) > considered * 0.01:
+        return None
+    return {'completed_at': now, 'start': start, 'paths': paths, 'epoch': last['epoch'], 'files_on_disk': count,
+            'considered': considered, 'difference': None if count is None else count - considered, 'failed': failed,
+            'compared': compared}
+
+
 def cycle_choice(cfg, ledger, now):
     """The next scope. One on a drive that did not answer waits (a privacy dialog held the USB drives on 22 Dec 2026
     while the Mac's own disk was fine). With nothing else left the answer is None, rest: every try leaves one more
@@ -1091,11 +1159,36 @@ def cycle_choice(cfg, ledger, now):
 
 
 def choose_scope(cfg, ledger, now, stuck=frozenset()):
+    def finished(name, paths):
+        """The newest receipt, or pass over whole sources, that covered exactly these paths."""
+        rows = [r for r in (ledger.get(kind, {}).get(name) for kind in ('receipts', 'passes'))
+                if r and r.get('completed_at') and sorted(r.get('paths') or []) == paths]
+        return max(rows, key=lambda r: int(r['completed_at']), default={})
+
+    def scope_name(path):
+        return 'verified-offload-' + hashlib.sha256(path.encode()).hexdigest()[:16]
+
+    def sent(path, stamp):
+        """This request has been answered by a run of its own."""
+        return int((finished(scope_name(path), [path]).get('start') or {}).get('at') or 0) >= int(stamp)
+
+    def requested_scope(path, stamp):
+        """(name, config) when this verified folder still needs its own run, else None."""
+        if int(stamp) <= 0 or int(stamp) > now + 120 or drive_of(path) in stuck:
+            return None
+        name = scope_name(path)
+        if set_aside(ledger, name, int(stamp), now) or sent(path, stamp):
+            return None
+        scoped = priority_config(cfg, {'paths': [path]})
+        scoped['every_h'] = 0
+        return name, scoped
+
     # New verified folders get their own completion receipt, rather than waiting
     # for an entire archive drive to finish. Exact configured batches keep their
     # existing order and names, including an already-running phase.
+    batches = cfg.get('priority_batches', [])
+    asked = []
     if cfg.get('scope_verified_requests'):
-        batches = cfg.get('priority_batches', [])
         roots = request_roots(cfg)
         exact = {expand(b['paths'][0]).rstrip('/') for b in batches if len(b['paths']) == 1}
         # Oldest verification first, except that `request_order` (path prefixes) goes ahead of it:
@@ -1105,38 +1198,28 @@ def choose_scope(cfg, ledger, now, stuck=frozenset()):
             path, stamp = item
             hits = [i for i, p in enumerate(order) if path == p or path.startswith(p + '/')]
             return (hits[0] if hits else len(order), int(stamp))
-        for path, stamp in sorted(cfg.get('_priority_requests', {}).items(), key=rank):
-            if path in exact or not any(path == root or path.startswith(root + '/') for root in roots):
-                continue
-            if int(stamp) <= 0 or int(stamp) > now + 120:
-                continue
-            if drive_of(path) in stuck:
-                continue
-            name = 'verified-offload-' + hashlib.sha256(path.encode()).hexdigest()[:16]
-            if set_aside(ledger, name, int(stamp), now):
-                continue
-            receipt = ledger.get('receipts', {}).get(name, {})
-            if (receipt.get('completed_at') and receipt.get('paths') == [path]
-                    and int((receipt.get('start') or {}).get('at') or 0) >= int(stamp)):
-                continue
-            scoped = priority_config(cfg, {'paths': [path]})
-            scoped['every_h'] = 0
-            return name, scoped
-    for batch in cfg.get('priority_batches', []):
-        receipt = ledger.get('receipts', {}).get(batch['name'], {})
-        completed = int(receipt.get('completed_at') or 0)
+        asked = [(path, stamp) for path, stamp in sorted(cfg.get('_priority_requests', {}).items(), key=rank)
+                 if path not in exact and any(path == root or path.startswith(root + '/') for root in roots)]
+    # A whole drive or home takes a day or more, so it waits until the daily batches have had their turn.
+    whole = [item for item in asked if whole_sources(cfg, [item[0]])]
+    for item in asked:
+        if item not in whole and (scope := requested_scope(*item)):
+            return scope
+    for batch in batches:
         requested = max([int(stamp) for path, stamp in cfg.get('_priority_requests', {}).items()
                          if any(path == expand(root).rstrip('/') or path.startswith(expand(root).rstrip('/') + '/')
-                                for root in batch['paths'])] or [0])
-        expected_paths = sorted(expand(p).rstrip('/') for p in batch['paths'])
+                                for root in batch['paths']) and not sent(path, stamp)] or [0])
+        record = finished(batch['name'], sorted(expand(p).rstrip('/') for p in batch['paths']))
         if set_aside(ledger, batch['name'], requested, now) or any(drive_of(p) in stuck for p in batch['paths']):
             continue
-        if (not completed or sorted(receipt.get('paths', [])) != expected_paths
-                or now - completed >= float(batch.get('every_h', 24)) * 3600
-                or requested > int((receipt.get('start') or {}).get('at') or 0)):
+        if (not record or now - int(record['completed_at']) >= float(batch.get('every_h', 24)) * 3600
+                or requested > int((record.get('start') or {}).get('at') or 0)):
             scoped = priority_config(cfg, batch)
             scoped['every_h'] = 0  # the cycle receipt, not the previous bulk success, gates this batch
             return batch['name'], scoped
+    for item in whole:
+        if scope := requested_scope(*item):
+            return scope
     return 'bulk', cfg
 
 
@@ -1186,7 +1269,7 @@ def cycle(cfg, dry=False):
     start = observed.get('last_start') or {}
     success = observed.get('last_success') or {}
     phase = ledger.get('phase', 'bulk')
-    cycle_problems = []
+    cycle_problems, notes = [], []      # proof.py refuses every receipt while a problem it does not know stands
     idle_s = seconds_without_progress(ledger, observed, now)
     hung_s = drive_hung(cfg) if observed.get('running') else 0
     stuck = bool(hung_s) or (readers_stuck(cfg) if idle_s >= STALLED_FOR_S else False)
@@ -1208,33 +1291,90 @@ def cycle(cfg, dry=False):
         observed.update(running=False, container=False, host_vm='down', progress=None, last_start={'stopped': now})
     phase_sources = [s for s in plan(phase_cfg, busy=busy(cfg)) if not s['missing'] and not s['waiting']]
     phase_spec = spec_hash(phase_cfg, phase_sources)
-    if (not stopped and not observed.get('running') and start.get('spec') == phase_spec
+    last = observed.get('last') or success
+    count = passed = None
+    # The success must be this scope's own, newest run: one that began just before it can be another scope's.
+    own = (last.get('epoch') == success.get('epoch') and not any(
+        (r.get('success') or {}).get('epoch') == success.get('epoch')
+        for name, r in ledger.get('receipts', {}).items() if name != phase))
+    ended = (not stopped and not observed.get('running') and start.get('spec') == phase_spec == observed.get('spec')
+             and start.get('source_paths') and int(last.get('epoch') or 0) >= int(start.get('at') or now) - 120)
+    # A resting queue sees the same finished run on every tick: it is judged and counted once.
+    def record():
+        rows = [ledger.get(kind, {}).get(phase) or {} for kind in ('receipts', 'passes')]
+        return max(int((r.get('start') or {}).get('at') or 0) for r in rows)
+    judged = record() >= int(start.get('at') or 0) > 0
+    if ended and not judged and [(ledger.get('ended') or {}).get(k) for k in ('phase', 'at')] != [phase, start.get('at')]:
+        ledger['ended'] = {'phase': phase, 'at': start.get('at'), 'seen': now}
+    compared, slow = None, False
+    whole = phase != 'bulk' and whole_sources(cfg, [r['path'] for r in (start.get('source_paths') or {}).values()])
+    def files():
+        """Files on disk now. A count that did not match is remembered, and so is a drive that was too slow; one that did
+        match is taken again, since a receipt is never given on an old count. Three faults are enough for one run."""
+        nonlocal compared, slow
+        known = ledger.get('ended') or {}
+        if known.get('files') is not None or known.get('slow') or int(known.get('faults') or 0) >= 3:
+            compared, slow = known.get('compared'), bool(known.get('slow'))
+            return known.get('files')
+        found = compare_with_index(phase_cfg, start['at']) if whole else None
+        if found and found.get('slow'):
+            slow = known['slow'] = True
+            return None
+        if found and found.get('many'):      # an answer, not a fault: a plain count must not stand in for it
+            known['faults'] = 3
+            notes.append(f'{phase}: far too many files on it are not in IDrive after its run')
+            return None
+        if found:
+            compared = without_accepted(found, success.get('accepted_failures'))
+        n = compared['files'] if compared else count_source_files(phase_cfg)
+        if whole and not found:
+            notes.append(f"{phase}: the client's index could not be compared, so its files were only counted")
+        if n is None:
+            known['faults'] = int(known.get('faults') or 0) + 1
+        elif n != last.get('considered') or compared and compared['older']:
+            known.update(files=n, compared=compared)
+        return n
+    def full_pass(count, slow=False):
+        took = int((ledger.get('ended') or {}).get('seen') or 0) - int(start.get('at') or now)
+        return None if observed.get('problems') or phase == 'bulk' else whole_pass(cfg, start, last, count, compared, slow, took, now)
+    if judged:
+        pass
+    elif (own and not stopped and not observed.get('running') and start.get('spec') == phase_spec
             and observed.get('spec') == phase_spec and success.get('status') == 'Success'
             and success.get('failed') == 0 and start.get('source_paths')
             and int(success.get('epoch') or 0) >= int(start.get('at') or now) - 120):
         # Count the completed scope BEFORE replacing its mounts. A dry observation
         # cannot inherit another scope's audit or silently omit this check.
-        count = count_source_files(phase_cfg)
+        count = files()
         audit = {'counted_for': success.get('epoch'), 'files_on_disk': count,
                  'considered': success.get('considered')}
         accounted = (success.get('backed_up', -1) + success.get('present', -1)
                      + len(success.get('accepted_failures') or []))
-        if count is not None and count == success.get('considered') == accounted and not observed.get('problems'):
+        # Equal totals can hide a file that was missed behind one that came. The index cannot: every file is held.
+        all_held = not compared or compared['held'] + compared['accepted'] == compared['files']
+        if count is not None and count == success.get('considered') == accounted and all_held and not observed.get('problems'):
             audit['gap'] = 0
             ledger.setdefault('receipts', {})[phase] = {
                 'completed_at': now, 'start': start, 'success': success, 'coverage': audit,
                 'paths': [r['path'] for r in start['source_paths'].values()]}
+        elif passed := full_pass(count, slow):
+            pass
         else:
             cycle_problems.append('completed scope file-count verification failed; no completion receipt')
+    elif ended and full_pass(_count(last.get('considered'))):     # a run some files failed in: count only if it could pass
+        count = files()
+        passed = full_pass(count, slow)
+    if passed:
+        ledger.setdefault('passes', {})[phase] = passed
+    if missed := (compared or {}).get('older'):
+        notes.append(f"{phase}: IDrive does not hold {missed} files that were there before its run")
     # A priority run that ended without a receipt (failed, cancelled, or files IDrive would not take)
     # is retried, not skipped: its scope stays first in the order. After GIVE_UP_AFTER such runs it is
     # set aside for a day with a problem that names what failed, so it cannot block the queue.
     # A stalled run leaves no log but counts too: the drive may answer again while one file on it does not. One that
     # never got past `df` opened no file, so it says nothing about the scope: only its drive waits.
-    last = observed.get('last') or {}
-    receipt = ledger.get('receipts', {}).get(phase, {})
     attempts = ledger.setdefault('attempts', {})
-    if receipt and int((receipt.get('start') or {}).get('at') or 0) >= int(start.get('at') or 0) > 0:
+    if record() >= int(start.get('at') or 0) > 0:
         attempts.pop(phase, None)
     elif (phase != 'bulk' and not observed.get('running') and start.get('spec') == phase_spec
             and int(start.get('at') or 0) > 0
@@ -1267,9 +1407,21 @@ def cycle(cfg, dry=False):
                 return observed
         else:
             wanted, next_cfg = phase, phase_cfg
+    space = observed.get('storage') or {}
+    # Off unless the config sets a share of the plan (0.1): where the general run is the only backup of a home, a rest
+    # would end that backup. It is for a hub whose general run holds much that can be had again.
+    leave = cfg.get('bulk_leaves_free') or 0
+    if leave and wanted == 'bulk' and not observed.get('running') and space.get('total_gb'):
+        left = space['total_gb'] - space['used_gb']
+        if left < leave * space['total_gb']:
+            wanted = next_cfg = None    # rest: the batches go on when they are due
+            notes.append(f"the general run waits: IDrive has {left:.0f} GB free, under the {leave:.0%} kept "
+                         "for the batches; leave replaceable folders out of it, or make room")
     if dry:
         observed['cycle'] = {'phase': phase, 'next': wanted}
         observed['scope_receipts'] = list(ledger.get('receipts', {}).values())
+        observed['notes'] = notes
+        observed['passes'] = list(ledger.get('passes', {}).values())
         observed['configured_sources'] = plan(cfg, busy=busy(cfg))
         return observed
     # Persist the phase first, so a restart uses the same mount scope.
@@ -1297,6 +1449,8 @@ def cycle(cfg, dry=False):
     status.setdefault('problems', []).extend(cycle_problems)
     status['cycle'] = {'phase': wanted, 'receipts': ledger.get('receipts', {})}
     status['scope_receipts'] = list(ledger.get('receipts', {}).values())
+    status['notes'] = notes
+    status['passes'] = list(ledger.get('passes', {}).values())   # finished runs over whole sources, not exact: no proof
     status['configured_sources'] = plan(cfg, busy=busy(cfg))
     # A successful narrow batch is never a successful backup of the whole fleet.
     bulk = ledger.get('receipts', {}).get('bulk', {})

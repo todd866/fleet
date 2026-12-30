@@ -778,6 +778,329 @@ class CycleTransitions(unittest.TestCase):
             self.assertIsNone(result['last_full_success_epoch'])
 
 
+class CompareIndex(unittest.TestCase):
+    """compare-index.py against a real index and a real folder: what is missing must be newer than the run, or it is named."""
+
+    def setUp(self):
+        import tempfile
+        loader = importlib.machinery.SourceFileLoader('compare_index', str(ROOT / 'idrive-ingest/compare-index.py'))
+        spec = importlib.util.spec_from_loader('compare_index', loader)
+        self.C = importlib.util.module_from_spec(spec); loader.exec_module(self.C)
+        tmp = tempfile.TemporaryDirectory(); self.addCleanup(tmp.cleanup); self.tmp = Path(tmp.name)
+
+    def index(self, held, waiting=()):
+        import sqlite3
+        db = sqlite3.connect(self.tmp / 'index')
+        db.execute('create table ibfolder (DIRID integer primary key autoincrement, NAME char(1024) not null, UNIQUE(NAME))')
+        db.execute('create table ibfile (FILEID integer primary key autoincrement, DIRID integer not null, NAME char(1024) not null, '
+                   'BACKUP_STATUS integer DEFAULT 0, UNIQUE(DIRID, NAME))')
+        for status, group in ((1, held), (0, waiting)):
+            for path in group:
+                folder, name = path.rsplit('/', 1)
+                db.execute('insert or ignore into ibfolder (NAME) values (?)', (f"'{folder}/'",))
+                db.execute('insert into ibfile (DIRID, NAME, BACKUP_STATUS) select DIRID, ?, ? from ibfolder where NAME = ?',
+                           (f"'{name}'", status, f"'{folder}/'"))
+        db.commit(); db.close()
+        return self.C.index(str(self.tmp / 'index'))
+
+    def compare(self, listed, held, dates, waiting=(), since=100):
+        return self.C.compare([p.encode() for p in listed], self.index(held, waiting),
+                              lambda missing: ({p: dates[p.decode()] for p in missing if dates.get(p.decode())},
+                                               {p for p in missing if dates.get(p.decode()) == 0}), since)
+
+    def test_a_missing_file_is_newer_gone_or_older(self):
+        out = self.compare(['/backup/H/a', '/backup/H/new', '/backup/H/gone', '/backup/H/d/missed'], ['/backup/H/a'],
+                           {'/backup/H/new': 100, '/backup/H/d/missed': 99, '/backup/H/gone': 0})
+        self.assertEqual(out, {'files': 4, 'held': 1, 'newer': 1, 'gone': 1, 'older': 1, 'older_files': ['/backup/H/d/missed']})
+
+    def test_a_file_nobody_could_date_is_not_taken_for_gone(self):
+        self.assertEqual(self.compare(['/backup/H/x'], [], {})['older'], 1)
+
+    def test_far_too_many_missing_files_are_an_answer_of_their_own(self):
+        with mock.patch.object(self.C, 'TOO_MANY', 2), self.assertRaises(self.C.TooMany):
+            self.compare([f'/backup/H/{i}' for i in range(5)], [], {})
+
+    def test_the_commands_that_ask_the_container(self):
+        """main() against stand-ins for docker: what each exit status means."""
+        import contextlib, io, json, os, stat as st
+        self.index(['/backup/H/a']); base = self.tmp / 'vol'; place = base / 'user_profile/root/me@x/Backup/DefaultBackupSet'
+        place.mkdir(parents=True); (self.tmp / 'index').rename(place / 'cdp.ibenc_2.0')
+        docker = self.tmp / 'docker'
+        def run(listing, dates, gone):
+            docker.write_text(f"""#!/bin/bash
+case "$*" in
+  "volume inspect"*) echo {base};;
+  *"sh -c LIST"*) {listing};;
+  *"xargs -0 stat"*) cat >/dev/null; {dates};;
+  *"xargs -0 sh -c"*) cat >/dev/null; {gone};;
+esac
+""")
+            docker.chmod(0o755); out = io.StringIO()
+            with mock.patch.dict(os.environ, {'PATH': f"{self.tmp}:{os.environ['PATH']}"}), contextlib.redirect_stdout(out):
+                self.C.main('box', '100', '60', 'LIST')
+            return json.loads(out.getvalue())
+        both = r"printf '/backup/H/a\0/backup/H/b\0'"
+        self.assertEqual(run(both, r"printf '150 /backup/H/b\0'", 'exit 9')['newer'], 1)
+        self.assertEqual(run(both, 'exit 123', r"printf '/backup/H/b\0'")['gone'], 1)
+        self.assertEqual(run(both, 'exit 123', 'true')['older'], 1)              # not dated and not seen to be gone
+        self.assertEqual(run(both + '; exit 124', r"printf '150 /backup/H/b\0'", 'true'), {'slow': True})
+        self.assertEqual(run("printf '/backup/H/a'; exit 124", 'true', 'true'), {'slow': True})
+        for listing, dates in ((both + '; exit 1', r"printf '150 /backup/H/b\0'"), (both, 'exit 125'), (both, 'exit 124')):
+            with self.assertRaises(ValueError):
+                run(listing, dates, 'true')
+        with self.assertRaisesRegex(ValueError, 'index changed'):
+            run(both, r"printf '150 /backup/H/b\0'; touch -t 203001010000 " + f"'{place}/cdp.ibenc_2.0'", 'true')
+        with mock.patch.object(self.C, 'TOO_MANY', 0):
+            self.assertEqual(run(both, 'true', 'true'), {'many': True})
+
+    def test_a_file_only_looked_at_is_not_held(self):
+        out = self.compare(['/backup/H/a'], [], {'/backup/H/a': 5}, waiting=['/backup/H/a'])
+        self.assertEqual((out['held'], out['older']), (0, 1))
+
+    def test_names_with_quotes_accents_and_line_breaks(self):
+        names = ["/backup/H/it's/o'clock.txt", '/backup/H/caf\u00e9/e\u0301.txt', '/backup/H/Icon\r', '/backup/H/two\nlines']
+        held = self.index(names)
+        self.assertEqual(self.C.compare([n.encode() for n in names], held, None, 1)['held'], 4)
+        self.assertEqual(self.C.compare([b'/backup/H/caf\xc3\xa9/\xc3\xa9.txt'], held, lambda m: ({}, set()), 1)['held'], 0)   # another spelling is another file
+
+    def test_a_listing_that_was_cut_off_is_refused(self):
+        import io
+        self.assertEqual(list(self.C.paths(io.BytesIO(b'/a\0/b\0'))), [b'/a', b'/b'])
+        with self.assertRaises(ValueError):
+            list(self.C.paths(io.BytesIO(b'/a\0/b')))
+
+    def test_the_index_is_never_written_to(self):
+        import sqlite3
+        self.index(['/backup/H/a'])
+        before = (self.tmp / 'index').read_bytes()
+        self.C.index(str(self.tmp / 'index'))(b'/backup/H/')
+        self.assertEqual(((self.tmp / 'index').read_bytes(), sorted(p.name for p in self.tmp.iterdir())), (before, ['index']))
+
+    def test_the_answer_from_the_vm_is_used_only_when_it_is_whole(self):
+        good = '{"files": 3, "held": 2, "newer": 1, "gone": 0, "older": 0, "older_files": []}'
+        for answer in ('{"slow": true}', '{"many": true}'):
+            with mock.patch.object(M, 'run', return_value=(0, answer, '')):
+                self.assertEqual(len(M.compare_with_index(cfg(), 100)), 1)
+        for rc, out, want in ((0, good, 3), (1, good, None), (0, '', None), (0, '{"files": 3}', None)):
+            with mock.patch.object(M, 'run', return_value=(rc, out, '')) as ran:
+                found = M.compare_with_index(cfg(client_excludes=['.lake/']), 100)
+            self.assertEqual(found and found['files'], want)
+        self.assertIn('*/.lake', ran.call_args.args[1][-1])
+        self.assertIsNone(M.compare_with_index(cfg(client_excludes=['bad;']), 100))
+
+
+class WholePass(unittest.TestCase):
+    """30 Dec 2026: a run over a whole drive or home lasts a day or more, and files come and go meanwhile, so its count
+    can never be exact. It earned nothing and was scanned again, three times, while the next in the queue had no turn at all."""
+
+    def run_cycle(self, last, count, *, after=30 * 3600, whole=True, requests=None, batches=True, storage=None, phase_name='home', problems=(), compared=None, leave=0):
+        import tempfile, json
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp); (root / 'data/part').mkdir(parents=True); (root / 'other').mkdir(); state = root / 'state'; state.mkdir()
+            path = str(root / 'data') if whole else str(root / 'data/part')
+            base = cfg(sources=[{'name': 'A', 'path': str(root / 'data')}, {'name': 'B', 'path': str(root / 'other')}],
+                       scope_verified_requests=True, bulk_leaves_free=leave,
+                       priority_batches=[{'name': 'home', 'paths': [path]}] if batches else [])
+            phase = M.priority_config(base, {'paths': [path]}); sources = M.plan(phase); spec = M.spec_hash(phase, sources)
+            start = {'at': 100000, 'spec': spec, 'sources': [sources[0]['name']],
+                     'source_paths': {sources[0]['name']: {'path': path, 'masks': []}}}
+            last = dict({'epoch': 100002, 'status': 'Success', 'failed': 0}, **last)
+            good = last if last['status'] == 'Success' and not last['failed'] else None
+            seen = {'running': False, 'last_start': start, 'last': last, 'last_success': good, 'spec': spec,
+                    'storage': storage, 'problems': list(problems), 'actions': []}
+            (state / 'cycle.json').write_text(json.dumps({'phase': phase_name, 'phase_config': phase, 'receipts': {}}))
+            if requests:
+                (state / 'priority-requests.json').write_text(json.dumps({str(root / k): v for k, v in requests.items()}))
+            with mock.patch.object(M, 'STATE', state), mock.patch.object(M.time, 'time', return_value=100000 + after), \
+                    mock.patch.object(M, 'tick', side_effect=[seen, {'running': True, 'held': {'A': 1}}]), \
+                    mock.patch.object(M, 'compare_with_index', return_value=compared), \
+                    mock.patch.object(M, 'exec_', return_value=(0, str(count), '')):
+                result = M.cycle(base)
+            return result, json.loads((state / 'cycle.json').read_text())
+
+    RUN = {'considered': 1000, 'backed_up': 300, 'present': 700}
+
+    @staticmethod
+    def found(files, newer=0, older=0, gone=0):
+        return {'files': files, 'held': files - newer - older - gone, 'newer': newer, 'older': older, 'gone': gone, 'older_files': []}
+
+    def test_a_difference_the_index_explains_is_a_pass_whatever_its_size(self):
+        _result, ledger = self.run_cycle(self.RUN, 0, compared=self.found(1400, newer=400))
+        self.assertEqual((ledger['passes']['home']['difference'], ledger['passes']['home']['compared']['older']), (400, 0))
+
+    def test_equal_totals_that_hide_a_missed_file_earn_no_receipt(self):
+        result, ledger = self.run_cycle(self.RUN, 0, compared=self.found(1000, newer=1, older=1))
+        self.assertEqual(ledger['receipts'], {})
+        self.assertEqual(ledger['passes']['home']['compared']['older'], 1)
+        self.assertIn('does not hold 1 files', result['notes'][0])
+        for missing in ('newer', 'gone'):       # a missed file whose date changed, behind one that came and went
+            self.assertEqual(self.run_cycle(self.RUN, 0, compared=self.found(1000, **{missing: 1}))[1]['receipts'], {})
+        _result, ledger = self.run_cycle(self.RUN, 0, compared=self.found(1000))
+        self.assertIn('home', ledger['receipts'])
+
+    def test_a_file_idrive_cannot_store_is_not_a_missed_one(self):
+        found = dict(self.found(1000, older=2), older_files=['/backup/A/Icon', '/backup/A/lost'])
+        out = M.without_accepted(found, [{'path': '/backup/A/Icon'}])
+        self.assertEqual((out['older'], out['accepted'], out['older_files']), (1, 1, ['/backup/A/lost']))
+
+    def test_a_drive_too_slow_to_list_still_lets_the_queue_move_on(self):
+        _result, ledger = self.run_cycle(self.RUN, 'error', compared={'slow': True})
+        self.assertEqual((ledger['passes']['home']['files_on_disk'], ledger['passes']['home']['difference']), (None, None))
+        self.assertEqual((ledger['receipts'], ledger['phase']), ({}, 'bulk'))
+
+    def test_a_folder_is_never_judged_by_the_index(self):
+        _result, ledger = self.run_cycle(self.RUN, 1000, whole=False, compared=self.found(1000, older=1))
+        self.assertIn('home', ledger['receipts'])       # the plain count, as before
+
+    def test_a_long_run_over_a_whole_source_moves_the_queue_on_without_a_receipt(self):
+        result, ledger = self.run_cycle(self.RUN, 1007)
+        self.assertEqual(ledger['receipts'], {})
+        self.assertEqual(ledger['passes']['home']['difference'], 7)
+        self.assertEqual(ledger.get('attempts'), {})
+        self.assertEqual(result['cycle']['phase'], 'bulk')
+        self.assertEqual((result['held'], result['scope_receipts'], result['problems']), ({}, [], []))
+        self.assertEqual(result['passes'][0]['difference'], 7)
+
+    def test_an_exact_count_still_earns_the_receipt_and_no_pass(self):
+        _result, ledger = self.run_cycle(self.RUN, 1000)
+        self.assertEqual(ledger['receipts']['home']['coverage']['gap'], 0)
+        self.assertNotIn('passes', ledger)
+
+    def test_files_that_vanished_during_the_run_are_recorded(self):
+        run = {'status': 'Success*', 'considered': 1000, 'backed_up': 300, 'present': 695, 'failed': 5}
+        _result, ledger = self.run_cycle(run, 998)
+        self.assertEqual((ledger['passes']['home']['failed'], ledger['passes']['home']['difference']), (5, -2))
+
+    def test_what_is_not_a_pass(self):
+        lost = {'status': 'Success*', 'considered': 1000, 'backed_up': 300, 'present': 680, 'failed': 20}
+        for why, run, count, more in [
+                ('too many files missing', self.RUN, 1011, {}), ('too many gone', self.RUN, 989, {}),
+                ('too many failed', lost, 1000, {}), ('a failed run', dict(self.RUN, status='Failure'), 1003, {}),
+                ('counts that do not add up', dict(self.RUN, present=600), 1003, {}),
+                ('a short run: try again for an exact count', self.RUN, 1003, {'after': 3600}),
+                ('a folder, which must be exact', self.RUN, 1003, {'whole': False}),
+                ('the files could not be counted', self.RUN, 'error', {}),
+                ('far too many are not held', self.RUN, 1000, {'compared': {'many': True}}),
+                ('files from before the run are missing, and many', self.RUN, 0, {'compared': self.found(1100, older=3)}),
+                ('a source was missing', self.RUN, 1003, {'problems': ['A missing or unopenable']})]:
+            _result, ledger = self.run_cycle(run, count, **more)
+            self.assertNotIn('passes', ledger, why)
+            self.assertEqual(ledger['receipts'], {}, why)
+            self.assertEqual(ledger['phase'], 'home', why)
+
+    def test_a_requested_whole_source_comes_after_the_batches_and_before_bulk(self):
+        c = cfg(sources=[{'name': 'A', 'path': '/data'}, {'name': 'H', 'path': '/home'}], scope_verified_requests=True,
+                priority_batches=[{'name': 'daily', 'paths': ['/data/daily']}],
+                _priority_requests={'/home': 50, '/data/folder': 60})
+        done = lambda path, at: {'completed_at': at, 'paths': [path], 'start': {'at': at - 5}}
+        rid = lambda p: 'verified-offload-' + M.hashlib.sha256(p.encode()).hexdigest()[:16]
+        ledger = {'receipts': {}}
+        self.assertEqual(M.cycle_choice(c, ledger, 1000)[0], rid('/data/folder'))
+        ledger['receipts'][rid('/data/folder')] = done('/data/folder', 1000)
+        self.assertEqual(M.cycle_choice(c, ledger, 1000)[0], 'daily')
+        ledger['receipts']['daily'] = done('/data/daily', 1000)
+        self.assertEqual(M.cycle_choice(c, ledger, 1000)[0], rid('/home'))
+        ledger['passes'] = {rid('/home'): done('/home', 1000)}
+        self.assertEqual(M.cycle_choice(c, ledger, 1000)[0], 'bulk')
+        c['_priority_requests']['/home'] = 1001                      # asked for again
+        self.assertEqual(M.cycle_choice(c, ledger, 1002)[0], rid('/home'))
+
+    def test_a_folder_that_had_its_own_run_does_not_send_its_drive_again(self):
+        c = cfg(sources=[{'name': 'A', 'path': '/data'}], scope_verified_requests=True,
+                priority_batches=[{'name': 'drive', 'paths': ['/data']}], _priority_requests={'/data/folder': 900})
+        name = 'verified-offload-' + M.hashlib.sha256(b'/data/folder').hexdigest()[:16]
+        ledger = {'receipts': {'drive': {'completed_at': 1000, 'paths': ['/data'], 'start': {'at': 500}}}}
+        self.assertEqual(M.cycle_choice(c, ledger, 1100)[0], name)
+        ledger['receipts'][name] = {'completed_at': 1200, 'paths': ['/data/folder'], 'start': {'at': 1100}}
+        self.assertEqual(M.cycle_choice(c, ledger, 1300)[0], 'bulk')
+        self.assertEqual(M.cycle_choice(c, ledger, 1000 + 24 * 3600)[0], 'drive')     # its own day comes round
+        ledger['receipts'][name]['start']['at'] = 800                                 # a run from before the request
+        ledger['gave_up'] = {name: 1250}
+        self.assertEqual(M.cycle_choice(c, ledger, 1300)[0], 'drive')                 # not proven alone: as before
+
+    def test_the_general_run_waits_while_idrive_is_nearly_full(self):
+        full, roomy = {'used_gb': 9100.0, 'total_gb': 10000.0}, {'used_gb': 8900.0, 'total_gb': 10000.0}
+        result, ledger = self.run_cycle(self.RUN, 1000, storage=full, leave=0.1)
+        self.assertEqual(ledger['phase'], 'home')
+        self.assertTrue(any('900 GB' in n for n in result['notes']))
+        self.assertEqual(result['problems'], [])     # proof.py refuses every receipt while a problem it does not know stands
+        self.assertEqual(ledger['receipts']['home']['coverage']['gap'], 0)   # what was finished is kept
+        for space in (roomy, None):
+            self.assertEqual(self.run_cycle(self.RUN, 1000, storage=space, leave=0.1)[1]['phase'], 'bulk')
+
+    def test_the_general_run_never_rests_unless_the_config_says_so(self):
+        """On a laptop the general run is the home's only backup (30 Dec 2026: a fixed 10% would have ended one)."""
+        result, ledger = self.run_cycle(self.RUN, 1000, storage={'used_gb': 9990.0, 'total_gb': 10000.0})
+        self.assertEqual(ledger['phase'], 'bulk')
+        self.assertFalse(any('general run waits' in n for n in result['notes']))
+
+
+    def test_a_resting_queue_does_not_count_the_same_run_again(self):
+        """Resting, every tick sees the same finished run. Counting millions of files each time would hold the drive, and
+        a completion time that keeps moving would never come due again."""
+        import tempfile, json
+        for count, considered in ((1000, 1000), (1003, 1000), (1500, 1000)):    # a receipt, a pass, neither
+            with tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp); (root / 'data').mkdir(); state = root / 'state'; state.mkdir()
+                base = cfg(sources=[{'name': 'A', 'path': str(root / 'data')}], priority_batches=[{'name': 'home', 'paths': [str(root / 'data')]}], bulk_leaves_free=0.1)
+                phase = M.priority_config(base, base['priority_batches'][0]); sources = M.plan(phase); spec = M.spec_hash(phase, sources)
+                start = {'at': 100000, 'spec': spec, 'sources': ['A'], 'source_paths': {'A': {'path': str(root / 'data'), 'masks': []}}}
+                run = {'epoch': 100002, 'status': 'Success', 'failed': 0, 'considered': considered, 'backed_up': 300, 'present': 700}
+                ledger = {'phase': 'home', 'phase_config': phase, 'receipts': {}, 'gave_up': {'home': 108000}}
+                (state / 'cycle.json').write_text(json.dumps(ledger))
+                counted, ended = [], []
+                for now in (109000, 109300, 109600):
+                    seen = {'running': False, 'last_start': start, 'last': run, 'last_success': run, 'spec': spec, 'actions': [],
+                            'storage': {'used_gb': 9900.0, 'total_gb': 10000.0}, 'problems': []}
+                    with mock.patch.object(M, 'STATE', state), mock.patch.object(M.time, 'time', return_value=now), \
+                            mock.patch.object(M, 'tick', return_value=seen), \
+                            mock.patch.object(M, 'compare_with_index', return_value=None), \
+                            mock.patch.object(M, 'count_source_files', side_effect=lambda c: counted.append(now) or count):
+                        M.cycle(base)
+                    kept = json.loads((state / 'cycle.json').read_text())
+                    ended.append([r['home']['completed_at'] for r in (kept['receipts'], kept.get('passes', {})) if r])
+                self.assertEqual(counted, [109000], (count, considered))
+                self.assertEqual(ended, [[] if count == 1500 else [109000]] * 3)
+
+
+    def ticks(self, steps, *, whole=True):
+        """Run cycle() over one finished run, once per step (now, files on disk, extra observed fields)."""
+        import tempfile, json
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp); (root / 'data/part').mkdir(parents=True); state = root / 'state'; state.mkdir()
+            path = str(root / 'data') if whole else str(root / 'data/part')
+            base = cfg(sources=[{'name': 'A', 'path': str(root / 'data')}], priority_batches=[{'name': 'home', 'paths': [path]}], bulk_leaves_free=0.1)
+            phase = M.priority_config(base, base['priority_batches'][0]); sources = M.plan(phase); spec = M.spec_hash(phase, sources)
+            start = {'at': 100000, 'spec': spec, 'sources': [sources[0]['name']],
+                     'source_paths': {sources[0]['name']: {'path': path, 'masks': []}}}
+            run = {'epoch': 100002, 'status': 'Success', 'failed': 0, 'considered': 1000, 'backed_up': 300, 'present': 700}
+            (state / 'cycle.json').write_text(json.dumps({'phase': 'home', 'phase_config': phase, 'receipts': {}, 'gave_up': {'home': 100001}}))
+            for now, count, more in steps:
+                seen = dict({'running': False, 'last_start': start, 'last': run, 'last_success': run, 'spec': spec, 'actions': [],
+                             'storage': {'used_gb': 9900.0, 'total_gb': 10000.0}, 'problems': []}, **more)
+                with mock.patch.object(M, 'STATE', state), mock.patch.object(M.time, 'time', return_value=now), \
+                        mock.patch.object(M, 'tick', return_value=seen), mock.patch.object(M, 'count_source_files', return_value=count), \
+                        mock.patch.object(M, 'compare_with_index', return_value=None):
+                    M.cycle(base)
+            return json.loads((state / 'cycle.json').read_text())
+
+    def test_a_failed_run_never_uses_the_success_of_the_run_before_it(self):
+        failed = {'epoch': 100001, 'status': 'Failure', 'failed': 1000, 'considered': 1000, 'backed_up': 0, 'present': 0}
+        before = {'epoch': 99950, 'status': 'Success', 'failed': 0, 'considered': 1000, 'backed_up': 1000, 'present': 0}
+        ledger = self.ticks([(100600, 1000, {'last': failed, 'last_success': before})], whole=False)
+        self.assertEqual(ledger['receipts'], {})
+
+    def test_a_receipt_is_never_given_on_an_old_count(self):
+        """The count was right but a passing fault held the receipt back; by the next tick a file had arrived."""
+        ledger = self.ticks([(100600, 1000, {'problems': ['tc inspect failed']}), (100900, 1001, {})], whole=False)
+        self.assertEqual(ledger['receipts'], {})
+        ledger = self.ticks([(100600, 1000, {'problems': ['tc inspect failed']}), (100900, 1000, {})], whole=False)
+        self.assertIn('home', ledger['receipts'])
+
+    def test_a_short_run_does_not_become_a_pass_by_waiting(self):
+        self.assertNotIn('passes', self.ticks([(100600, 1003, {}), (100000 + 9 * 3600, 1003, {})]))
+
+
 class BandwidthShaping(unittest.TestCase):
     def test_desired_bandwidth_mbit_day_night_and_unset(self):
         import datetime

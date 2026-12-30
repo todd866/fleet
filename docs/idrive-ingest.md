@@ -181,6 +181,16 @@ batch is due. No cloud files are deleted. The same persistent client login/histo
 are retained; narrow read-only mounts preserve `/backup/<original-source>/<relative-path>`.
 The configured backup set stays `/backup`. Sources outside the batch return for the bulk run.
 
+`bulk_leaves_free: 0.1` lets the general run rest while less than that share of the IDrive plan is
+free, so that the priority scopes keep room. It is off unless set. Do not set it where the general
+run is the only backup of a home.
+
+After a run over a whole source, `idrive-ingest/compare-index.py` looks up each file on disk in the
+client's own index and says why any is not held: newer than the run, gone, or older (missed). A
+drive that is in use changes during a run of many hours, so its totals never match exactly; such a
+run is recorded under `passes`, which lets the queue move on. It is not a receipt and never allows
+a delete.
+
 A completed, zero-failure batch receives its own path-bound receipt in `cycle.json` and
 `status.json`; it does not qualify as a complete backup of all drives. A freshly verified
 offload sends `idrive-ingest request PATH VERIFIED_AT`. This makes its priority batch due

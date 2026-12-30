@@ -1,0 +1,127 @@
+#!/usr/bin/env python3
+"""Runs inside the backup VM after a run has ended: does IDrive hold every file on disk that was there when it began?
+
+  python3 - CONTAINER SINCE SECONDS FIND_COMMAND < compare-index.py      prints one JSON line
+
+The client keeps an index of what it looked at (cdp.ibenc_2.0, SQLite): ibfolder holds full folder names and ibfile the
+names in each, both in single quotes; BACKUP_STATUS is 1 for a file IDrive holds. Every path FIND_COMMAND prints in the
+container is looked up there. A file that is not held is `newer` when it was created or changed after SINCE, `gone` when
+it is seen to have left the disk meanwhile, and `older` otherwise: a file the run should have sent and did not. A listing
+that reaches SECONDS answers {"slow": true}, more than TOO_MANY files not held {"many": true}; every other fault is an error and no answer. The index is only read, and
+nothing here writes to the backup set."""
+import collections
+import glob
+import json
+import os
+import sqlite3
+import subprocess
+import sys
+
+EXAMPLES = 50
+TOO_MANY = 200_000      # files not held: that is no backup, whatever their dates
+DATES_FOR_S = '1800'
+
+
+class TooMany(Exception):
+    pass
+
+
+def state(path):
+    """Size and time of the index and its write-ahead log: unchanged means nobody wrote to it."""
+    return [(s.st_size, s.st_mtime_ns) if s else None for s in (os.stat(p) if os.path.exists(p) else None for p in (path, path + '-wal'))]
+
+
+def index(path):
+    """A function folder -> the names IDrive holds in it. The last few thousand folders are kept in memory."""
+    # Without a write-ahead log beside it the file is complete, and opening it any other way would need to create one.
+    whole = not os.path.exists(path + '-wal') or not os.path.getsize(path + '-wal')
+    db = sqlite3.connect(f'file:{path}?' + ('immutable=1' if whole else 'mode=ro'), uri=True, timeout=60, isolation_level=None)
+    db.text_factory = bytes
+    db.execute('begin')                                     # one view of the index for the whole comparison
+    db.execute('select DIRID from ibfolder limit 1').fetchone()
+    kept = collections.OrderedDict()
+
+    def names(folder):
+        if folder in kept:
+            kept.move_to_end(folder)
+            return kept[folder]
+        rows = db.execute('select f.NAME from ibfile f join ibfolder d on d.DIRID = f.DIRID '
+                          'where d.NAME = cast(? as text) and f.BACKUP_STATUS = 1', (b"'" + folder + b"'",))
+        kept[folder] = {bytes(name)[1:-1] for name, in rows}
+        if len(kept) > 4000:
+            kept.popitem(last=False)
+        return kept[folder]
+    return names
+
+
+def paths(stream):
+    """The NUL-separated paths of a stream."""
+    rest = b''
+    while block := stream.read(1 << 20):
+        *full, rest = (rest + block).split(b'\0')
+        yield from full
+    if rest:
+        raise ValueError('the listing was cut off')
+
+
+def compare(listing, held, changed, since):
+    files, missing = 0, []
+    for path in listing:
+        files += 1
+        folder, name = path.rsplit(b'/', 1)
+        if name not in held(folder + b'/'):
+            missing.append(path)
+            if len(missing) > TOO_MANY:
+                raise TooMany
+    when, gone = changed(missing) if missing else ({}, set())
+    older = sorted(p for p in missing if p not in gone and when.get(p, 0) < since)      # no date and not gone: unexplained
+    return {'files': files, 'held': files - len(missing), 'newer': len(missing) - len(gone) - len(older),
+            'gone': len(gone), 'older': len(older),
+            'older_files': [os.fsdecode(p) for p in older[:EXAMPLES]]}
+
+
+def main(container, since, seconds, find):
+    base = subprocess.run(['docker', 'volume', 'inspect', 'idrive-config', '--format', '{{.Mountpoint}}'],
+                          capture_output=True, text=True, check=True).stdout.strip()
+    found = glob.glob(glob.escape(base) + '/user_profile/root/*@*/Backup/DefaultBackupSet/cdp.ibenc_2.0')
+    if len(found) != 1:
+        raise ValueError(f'{len(found)} indexes found')
+
+    def ask(names, *command):
+        """The NUL-separated answers of a command about these paths. Some may have left the disk (xargs then says 123)."""
+        done = subprocess.run(['docker', 'exec', '-i', container, 'timeout', DATES_FOR_S, 'xargs', '-0', *command],
+                              input=b'\0'.join(names) + b'\0', stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+        if done.returncode not in (0, 123):
+            raise ValueError(f'asking about {len(names)} files ended with {done.returncode}')
+        return done.stdout.split(b'\0')[:-1]
+
+    def changed(missing):
+        when = {name: int(at) for at, name in (row.split(b' ', 1) for row in ask(missing, 'stat', '--printf', r'%Z %n\0'))}
+        left = [name for name in missing if name not in when]
+        gone = ask(left, 'sh', '-c', r'for f; do [ -e "$f" ] || [ -L "$f" ] || printf "%s\0" "$f"; done', '_') if left else []
+        return when, set(gone)
+
+    before = state(found[0])
+    # The limit is inside the container: a listing cut off from here would go on reading the drive.
+    with subprocess.Popen(['docker', 'exec', container, 'timeout', seconds, 'sh', '-c', find], stdout=subprocess.PIPE) as listing:
+        try:
+            result = compare(paths(listing.stdout), index(found[0]), changed, int(since))
+        except TooMany:
+            listing.kill()
+            print(json.dumps({'many': True}))
+            return
+        except ValueError:
+            listing.stdout.close()
+            if listing.wait() != 124:
+                raise
+    if listing.returncode == 124:
+        result = {'slow': True}
+    elif listing.returncode:
+        raise ValueError(f'the listing ended with {listing.returncode}')
+    elif state(found[0]) != before:
+        raise ValueError('the index changed meanwhile')
+    print(json.dumps(result))
+
+
+if __name__ == '__main__':
+    main(*sys.argv[1:])
