@@ -446,8 +446,8 @@ class BackupScheduling(unittest.TestCase):
                 self.assertIsNone(M.cached_capacity(dict(CFG,min_free_gb=150),1200,1100))
                 self.assertIsNone(M.cached_capacity(dict(CFG,min_free_gb=150),500,30000))
 
-    def simulated_receiver(self, script):
-        cfg = dict(CFG, require_ac=False, slice_s=1)
+    def simulated_receiver(self, script, require_ac=False):
+        cfg = dict(CFG, require_ac=require_ac, slice_s=1)
         args = M.rsync_args(cfg, Path("/tmp/ex"), "stamp")
         remote = args[args.index("--rsync-path") + 1]
         with tempfile.TemporaryFile(mode="w+") as buf, patch.object(M, "METERED", M.HOME / "metered"):
@@ -477,6 +477,19 @@ class BackupScheduling(unittest.TestCase):
             code, text = self.simulated_receiver("import time; time.sleep(5)")
         self.assertEqual(code, 75)
         self.assertIn("Deferred:", text)
+
+    def test_a_charger_out_for_a_moment_does_not_end_a_copy(self):
+        """31 Dec 2026: half a minute on battery ended a copy that had queued three hours for the drive."""
+        def copy(answers, grace, seconds):
+            seen = iter(answers)
+            with patch.object(M, "POWER_GRACE_S", grace), \
+                    patch.object(M, "on_ac", side_effect=lambda: next(seen, answers[-1])) as asked:
+                code, text = self.simulated_receiver(f"import time; time.sleep({seconds})", require_ac=True)
+            return code, "power or network" in text, asked.call_count
+        code, stopped, asked = copy([True, False, False, True], .6, 1.8)
+        self.assertEqual((code, stopped), (0, False))
+        self.assertGreater(asked, 3)                                # it did see the charger out and back
+        self.assertEqual(copy([True, False], .6, 6)[:2], (75, True))
 
     def test_guarded_copy_stops_cleanly_on_slice(self):
         import sys

@@ -322,21 +322,26 @@ def idle_allowed(cfg):
         return False
 
 
+# A charger that is out for a moment does not end a copy. On 31 Dec 2026 half a minute on battery did, after three
+# hours in the queue for the hub's disk, and the laptop lost its place there.
+POWER_GRACE_S = 180
+
+
 def may_run(cfg):
-    """Whether this laptop still lets a copy go on: not in use, on mains, not on a metered link."""
-    return idle_allowed(cfg) and (not cfg.get("require_ac") or on_ac()) and not METERED.exists()
+    """Whether this laptop still lets a copy go on, its charger aside: not in use and not on a metered link."""
+    return idle_allowed(cfg) and not METERED.exists()
 
 
 STOP_NOTE = "\nDeferred: laptop activity"
 
 
 def guarded_copy(args, handle, cfg, slice_s=None):
-    """End our process group cleanly if the shared laptop becomes active, loses mains, or uses its disk slice."""
+    """End our process group cleanly if the shared laptop becomes active, stays off mains, or uses its disk slice."""
     limit = int(cfg.get("slice_s") or 0) if slice_s is None else int(slice_s)
     poll_s = min(15.0, max(0.05, limit / 4)) if limit > 0 else 15.0
     waiting = (limit > 0 and "--rsync-path" in args
                and SLOT_READY in args[args.index("--rsync-path") + 1])
-    offset, tail = 0, b""
+    offset, tail, unplugged = 0, b"", None
     started = previous = time.monotonic()
     child = subprocess.Popen(args, stdout=handle, stderr=subprocess.STDOUT, start_new_session=True)
     try:
@@ -367,7 +372,11 @@ def guarded_copy(args, handle, cfg, slice_s=None):
                     handle.write(f"\nSlice used ({limit}s); partial copy retained, continues next pass.\n")
                     handle.flush()
                     return subprocess.CompletedProcess(args, 75)
-                if not may_run(cfg):
+                if not cfg.get("require_ac") or on_ac():
+                    unplugged = None
+                elif unplugged is None:
+                    unplugged = now
+                if not may_run(cfg) or unplugged is not None and now - unplugged >= POWER_GRACE_S:
                     handle.write(STOP_NOTE + ", power or network changed; partial copy retained.\n")
                     handle.flush()
                     return subprocess.CompletedProcess(args, 75)
