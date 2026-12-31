@@ -32,8 +32,10 @@ integer `priority` moves it: lower first, none counts as 0), each to the same pl
 tree, so the full pass sends nothing twice. A set is copied when its own plan plus `min_free_gb`
 fits in what is free now, never `first_pass_free_gb`; one that does not fit waits and the sets
 after it still go, so what cannot be replaced is copied even while the full home, or one large
-set, does not fit. Its record is `personal` in status.json, with one entry per set in `sets`; the
-top-level fields stay the full pass's. A Mac with no placement.toml has no personal pass.
+set, does not fit. Each copy waits its turn for the hub's disk, so the small sets that are due go
+together as one. The record is `personal` in status.json, with one entry per set in `sets` and the
+last such batch in `last_batch`; the top-level fields stay the full pass's. A Mac with no
+placement.toml has no personal pass.
 
 Every free figure is the destination's, measured as macOS can hand it out: what `df` reports plus the
 purgeable content the hub deletes on demand (the figure System Settings > Storage shows). A destination
@@ -325,6 +327,9 @@ def may_run(cfg):
     return idle_allowed(cfg) and (not cfg.get("require_ac") or on_ac()) and not METERED.exists()
 
 
+STOP_NOTE = "\nDeferred: laptop activity"
+
+
 def guarded_copy(args, handle, cfg, slice_s=None):
     """End our process group cleanly if the shared laptop becomes active, loses mains, or uses its disk slice."""
     limit = int(cfg.get("slice_s") or 0) if slice_s is None else int(slice_s)
@@ -363,7 +368,7 @@ def guarded_copy(args, handle, cfg, slice_s=None):
                     handle.flush()
                     return subprocess.CompletedProcess(args, 75)
                 if not may_run(cfg):
-                    handle.write("\nDeferred: laptop activity, power or network changed; partial copy retained.\n")
+                    handle.write(STOP_NOTE + ", power or network changed; partial copy retained.\n")
                     handle.flush()
                     return subprocess.CompletedProcess(args, 75)
     finally:
@@ -496,13 +501,31 @@ def selection_args(exclude_file):
             "--exclude-from", str(exclude_file)]
 
 
-def whole_bytes(cfg, exclude_file, sources, log):
-    """What a set would send if the hub held none of it, measured on this Mac without the hub's drive.
-    No copy of the set can need more. None when it could not be measured."""
+def whole_stats(cfg, exclude_file, sources, log):
+    """What a set would send if the hub held none of it, measured on this Mac without the hub's drive: its
+    `bytes` and `files`. No copy of the set can need more. Empty when it could not be measured."""
     with tempfile.TemporaryDirectory(prefix="home-mirror-") as empty, log.open("w") as handle:
         done = guarded_copy([RSYNC, "-aHX", "--stats", "--dry-run", *selection_args(exclude_file), "--relative",
                              *[f"{HOME}/./{rel}" for rel in sources], empty + "/"], handle, dict(cfg, slice_s=0))
-    return stats(log.read_text(errors="replace")).get("bytes") if done.returncode in (0, 24) else None
+    found = stats(log.read_text(errors="replace")) if done.returncode in (0, 24) else {}
+    return found if "bytes" in found else {}
+
+
+def whole_bytes(cfg, exclude_file, sources, log):
+    return whole_stats(cfg, exclude_file, sources, log).get("bytes")
+
+
+def size_set(cfg, exclude_file, rec, shared):
+    """Measure one set, at most once a run, and keep what was found in its record. Its bytes, or None."""
+    sized = shared.setdefault("sized", {})
+    if rec["name"] not in sized:
+        log = set_logs(rec["name"])[0]
+        log.parent.mkdir(parents=True, exist_ok=True)
+        found = whole_stats(cfg, exclude_file, rec["paths"], log)
+        if found:
+            rec.update(whole_bytes=found["bytes"], whole_files=found.get("files", 0))
+        sized[rec["name"]] = found.get("bytes")
+    return sized[rec["name"]]
 
 
 def stats(text):
@@ -548,7 +571,11 @@ def replica_rows(cfg, status, entries, held_at=None):
         return max([when for p, when in wrote if p == top or p.startswith(top + "/")], default=0)
 
     skip = set(excepted(cfg["exclude"]))
-    copied = [p for p in (personal.get("copied_paths") or []) if personal.get("total_bytes") and newest(p)
+    # A set whose files are all cloud placeholders copies without error and holds nothing. Placement counts no
+    # copy of 0 bytes, so a row carries its own set's size, never the whole pass's.
+    size = {p: s.get("total_bytes") or 0 for s in personal.get("sets") or [] if s.get("last_success_epoch")
+            for p in s.get("paths") or []}
+    copied = [p for p in (personal.get("copied_paths") or []) if size.get(p) and newest(p)
               and not any(p == e or p.startswith(e + "/") for e in skip)]
     found = []
     for name in sorted(entries) if full_pass else []:
@@ -556,11 +583,11 @@ def replica_rows(cfg, status, entries, held_at=None):
             continue
         found.append((name, max(full_pass, newest(name)), status["total_bytes"]))
     tops = {name for name, _, _ in found}
-    found += [(p, newest(p), personal["total_bytes"]) for p in copied if p.split("/")[0] not in tops]
+    found += [(p, newest(p), size[p]) for p in copied if p.split("/")[0] not in tops]
     rows = []
-    for path, since, size in found:
+    for path, since, held_bytes in found:
         inner = sorted(e for e in skip if e.startswith(path + "/"))
-        base = {"path": path, "bytes": size, "verified": True, "except": inner, "pass": since}
+        base = {"path": path, "bytes": held_bytes, "verified": True, "except": inner, "pass": since}
         rows.append(dict(base, volume=cfg.get("volume") or cfg["hub"], encrypted=bool(cfg.get("encrypted"))))
         when = held(since)
         if when and when >= since:
@@ -688,9 +715,7 @@ def copy_pass(cfg, rec, save, now, dry, shared, sources=None, promised=0.0):
         if free is not None and (known is None or needed_gb(cfg, known) <= free):
             rec["state"] = "preflight: measuring on this Mac"
             save()
-            whole = whole_bytes(cfg, exclude_file, sources, plan_log)
-            if whole is not None:
-                rec["whole_bytes"] = whole
+            whole = size_set(cfg, exclude_file, rec, shared)
     if whole is not None and needed_gb(cfg, whole) <= free:
         needed = needed_gb(cfg, whole)
         capacity(rec, free, needed)
@@ -798,15 +823,84 @@ def size_sets(cfg, todo, save, now, shared):
         rec["state"] = "measuring on this Mac"
         save()
         log = set_logs(rec["name"])[0]
-        log.parent.mkdir(parents=True, exist_ok=True)
-        size = whole_bytes(cfg, exclude_file, rec["paths"], log)
-        if size is None and "\nDeferred: laptop activity" in log.read_text(errors="replace"):
+        if size_set(cfg, exclude_file, rec, shared) is None and STOP_NOTE in log.read_text(errors="replace"):
             return False
         rec.update(state=before, measured_epoch=now)
-        if size is not None:
-            rec["whole_bytes"] = size
         save()
     return True
+
+
+# Every copy waits its turn for the hub's disk, a set of seconds as long as one of hours. On 31 Dec 2026 a turn
+# came after about two hours: one laptop's 14 small sets took 26 hours of a 20-hour cycle, so its large sets had
+# no turn at all. Small sets that are due therefore go as one copy. The limits keep it short: the time it takes
+# at `bwlimit_kib` (a shared laptop picked up part-way credits none of its sets), the bytes, and the files, since
+# very many small ones are slow on the hub's disk whatever their size.
+BATCH_S, BATCH_BYTES, BATCH_FILES = 900, 2 * 10**9, 20_000
+
+
+def batch_with(cfg, rec, later, free, save, now, shared):
+    """The sets that share one turn at the hub's disk: REC, when it is small, and the small ones after it. Only REC
+    when it is large, or nothing after it fits. A set whose last copy failed goes alone, so that it cannot fail
+    the others. An empty set rides along: it is not credited without the hub."""
+    limit = min(BATCH_BYTES, int(cfg.get("bwlimit_kib") or 0) * 1024 * BATCH_S or BATCH_BYTES)
+
+    def ruled_out(s):
+        return s.get("alone") or (s.get("whole_bytes") or 0) > limit or (s.get("whole_files") or 0) > BATCH_FILES
+
+    later = [s for s in later if not ruled_out(s) and not str(s.get("state")).startswith("waiting for space")
+             and (s.get("whole_bytes") is not None or not 0 <= now - int(s.get("measured_epoch") or 0) < REMEASURE_S)]
+    if ruled_out(rec) or not later:
+        return [rec]
+    exclude_file = exclude_list(cfg, rec, save, shared)
+    if "failed" in shared:
+        return [rec]   # its own copy reports it
+    batch, size, files = [], 0, 0
+    for s in [rec, *later]:
+        before = s.get("state")
+        s["state"] = "measuring on this Mac"
+        save()
+        got = size_set(cfg, exclude_file, s, shared)
+        s["state"] = before
+        if got is None and STOP_NOTE in set_logs(s["name"])[0].read_text(errors="replace"):
+            break   # the laptop is wanted: the copy sees that too, and stops
+        s["measured_epoch"] = now
+        if got is not None and not ruled_out(s) and size + got <= limit and files + s["whole_files"] <= BATCH_FILES \
+                and needed_gb(cfg, size + got) <= free:
+            batch.append(s)
+            size, files = size + got, files + s["whole_files"]
+        elif s is rec:
+            break
+    save()
+    return batch if batch[:1] == [rec] else [rec]
+
+
+def copy_batch(cfg, personal, batch, save, now, shared):
+    """Copy several small sets as one, and record the outcome in each: rsync gives one answer for all, so a
+    failure or a stop credits none of them. Each keeps the size measured for it on this Mac."""
+    paths = list(dict.fromkeys(p for s in batch for p in s["paths"]))
+    whole = {"name": "small sets together", "sets": [s["name"] for s in batch],
+             "paths": [p for p in paths if not any(p.startswith(q + "/") for q in paths)]}
+    shared.setdefault("sized", {})[whole["name"]] = sum(s["whole_bytes"] for s in batch)
+
+    def show():
+        for s in batch:
+            s["state"] = whole.get("state") or "queued"
+        save()
+
+    copy_pass(cfg, whole, show, now, False, shared, sources=whole["paths"])
+    for s in batch:
+        for old_result in ("rc", "duration_s", "files", "bytes"):   # known for the batch only: see last_batch
+            s.pop(old_result, None)
+        s.update(attempt_epoch=now, state=whole["state"], planned_bytes=s["whole_bytes"])
+        if whole.get("rc") is not None:
+            s["rc"] = whole["rc"]
+        if whole["state"] == "ok":
+            s.update(last_success_epoch=whole["last_success_epoch"], total_bytes=s["whole_bytes"])
+            s.setdefault("first_success_epoch", s["last_success_epoch"])
+            s.pop("slice_hits", None)
+        elif whole.get("slice_hits"):
+            turn_used(s)
+    personal["last_batch"] = {k: v for k, v in whole.items() if k not in ("name", "paths", "whole_bytes", "whole_files")}
 
 
 def personal_walk(cfg, personal, todo, free, save, now, dry, force, shared):
@@ -815,21 +909,36 @@ def personal_walk(cfg, personal, todo, free, save, now, dry, force, shared):
     with the room it needs recorded, and the walk goes on, so a large set never holds back the
     small ones after it. A set that uses its slice, or is asked to yield, ends the walk for this
     run: the sets already copied are not due next time, so the next run resumes at that set.
+    Small sets go together, in one turn at the hub's disk (`batch_with`).
     Returns (that set or None, the free space now)."""
-    promised = 0.0
+    promised, had = 0.0, set()
     for index, rec in enumerate(todo):
+        if id(rec) in had:
+            continue
         if free - promised < float(cfg["min_free_gb"]):
             capacity(rec, free - promised, float(cfg["min_free_gb"]))
             rec["state"] = f"skipped: {free - promised:.0f} GB free at the destination (floor {cfg['min_free_gb']})"
             continue
         if not force and not dry and still_waiting(cfg, rec, free, now):
             continue
-        copy_pass(cfg, rec, save, now, dry, shared, sources=rec["paths"], promised=promised)
+        batch = [rec] if dry else batch_with(cfg, rec, [s for s in todo[index + 1:] if id(s) not in had], free,
+                                             save, now, shared)
+        had.update(id(s) for s in batch)
+        if len(batch) > 1:
+            copy_batch(cfg, personal, batch, save, now, shared)
+        else:
+            copy_pass(cfg, rec, save, now, dry, shared, sources=rec["paths"], promised=promised)
+        for s in batch:
+            if s["state"].startswith("failed"):
+                s["alone"] = True
+            elif s["state"] == "ok":
+                s.pop("alone", None)
         if rec.get("rc") is not None:
             personal["rc"] = rec["rc"]
         if rec.get("rc") == 75 or rec["state"].startswith("deferred"):
             for later in todo[index + 1:]:
-                later["state"] = f"queued: {rec['name']} goes first"
+                if id(later) not in had:
+                    later["state"] = f"queued: {rec['name']} goes first"
             return rec, free
         if rec["state"].startswith("dry run"):
             promised += rec["planned_bytes"] / 1e9
@@ -837,7 +946,8 @@ def personal_walk(cfg, personal, todo, free, save, now, dry, force, shared):
             free = remote_free_gb(cfg)
             if free is None:
                 for later in todo[index + 1:]:
-                    later["state"] = "skipped: hub unreachable or destination missing"
+                    if id(later) not in had:
+                        later["state"] = "skipped: hub unreachable or destination missing"
                 return None, None
     return None, free
 

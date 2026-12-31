@@ -89,6 +89,16 @@ recorded as waiting, with the room it needs, and the sets after it still go: one
 holds back the small ones. A set's waiting answer is kept for `preflight_cache_h` (6 hours) so
 it is not planned again to learn the same thing; that never puts off another set.
 
+Every copy waits its turn for the hub's disk, which can take hours, however little it has to send.
+So the small sets that are due go together, as one copy in one turn: the first due set that is
+small, and the small ones after it, up to 15 minutes at `bwlimit_kib`, 2 GB and 20,000 files in
+all, measured on the laptop. rsync gives one answer for all of them, so a failure or a stop
+credits none; after a failure each goes alone until it has gone through, so one unreadable file
+cannot hold back the rest. A set with nothing to send still goes to the hub: on a laptop whose
+files are cloud placeholders "nothing" is not proof of a copy. `personal.last_batch` names the
+sets, the outcome and what was sent. Placement gets a row only for a set that held bytes, with
+that set's own size.
+
 Each set copies into the same tree the full pass uses, at the same paths, so the full pass sends
 none of it again; the excludes and the placeholder rule apply unchanged. Like the full pass a set
 gives up the hub's disk slot after `slice_s`. That ends the personal pass for the run and the

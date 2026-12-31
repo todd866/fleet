@@ -573,6 +573,7 @@ class PersonalPass(unittest.TestCase):
         self.cfg = dict(CFG, require_ac=False, skip_dataless=[], slice_s=1800, first_pass_free_gb=850,
                         exclude=["/Library/Caches/", "/Pictures/Old/"])
         self.calls, self.free, self.to_send = [], 0.0, dict(SIZES)
+        self.count = {}   # files per folder in a local measure (5 where not named)
         self.measured, self.can_measure = [], False   # most tests are about the plan made on the hub
         self.patches = [patch.object(M, "STATE", self.state), patch.object(M, "HOME", self.home),
                         patch.object(M, "METERED", self.state / "METERED_LINK")]
@@ -584,7 +585,7 @@ class PersonalPass(unittest.TestCase):
             item.stop()
         self.tmp.cleanup()
 
-    def run_once(self, free=None, stops=None, dry=False, full=True, **cfg):
+    def run_once(self, free=None, stops=None, dry=False, full=True, force=False, **cfg):
         """One run. `free` sets the hub's free GB; `stops` maps a set's path (or "full") to how its copy ends."""
         if free is not None:
             self.free = float(free)
@@ -597,7 +598,8 @@ class PersonalPass(unittest.TestCase):
                 if "measure" in (stops or {}):
                     handle.write(stops["measure"][1])
                     return SimpleNamespace(returncode=stops["measure"][0])
-                handle.write(f"Total transferred file size: {sum(SIZES[s] for s in sources) * GB:,} bytes\n")
+                handle.write(f"Number of regular files transferred: {sum(self.count.get(s, 5) for s in sources):,}\n"
+                             f"Total transferred file size: {sum(SIZES[s] for s in sources) * GB:,} bytes\n")
                 return SimpleNamespace(returncode=0 if self.can_measure else 23)
             step = "plan" if "--dry-run" in args else "copy"
             self.calls.append((which, step, args, used_cfg.get("slice_s")))
@@ -615,7 +617,7 @@ class PersonalPass(unittest.TestCase):
 
         with patch.object(M, "remote_free_gb", side_effect=lambda cfg: self.free), \
              patch.object(M, "guarded_copy", side_effect=fake_copy):
-            status = M.run_once(dict(self.cfg, **cfg), dry=dry, full=full)
+            status = M.run_once(dict(self.cfg, **cfg), force=force, dry=dry, full=full)
         if not dry:
             M.write_status(status)
         return status
@@ -693,6 +695,92 @@ class PersonalPass(unittest.TestCase):
         self.assertEqual({w: turns[w] for w in turns if w in ("Documents", "Music/Liked")},
                          {"Documents": 1800, "Music/Liked": 5400})
         self.assertEqual(M.turn_s(dict(slice_s=0), 1), 0)   # no slices at all stays no slices
+
+    def small_sets(self, limit=40, **cfg):
+        """Projects (400) is too big to share a turn; Documents (20) and Music (10) fit in one."""
+        self.can_measure = True
+        limits = patch.object(M, "BATCH_BYTES", limit * GB)
+        limits.start()
+        self.addCleanup(limits.stop)
+        self.cfg.update(cfg)
+
+    def test_small_sets_share_one_turn_and_each_is_credited_with_its_own_size(self):
+        self.small_sets()
+        st = self.run_once(free=2000, full=False)
+        self.assertEqual(self.steps(), [("Projects", "copy"), ("Documents,Music/Liked", "copy")])
+        args = self.calls[1][2]
+        self.assertEqual(args[-3:], [f"{self.home}/./Documents", f"{self.home}/./Music/Liked",
+                                     "hub:/Volumes/D/laptop-home/"])
+        self.assertIn("-ge " + str(int((30 * 1.1 + 40) * 1e9 / 1024)), args[args.index("--rsync-path") + 1])
+        projects, documents, music = st["personal"]["sets"]
+        self.assertEqual([(s["state"], s["total_bytes"]) for s in (documents, music)], [("ok", 20 * GB), ("ok", 10 * GB)])
+        self.assertTrue(documents["last_success_epoch"] and music["first_success_epoch"])
+        self.assertEqual(st["personal"]["total_bytes"], 430 * GB)   # what each holds, not the batch once per set
+        self.assertEqual({k: st["personal"]["last_batch"][k] for k in ("sets", "state", "bytes")},
+                         {"sets": ["Documents", "Music"], "state": "ok", "bytes": 30 * GB})
+
+    def test_sets_too_long_for_a_shared_turn_go_alone(self):
+        self.small_sets(limit=25)   # the two together are 30
+        self.run_once(free=2000, full=False)
+        self.assertEqual(self.steps(), [("Projects", "copy"), ("Documents", "copy"), ("Music/Liked", "copy")])
+
+    def test_a_shared_turn_is_bounded_by_the_time_it_takes_at_this_macs_speed(self):
+        # 30 GB in BATCH_S needs 32,552 KiB/s or more.
+        for kib, copies in ((32000, ["Documents", "Music/Liked"]), (33000, ["Documents,Music/Liked"])):
+            with self.subTest(kib=kib), tempfile.TemporaryDirectory() as state, \
+                 patch.object(M, "STATE", Path(state)), patch.object(M, "BATCH_S", 900):
+                self.small_sets(bwlimit_kib=kib)
+                self.calls.clear()
+                self.run_once(free=2000, full=False)
+                self.assertEqual([w for w, step in self.steps() if step == "copy"], ["Projects", *copies])
+
+    def test_a_set_of_very_many_small_files_goes_alone(self):
+        self.small_sets()
+        self.count["Documents"] = M.BATCH_FILES + 1   # few bytes, hours of a slow disk
+        self.run_once(free=2000, full=False)
+        self.assertEqual(self.steps(), [("Projects", "copy"), ("Documents", "copy"), ("Music/Liked", "copy")])
+
+    def test_sets_that_only_fit_one_by_one_are_not_added_up(self):
+        self.small_sets()
+        self.run_once(free=65, full=False)   # 20 needs 62 with the reserve; both need 73
+        self.assertNotIn(("Documents,Music/Liked", "copy"), self.steps())
+        self.assertIn(("Documents", "copy"), self.steps())
+
+    def test_a_failed_batch_credits_no_set_and_each_then_goes_alone(self):
+        self.small_sets()
+        st = self.run_once(free=2000, full=False, stops={"Documents,Music/Liked": (23, "some files could not be read\n")})
+        self.assertTrue(all(self.states(st)[n].startswith("failed: rsync exit 23") for n in ("Documents", "Music")))
+        self.assertFalse(any(s.get("last_success_epoch") for s in st["personal"]["sets"][1:]))
+        self.calls.clear()
+        st = self.run_once(full=False, stops={"Music/Liked": (23, "")})   # the bad one no longer holds back the good one
+        self.assertEqual(self.steps(), [("Documents", "copy"), ("Music/Liked", "copy")])
+        self.assertEqual(self.states(st)["Documents"], "ok")
+        self.calls.clear()
+        self.run_once(full=False, force=True)   # Documents may share again, Music not until it has gone through
+        self.assertEqual([w for w, step in self.steps() if step == "copy"], ["Projects", "Documents", "Music/Liked"])
+
+    def test_a_batch_stopped_part_way_credits_no_set_and_each_has_used_a_turn(self):
+        self.small_sets()
+        st = self.run_once(free=2000, stops={"Documents,Music/Liked": SLICE})
+        self.assertEqual([(s["state"], s["slice_hits"]) for s in st["personal"]["sets"][1:]],
+                         [("slice used, continues", 1)] * 2)
+        self.assertNotIn("full", [w for w, _ in self.steps()])   # the turn is given up, as for one set
+        self.assertFalse(any(s.get("last_success_epoch") for s in st["personal"]["sets"][1:]))
+
+    def test_a_set_inside_another_in_the_same_batch_is_sent_once(self):
+        self.small_sets()
+        (self.home / "Documents/Scans").mkdir()
+        self.placement.write_text(PLACEMENT + '\n[[dataset]]\nname = "Scans"\nclass = "personal-unique"\n'
+                                              'paths = ["Documents/Scans"]\n')
+        st = self.run_once(free=2000, full=False)
+        self.assertEqual(self.steps(), [("Projects", "copy"), ("Documents,Music/Liked", "copy")])
+        self.assertEqual(self.states(st)["Scans"], "ok")
+
+    def test_an_empty_set_rides_along_and_is_not_credited_without_the_hub(self):
+        self.small_sets()
+        with patch.dict(SIZES, {"Documents": 0}):
+            st = self.run_once(free=2000, full=False, stops={"Documents,Music/Liked": STOPPED})
+        self.assertNotIn("last_success_epoch", st["personal"]["sets"][1])
 
     def test_a_set_that_fits_whole_waits_for_the_drive_once_not_twice(self):
         self.can_measure = True
@@ -977,14 +1065,14 @@ class PersonalPass(unittest.TestCase):
 
 def sets(**last):
     """Per-set records: name -> (paths, last good copy or None)."""
-    return [dict({"name": name, "paths": paths}, **({"last_success_epoch": when, "state": "ok"} if when
+    return [dict({"name": name, "paths": paths}, **({"last_success_epoch": when, "state": "ok", "total_bytes": 7} if when
                                                     else {"state": "waiting for space: too big"}))
             for name, (paths, when) in last.items()]
 
 
 class PersonalReplicas(unittest.TestCase):
     CFG = dict(Replicas.CFG, exclude=["/Library/Caches/", "/.claude/tmp/", "/Music/Radio/"])
-    PERSONAL = {"total_bytes": 7, "copied_paths": [".claude", "Documents", "Music/Liked"],
+    PERSONAL = {"total_bytes": 21, "copied_paths": [".claude", "Documents", "Music/Liked"],
                 "sets": sets(Agents=([".claude"], 200), Documents=(["Documents"], 200),
                              Music=(["Music/Liked"], 300), Projects=(["Projects"], None))}
 
@@ -1001,6 +1089,13 @@ class PersonalReplicas(unittest.TestCase):
         self.assertEqual(rows[0]["except"], [".claude/tmp"])
         none = dict(self.PERSONAL, sets=sets(Projects=(["Projects"], None)), copied_paths=[])
         self.assertEqual(M.replica_rows(self.CFG, {"personal": none}, ["Projects"]), [])
+
+    def test_a_set_that_held_nothing_is_no_copy_however_much_the_others_held(self):
+        # On a Mac whose files are all cloud placeholders a set's copy succeeds and holds no file.
+        personal = dict(self.PERSONAL, sets=[dict(s, total_bytes=0) if s["name"] == "Documents" else s
+                                             for s in self.PERSONAL["sets"]])
+        rows = M.replica_rows(self.CFG, {"personal": personal}, [])
+        self.assertEqual([(r["path"], r["bytes"]) for r in rows], [(".claude", 7), ("Music/Liked", 7)])
 
     def test_a_set_is_not_off_site_until_the_hubs_backup_has_run_after_its_own_copy(self):
         st = {"personal": self.PERSONAL}
