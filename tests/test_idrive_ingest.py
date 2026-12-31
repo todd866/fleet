@@ -859,9 +859,20 @@ class CompareIndex(unittest.TestCase):
         (logs / '-20_Success_Manual').write_text(row('SUCCESS', 'FULL', '/backup/H/c'))       # an odd name is no log
         (logs / '50_Success_Manual').write_text(row('SUCCESS', 'FULL', '/backup/H/c'))
         listed = [b'/backup/H/a [1].txt', b'/backup/H/b', b'/backup/H/c', b'/backup/H/new']
-        sent = lambda wanted: self.C.sent_since(str(self.tmp), 200, wanted)
-        out = self.C.compare(listed, self.index([]), lambda missing: ({p: 300 if p.endswith(b'new') else 5 for p in missing}, set()), 200, sent)
+        dates = lambda missing: ({p: 300 if p.endswith(b'new') else 5 for p in missing}, set())
+        out = self.C.compare(listed, self.index([]), dates, 200, *self.C.logged(str(self.tmp), 200))
         self.assertEqual((out['held'], out['sent'], out['newer'], out['older_files']), (0, 1, 1, ['/backup/H/b', '/backup/H/c']))
+
+    def test_a_file_the_log_only_names_as_failed_is_not_held_whatever_the_index_says(self):
+        """31 Dec 2026: the index had 1 for 4,000 files that the run's log names as failed and never as sent."""
+        logs = self.tmp / 'LOGS'; logs.mkdir()
+        (logs / '103_Success*_Manual').write_text(
+            '[x] [FAILED] [/backup/H/a] Reason : no.\n[x] [FAILED] [/backup/H/Icon\r]\n[x] [FAILED] [/backup/H/b] Reason : no.\n'
+            '[x] [SUCCESS] [FULL] [/backup/H/b] [1 KB]\n')
+        listed = ['/backup/H/a', '/backup/H/b', '/backup/H/c', '/backup/H/Icon\r']
+        out = self.C.compare([p.encode() for p in listed], self.index(listed), lambda missing: ({p: 5 for p in missing}, set()), 200,
+                             *self.C.logged(str(self.tmp), 200))
+        self.assertEqual((out['held'], out['sent'], out['older_files']), (2, 0, ['/backup/H/Icon\r', '/backup/H/a']))
 
     def test_a_file_nobody_could_date_is_not_taken_for_gone(self):
         self.assertEqual(self.compare(['/backup/H/x'], [], {})['older'], 1)

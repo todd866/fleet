@@ -4,7 +4,8 @@
   python3 - CONTAINER SINCE LISTING < compare-index.py      prints one JSON line
 
 The client keeps an index of what it looked at (cdp.ibenc_2.0, SQLite): ibfolder holds full folder names and ibfile the
-names in each, both in single quotes; BACKUP_STATUS is 1 for a file IDrive holds. Every path LISTING prints in the
+names in each, both in single quotes; BACKUP_STATUS is 1 for a file IDrive holds. The run's own log goes before it: a
+file the log names as failed and never as sent is not held, whatever the index says. Every path LISTING prints in the
 container is looked up there. A file that is not held is `newer` when it was created or changed after SINCE, `gone` when
 it is seen to have left the disk meanwhile, `sent` when the run's own log says it was sent (the index keeps 0 for nearly
 every changed file it sends), and `older` otherwise: a file the run should have sent and did not. A listing
@@ -24,6 +25,7 @@ EXAMPLES = 50
 TOO_MANY = 200_000      # files not held: that is no backup, whatever their dates
 DATES_FOR_S = '1800'
 SENT_LINE = re.compile(rb'\[SUCCESS\] \[[^\]]*\] \[(/.*)\] \[[^\[\]]*\]\s*$')
+FAILED_LINE = re.compile(rb'\[FAILED\] \[(/.*?)\](?= Reason : |\s*$)')
 
 
 class TooMany(Exception):
@@ -72,31 +74,36 @@ def paths(stream):
         raise CutOff('the listing was cut off')
 
 
-def sent_since(folder, since, wanted):
-    """Which of these files the logs of runs that began at `since` or later list as sent. A log is named EPOCH_STATUS_KIND;
-    the client names it some seconds after its start. A name with a line break in it is not found, and so stays missing."""
-    found = set()
+def logged(folder, since):
+    """The files that the logs of runs that began at `since` or later list as sent, and those listed only as failed. A log
+    is named EPOCH_STATUS_KIND; the client names it some seconds after its start. A name with a line break in it is in
+    neither: the index alone speaks for it."""
+    sent, failed = set(), set()
     for log in glob.glob(glob.escape(folder) + '/LOGS/[0-9]*_*'):
         if int(os.path.basename(log).split('_')[0]) < since - 120:
             continue
         with open(log, 'rb') as lines:
-            found.update(hit.group(1) for hit in map(SENT_LINE.search, lines) if hit and hit.group(1) in wanted)
-    return found
+            for line in lines:
+                if hit := SENT_LINE.search(line):
+                    sent.add(hit.group(1))
+                elif hit := FAILED_LINE.search(line):
+                    failed.add(hit.group(1))
+    return sent, failed - sent
 
 
-def compare(listing, held, changed, since, sent=lambda wanted: set()):
+def compare(listing, held, changed, since, sent=frozenset(), failed=frozenset()):
     files, missing = 0, []
     for path in listing:
         files += 1
         folder, name = path.rsplit(b'/', 1)
-        if name not in held(folder + b'/'):
+        if path in failed or name not in held(folder + b'/'):
             missing.append(path)
             if len(missing) > TOO_MANY:
                 raise TooMany
     when, gone = changed(missing) if missing else ({}, set())
     older = {p for p in missing if p not in gone and when.get(p, 0) < since}      # no date and not gone: unexplained
     newer = len(missing) - len(gone) - len(older)
-    went = sent(older) if older else set()
+    went = older & sent
     older = sorted(older - went)
     folders = collections.Counter(p.rsplit(b'/', 1)[0] for p in older)
     return {'files': files, 'held': files - len(missing), 'newer': newer, 'gone': len(gone), 'sent': len(went), 'older': len(older),
@@ -128,8 +135,7 @@ def main(container, since, listing):
     before = state(found[0])
     with subprocess.Popen(['docker', 'exec', container, 'sh', '-c', listing], stdout=subprocess.PIPE, stderr=subprocess.PIPE) as find:
         try:
-            result = compare(paths(find.stdout), index(found[0]), changed, int(since),
-                             lambda wanted: sent_since(os.path.dirname(found[0]), int(since), wanted))
+            result = compare(paths(find.stdout), index(found[0]), changed, int(since), *logged(os.path.dirname(found[0]), int(since)))
             complaints = os.fsdecode(find.stderr.read()).strip().splitlines()
         except CutOff:
             result = None

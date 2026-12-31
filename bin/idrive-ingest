@@ -1259,8 +1259,8 @@ def whole_pass(cfg, start, last, count, compared, slow, took, now):
     could not be counted for another reason has no pass. `failures` names every file IDrive refused, for whoever has to
     find it elsewhere.
     The client's summary can leave out files that its own log lists as FAILED (31 Dec 2026, 3.2 million files: 72 in the
-    summary, 166 neither sent nor there). What it did not send is then counted from the other totals, as long as the log
-    names at least that many files."""
+    summary, 166 by its other totals). The other totals then count, as long as the log names at least that many files.
+    `failed` is the client's own sum, not what IDrive lacks: that is for `compared` to say."""
     paths = [r['path'] for r in (start.get('source_paths') or {}).values()]
     considered, sent, present, reported = (_count(last.get(k)) for k in ('considered', 'backed_up', 'present', 'failed'))
     if (count is None and not slow or not whole_sources(cfg, paths) or took < LONG_RUN_S or last.get('status') not in ('Success', 'Success*')
