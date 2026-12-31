@@ -447,6 +447,22 @@ def spec_hash(cfg, sources):
     return hashlib.sha256(body.encode()).hexdigest()[:16]
 
 
+def spec_as_started(cfg, sources, start):
+    """The spec now, or the run's own when all that differs is that masked folders have gone since it began. A build
+    folder in a home comes and goes, and one that is gone holds nothing the run could have missed; without this a run of
+    two days would not count because a worktree was tidied up."""
+    now, began = spec_hash(cfg, sources), start.get("source_paths") or {}
+    if start.get("spec") in (None, now) or {s["name"]: s["path"] for s in sources} != {n: r.get("path") for n, r in began.items()}:
+        return now
+    then = [dict(s, masks=began[s["name"]].get("masks") or []) for s in sources]
+    left = [(s["path"], mask) for s, old in zip(sources, then) for mask in set(old["masks"]) - set(s["masks"])]
+    asked = {(expand(s["path"]), str(m.get("path") if isinstance(m, dict) else m).strip("/")) for s in cfg["sources"]
+             for m in list(cfg.get("mask_everywhere") or []) + list(s.get("mask") or [])}
+    new = any(set(s["masks"]) - set(old["masks"]) for s, old in zip(sources, then))   # not masked in the run: it may have been sent
+    gone = not new and all((path, mask) in asked and not os.path.lexists(os.path.join(path, mask)) for path, mask in left)
+    return start["spec"] if gone and spec_hash(cfg, then) == start["spec"] else now
+
+
 def parse_runs(listing, read_log):
     """Finished runs, newest first, from the LOGS listing; `read_log(name)` returns a log's text."""
     rows = []
@@ -1330,8 +1346,16 @@ def choose_scope(cfg, ledger, now, stuck=frozenset()):
             return (hits[0] if hits else len(order), int(stamp))
         asked = [(path, stamp) for path, stamp in sorted(cfg.get('_priority_requests', {}).items(), key=rank)
                  if path not in exact and any(path == root or path.startswith(root + '/') for root in roots)]
-    # A whole drive or home takes a day or more, so it waits until the daily batches have had their turn.
+    def last_start(name, record):
+        """When this scope last began, whether or not that run counted."""
+        return max([int(at) for at in (ledger.get('attempts') or {}).get(name) or []]
+                   + [int((ledger.get('gave_up') or {}).get(name) or 0), int((record.get('start') or {}).get('at') or 0)])
+
+    # A whole drive or home takes a day or more, so it waits until the daily batches have had their turn. Among those, the
+    # one that has waited longest since its last run goes first, or a run without a result would be repeated for days
+    # while another drive has never had one (31 Dec 2026).
     whole = [item for item in asked if whole_sources(cfg, [item[0]])]
+    turns = []
     for item in asked:
         if item not in whole and (scope := requested_scope(*item)):
             return scope
@@ -1346,11 +1370,14 @@ def choose_scope(cfg, ledger, now, stuck=frozenset()):
                 or requested > int((record.get('start') or {}).get('at') or 0)):
             scoped = priority_config(cfg, batch)
             scoped['every_h'] = 0  # the cycle receipt, not the previous bulk success, gates this batch
-            return batch['name'], scoped
+            quick = record and int(record['completed_at']) - int((record.get('start') or {}).get('at') or 0) < LONG_RUN_S
+            if quick or not whole_sources(cfg, batch['paths']):
+                return batch['name'], scoped
+            turns.append((last_start(batch['name'], record), (batch['name'], scoped)))
     for item in whole:
         if scope := requested_scope(*item):
-            return scope
-    return 'bulk', cfg
+            turns.append((last_start(scope[0], finished(scope[0], [item[0]])), scope))
+    return min(turns, key=lambda turn: turn[0])[1] if turns else ('bulk', cfg)
 
 
 def apply_receipts(status, ledger):
@@ -1420,7 +1447,7 @@ def cycle(cfg, dry=False):
         # scope is still due.
         observed.update(running=False, container=False, host_vm='down', progress=None, last_start={'stopped': now})
     phase_sources = [s for s in plan(phase_cfg, busy=busy(cfg)) if not s['missing'] and not s['waiting']]
-    phase_spec = spec_hash(phase_cfg, phase_sources)
+    phase_spec = spec_as_started(phase_cfg, phase_sources, start)
     last = observed.get('last') or success
     count = passed = None
     # The success must be this scope's own, newest run: one that began just before it can be another scope's.

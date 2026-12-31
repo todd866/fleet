@@ -215,6 +215,10 @@ The offload queue verifies the source and destination again after qualifying clo
 A later bulk run does not erase a valid narrow receipt. Changed masks, paths, missing sources,
 failed files, and stale observations still prevent reclamation.
 
+A batch or request over a whole source takes a day or more, so it waits for the smaller ones (unless its last run took
+less than two hours). Among several that are due,
+the one whose last run began longest ago goes first, whether or not that run counted.
+
 Verified requests run oldest first. `request_order` (a list of host path prefixes) puts matching
 requests ahead of that, for example a folder that is the only copy of a machine before folders still
 held elsewhere. A priority run that ends without a receipt keeps its place and is retried; after three

@@ -972,17 +972,20 @@ class WholePass(unittest.TestCase):
     """30 Dec 2026: a run over a whole drive or home lasts a day or more, and files come and go meanwhile, so its count
     can never be exact. It earned nothing and was scanned again, three times, while the next in the queue had no turn at all."""
 
-    def run_cycle(self, last, count, *, after=30 * 3600, whole=True, requests=None, batches=True, storage=None, phase_name='home', problems=(), compared=None, leave=0, ended=None):
+    def run_cycle(self, last, count, *, after=30 * 3600, whole=True, requests=None, batches=True, storage=None, phase_name='home', problems=(), compared=None, leave=0, ended=None, masked=(), began=(), change=lambda data: None):
         import tempfile, json
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp); (root / 'data/part').mkdir(parents=True); (root / 'other').mkdir(); state = root / 'state'; state.mkdir()
             path = str(root / 'data') if whole else str(root / 'data/part')
-            base = cfg(sources=[{'name': 'A', 'path': str(root / 'data')}, {'name': 'B', 'path': str(root / 'other')}],
+            for name in began:
+                (root / 'data' / name).mkdir(parents=True)
+            base = cfg(sources=[{'name': 'A', 'path': str(root / 'data'), 'mask': [{'path': m, 'why': 'x'} for m in masked]}, {'name': 'B', 'path': str(root / 'other')}],
                        scope_verified_requests=True, bulk_leaves_free=leave,
                        priority_batches=[{'name': 'home', 'paths': [path]}] if batches else [])
             phase = M.priority_config(base, {'paths': [path]}); sources = M.plan(phase); spec = M.spec_hash(phase, sources)
             start = {'at': 100000, 'spec': spec, 'sources': [sources[0]['name']],
-                     'source_paths': {sources[0]['name']: {'path': path, 'masks': []}}}
+                     'source_paths': {sources[0]['name']: {'path': path, 'masks': sources[0]['masks']}}}
+            change(root / 'data')
             last = dict({'epoch': 100002, 'status': 'Success', 'failed': 0}, **last)
             good = last if last['status'] == 'Success' and not last['failed'] else None
             seen = {'running': False, 'last_start': start, 'last': last, 'last_success': good, 'spec': spec,
@@ -1013,6 +1016,29 @@ class WholePass(unittest.TestCase):
         self.assertEqual((ledger['passes']['home']['compared']['older'], ledger['receipts']), (5, {}))
         for found in (self.found(1420, newer=400, older=20), self.found(980, newer=100)):
             self.assertNotIn('passes', self.run_cycle(self.RUN, 0, compared=found)[1])
+
+    def test_a_masked_folder_that_went_during_the_run_does_not_spoil_it(self):
+        """A build folder in a home comes and goes; a run of two days must not be thrown away because one was tidied up."""
+        went = dict(masked=['build', 'kept'], began=['build', 'kept'])
+        for change, counts in ((lambda d: (d / 'build').rmdir(), True), (lambda d: None, True),
+                               (lambda d: (d / 'part').rename(d / 'other'), True),
+                               (lambda d: ((d / 'build').rmdir(), (d / 'build').write_text('')), False)):   # not a folder: sent, or not?
+            _result, ledger = self.run_cycle(self.RUN, 1000, change=change, **went)
+            self.assertEqual('home' in ledger['receipts'], counts)
+        # One that came during the run was not masked, and its files may have been sent: the run is not this scope's.
+        _result, ledger = self.run_cycle(self.RUN, 1000, masked=['build'], change=lambda d: (d / 'build').mkdir())
+        self.assertEqual((ledger['receipts'], ledger.get('passes')), ({}, None))
+
+    def test_a_mask_taken_out_of_the_config_is_not_one_that_went(self):
+        source = {'name': 'A', 'path': '/data', 'masks': []}
+        then = dict(source, masks=['build'])
+        for asked, same in ((['build'], True), ([], False)):
+            c = cfg(sources=[{'name': 'A', 'path': '/data', 'mask': asked}])
+            start = {'spec': M.spec_hash(c, [then]), 'source_paths': {'A': {'path': '/data', 'masks': ['build']}}}
+            self.assertEqual(M.spec_as_started(c, [source], start) == start['spec'], same)
+        start['source_paths']['A']['path'] = '/elsewhere'
+        self.assertNotEqual(M.spec_as_started(c, [source], start), start['spec'])
+        self.assertEqual(M.spec_as_started(c, [source], {}), M.spec_hash(c, [source]))
 
     def test_far_too_many_missing_files_are_named_by_folder(self):
         result, ledger = self.run_cycle(self.RUN, 1000, compared={'many': True, 'older': 9, 'older_places': [['/backup/A/x', 9]]})
@@ -1140,6 +1166,29 @@ class WholePass(unittest.TestCase):
         self.assertEqual(M.cycle_choice(c, ledger, 1000)[0], 'bulk')
         c['_priority_requests']['/home'] = 1001                      # asked for again
         self.assertEqual(M.cycle_choice(c, ledger, 1002)[0], rid('/home'))
+
+    def test_whole_drives_take_turns_whether_or_not_their_run_counted(self):
+        """31 Dec 2026: a drive whose two-day run got no result stood ahead of a home that had never had a run."""
+        rid = 'verified-offload-' + M.hashlib.sha256(b'/home').hexdigest()[:16]
+        c = cfg(sources=[{'name': 'A', 'path': '/data'}, {'name': 'B', 'path': '/more'}, {'name': 'H', 'path': '/home'}],
+                scope_verified_requests=True, _priority_requests={'/home': 50},
+                priority_batches=[{'name': 'a', 'paths': ['/data']}, {'name': 'b', 'paths': ['/more']}, {'name': 'daily', 'paths': ['/data/daily']}])
+        now, ledger = 500_000, {'receipts': {}}
+        self.assertEqual(M.cycle_choice(c, ledger, now)[0], 'daily')             # a small batch first, wherever it is listed
+        ledger['receipts']['daily'] = {'completed_at': now, 'paths': ['/data/daily'], 'start': {'at': now - 5}}
+        self.assertEqual(M.cycle_choice(c, ledger, now)[0], 'a')                 # none has run: as listed
+        ledger['attempts'] = {'a': [100]}
+        self.assertEqual(M.cycle_choice(c, ledger, now)[0], 'b')
+        ledger['attempts']['b'] = [200]
+        self.assertEqual(M.cycle_choice(c, ledger, now)[0], rid)
+        ledger['attempts'][rid] = [300]
+        self.assertEqual(M.cycle_choice(c, ledger, now)[0], 'a')                 # and round again
+        ledger['gave_up'] = {'a': now - M.GIVE_UP_FOR_S}                         # set aside, and back a day later
+        self.assertEqual(M.cycle_choice(c, ledger, now)[0], 'b')
+        ledger['passes'] = {'b': {'completed_at': now - 90_000, 'paths': ['/more'], 'start': {'at': now - 190_000}}}
+        self.assertEqual(M.cycle_choice(c, ledger, now)[0], rid)
+        ledger['passes']['b']['start']['at'] = now - 95_000                      # a source that is done within two hours
+        self.assertEqual(M.cycle_choice(c, ledger, now)[0], 'b')                 # keeps its place among the small ones
 
     def test_a_folder_that_had_its_own_run_does_not_send_its_drive_again(self):
         c = cfg(sources=[{'name': 'A', 'path': '/data'}], scope_verified_requests=True,
