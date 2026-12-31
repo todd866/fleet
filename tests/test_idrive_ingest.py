@@ -814,6 +814,37 @@ class FollowShortRuns(unittest.TestCase):
             self.assertEqual(self.play([None], [600], [self.status(), self.status(last=600)])[0], 2)
 
 
+class DeadQuestion(unittest.TestCase):
+    """31 Dec 2026: the client asked the server for its quota, the answer broke off, and the run waited for it without end."""
+    def test_only_a_question_older_than_two_minutes_is_ended(self):
+        import subprocess
+        asked = []
+        def execute(_cfg, script, timeout=60):
+            asked.append(script)
+            fake = ("pgrep() { printf '11\\n12\\n13\\n'; }; kill() { :; }; "
+                    "ps() { case $4 in 11) echo '  30';; 12) echo ' 400';; esac; }; ")      # 13 has just ended
+            done = subprocess.run(['sh', '-c', fake + script], capture_output=True, text=True)
+            return done.returncode, done.stdout, done.stderr
+        with mock.patch.object(M, 'exec_', side_effect=execute):
+            self.assertEqual(M.drop_dead_question(cfg()), 1)
+        # Its own shell and the client's wrapper carry the same words, but do not begin with the program's path.
+        self.assertIn("pgrep -f '^/opt/IDriveForLinux/idriveIt/idevsutil", asked[0])
+
+    def test_no_answer_from_the_container_ends_nothing(self):
+        with mock.patch.object(M, 'exec_', return_value=(127, '', 'timeout')):
+            self.assertEqual(M.drop_dead_question(cfg()), 0)
+
+    def test_a_waiting_check_ends_it_and_the_room_is_asked_before_a_start(self):
+        import inspect
+        calls = []
+        with mock.patch.multiple(M, backup_age=mock.Mock(side_effect=[20, None]), runs=lambda c: [{'epoch': 600}],
+                                 drop_dead_question=calls.append), mock.patch.object(M.time, 'sleep'):
+            self.assertTrue(M.follow('c', FollowShortRuns.status(), M.time.time() + 1500))
+        self.assertEqual(calls, ['c'])
+        tick = inspect.getsource(M.tick)
+        self.assertLess(tick.index('storage(cfg)'), tick.index('./idrive --backup" /dev/null'))
+
+
 class CycleTransitions(unittest.TestCase):
     def test_priority_success_is_not_a_full_success_when_bulk_starts(self):
         import tempfile,json

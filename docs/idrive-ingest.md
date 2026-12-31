@@ -221,6 +221,10 @@ check that has a problem to report, or finds no run, ends as before. Keep the nu
 interval. It is off unless set; leave it off where a schedule has to stop the client at a fixed time,
 because the check holds `run.lock` while it waits.
 
+Before every run the client asks the server how much room is left, and it sets no limit for the answer. On
+31 Dec 2026 the answer broke off and the run stood for ten minutes with nothing on the line. A check ends
+such a question after two minutes, and the client goes on without it.
+
 `slow_drives: ["/Volumes/Archive"]` names drives whose folders and batches wait until every whole source
 elsewhere (a home on the Mac's own disk) has had one finished run. There is one client, and a scan of
 small files on a slow, busy disk occupies it for hours while almost nothing is sent: on 31 Dec 2026 it

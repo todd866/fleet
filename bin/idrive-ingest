@@ -680,6 +680,18 @@ def runs(cfg):
     return parse_runs(out.split(), read_log)
 
 
+QUESTION_S = 120
+
+
+def drop_dead_question(cfg):
+    """End a client process that asked the server how much room is left and has had no answer for two minutes. The
+    client asks before every run and sets no limit: on 31 Dec 2026 an answer broke off, and the run stood for ten
+    minutes with nothing on the line until that one process was ended; it went on at once. Returns how many."""
+    rc, out, _ = exec_(cfg, f"for p in $(pgrep -f '^{CLIENT}/idriveIt/idevsutil.*getquota'); do s=$(ps -o etimes= -p $p); "
+                            f"[ \"${{s:-0}}\" -ge {QUESTION_S} ] && kill $p && echo $p; done; true", 30)
+    return len(out.split()) if rc == 0 else 0
+
+
 def storage(cfg):
     _rc, out, _ = exec_(cfg, f"cd {CLIENT}/bin && ./idrive --about", 90)
     hit = re.search(r"Storage used:\s*([\d.]+)\s*GB of\s*([\d.]+)\s*GB", out or "")
@@ -924,6 +936,10 @@ def tick(cfg, dry=False, *, publish=True):
     started_at = previous.get("started_at")
     last_start = previous.get("last_start") or {}
     credit_start = last_start
+    if running and not dry and drop_dead_question(cfg):
+        actions.append("ended a question to the server that had no answer")
+    # Asked before a run starts: the run asks the server the same thing first, through the same file.
+    room = storage(cfg) if is_running else None
     if running:
         started_at = now - age
         _rc, size, _e = exec_(cfg, f"stat -c %s {LOGFILE} 2>/dev/null")
@@ -1018,7 +1034,7 @@ def tick(cfg, dry=False, *, publish=True):
         "spec": have_spec,
         "mounted": mounted,
         "sources": [{k: s[k] for k in ("name", "masks", "waiting", "missing")} for s in sources],
-        "storage": (storage(cfg) if is_running else None) or previous.get("storage"),   # no answer: the last known
+        "storage": room or previous.get("storage"),   # no answer: the last known
         "coverage": audit,
         "every_h": cfg["every_h"],
         "count_from": cfg.get("count_from") or None,
@@ -1707,7 +1723,9 @@ def follow(cfg, status, until):
         time.sleep(FOLLOW_EVERY_S)
         try:
             # The client writes its result after the process has gone; judged without it, the run would have no receipt.
-            if backup_age(cfg) is None and int(((runs(cfg) or [{}])[0]).get('epoch') or 0) > before:
+            if backup_age(cfg) is not None:
+                drop_dead_question(cfg)
+            elif int(((runs(cfg) or [{}])[0]).get('epoch') or 0) > before:
                 return True
         except RuntimeError:
             return False
