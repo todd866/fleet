@@ -65,6 +65,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import unicodedata
 
 HOME = pathlib.Path.home()
 CONFIG = pathlib.Path(os.environ.get("HOME_MIRROR_CONFIG", HOME / ".config/fleet/home-mirror.json"))
@@ -523,6 +524,40 @@ def selection_args(exclude_file):
             "--exclude-from", str(exclude_file)]
 
 
+def rules_for(exclude_file, sources, shared):
+    """The run's rule files without the placeholders outside `sources`, for a copy of only those paths. rsync tries
+    each of its files against each rule, and an anchored path elsewhere can never match. On 1 Jan 2027 a laptop with
+    60,000 evicted files gave it 179,000 rules, 0.7 ms for each file: a set without one placeholder was planned for
+    more than half an hour with the hub's drive reserved and idle. The run's own exclude.txt stays complete."""
+    placeholders = shared.get("placeholders")
+    if not placeholders:
+        return exclude_file
+
+    def plain(rel):   # the disk and placement.toml may write one name in two ways; a rule too many costs little
+        return unicodedata.normalize("NFC", rel).casefold().strip("/")
+
+    paths = {plain(rel) for rel in sources}
+
+    def inside(rel):
+        parts = plain(rel).split("/")
+        return any("/".join(parts[:n]) in paths for n in range(1, len(parts) + 1))
+
+    narrow = STATE / "personal/rules/exclude.txt"
+    narrow.parent.mkdir(parents=True, exist_ok=True)
+    write_rules(narrow, shared["lines"], [rel for rel in placeholders if inside(rel)])
+    return narrow
+
+
+def write_rules(exclude_file, lines, placeholders):
+    """exclude.txt and the filter file beside it. A file the cloud has evicted is excluded (never read: that would
+    download it; the Drive backup reads exclude.txt too), but the hub keeps the copy it already has. Without this,
+    --delete-excluded moves the mirror's real copy out to -versions the first time macOS evicts the file
+    ("Optimise Mac Storage"), and the mirror holds only what is local."""
+    patterns = [rsync_pattern(rel) for rel in placeholders]
+    exclude_file.write_text("\n".join([*lines, *patterns]) + "\n")
+    dataless_filter(exclude_file).write_text("".join(f"H {p}\nP {p}\n" for p in patterns))
+
+
 def whole_stats(cfg, exclude_file, sources, log):
     """What a set would send if the hub held none of it, measured on this Mac without the hub's drive: its
     `bytes` and `files`. No copy of the set can need more. Empty when it could not be measured."""
@@ -543,7 +578,7 @@ def size_set(cfg, exclude_file, rec, shared):
     if rec["name"] not in sized:
         log = set_logs(rec["name"])[0]
         log.parent.mkdir(parents=True, exist_ok=True)
-        found = whole_stats(cfg, exclude_file, rec["paths"], log)
+        found = whole_stats(cfg, rules_for(exclude_file, rec["paths"], shared), rec["paths"], log)
         if found:
             rec.update(whole_bytes=found["bytes"], whole_files=found.get("files", 0))
         sized[rec["name"]] = found.get("bytes")
@@ -692,15 +727,8 @@ def exclude_list(cfg, rec, save, shared):
             # The personal sets' logs change while a copy runs and are no part of the home's data.
             own = [rsync_pattern(str((STATE / "personal").relative_to(HOME))) + "/"] if HOME in STATE.parents else []
             placeholders = dataless(HOME, cfg["skip_dataless"])
-            shared.update(lines=list(cfg["exclude"]) + own + [rsync_pattern(rel) for rel in placeholders],
-                          dataless=len(placeholders))
-            exclude_file.write_text("\n".join(shared["lines"]) + "\n")
-            # A file the cloud has evicted is still excluded (never read: that would download it; the
-            # Drive backup reads exclude.txt too), but the hub keeps the copy it already has. Without
-            # this, --delete-excluded moves the mirror's real copy out to -versions the first time
-            # macOS evicts the file ("Optimise Mac Storage"), and the mirror holds only what is local.
-            dataless_filter(exclude_file).write_text(
-                "".join(f"H {p}\nP {p}\n" for p in (rsync_pattern(rel) for rel in placeholders)))
+            write_rules(exclude_file, list(cfg["exclude"]) + own, placeholders)
+            shared.update(lines=list(cfg["exclude"]) + own, placeholders=placeholders, dataless=len(placeholders))
         except (RuntimeError, OSError, subprocess.SubprocessError) as exc:
             shared["failed"] = f"failed: {exc}"
     return exclude_file
@@ -728,6 +756,7 @@ def copy_pass(cfg, rec, save, now, dry, shared, sources=None, promised=0.0):
     if "failed" in shared:
         rec["state"] = shared["failed"]
         return rec
+    rules = exclude_file if sources is None else rules_for(exclude_file, sources, shared)
     stamp = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime(now))
     whole = free = None
     if sources is not None and not dry:
@@ -747,7 +776,7 @@ def copy_pass(cfg, rec, save, now, dry, shared, sources=None, promised=0.0):
         rec["state"] = "preflight: waiting for disk and checking incremental size"
         save()
         with plan_log.open("w") as handle:
-            plan = guarded_copy(rsync_args(cfg, exclude_file, stamp, dry=True, sources=sources), handle,
+            plan = guarded_copy(rsync_args(cfg, rules, stamp, dry=True, sources=sources), handle,
                                 dict(cfg, slice_s=0))
         plan_text = plan_log.read_text(errors="replace")
         planned = stats(plan_text)
@@ -779,7 +808,7 @@ def copy_pass(cfg, rec, save, now, dry, shared, sources=None, promised=0.0):
     save()
     with open(log, "w+") as handle:
         done = guarded_copy(["/usr/bin/caffeinate", "-is",
-                             *rsync_args(cfg, exclude_file, stamp, dry, sources=sources)], handle, cfg)
+                             *rsync_args(cfg, rules, stamp, dry, sources=sources)], handle, cfg)
     text = log.read_text(errors="replace")[-20000:]
     rec.update(stats(text), rc=done.returncode, duration_s=int(time.time()) - now, dataless_skipped=shared["dataless"])
     # 24: some files vanished while copying (a live home): the pass still counts.

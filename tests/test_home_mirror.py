@@ -1074,6 +1074,53 @@ class PersonalPass(unittest.TestCase):
         self.assertTrue(keep.exists())
         self.assertLess(args.index(f"--filter=merge {keep}"), args.index("--exclude-from"))
 
+    def test_a_set_is_given_only_the_placeholders_inside_it(self):
+        """1 Jan 2027: 179,000 rules for 60,000 evicted files, none in the set. Its plan used one core for over half an
+        hour, 0.7 ms for each file, while it held the hub's drive and read nothing from it."""
+        evicted = ["Documents/a[1].pdf", "Documents/Scans/b.pdf", "Documents 2/c.pdf", "Music/Liked/Cafe\u0301.m4a", "Desktop/d.png"]
+        given = {}
+
+        def keep_rules(cfg, exclude_file, sources, log):
+            given[",".join(sources)] = [f.read_text().splitlines() for f in (exclude_file, M.dataless_filter(exclude_file))]
+            log.write_text("")
+            return {}
+
+        with patch.object(M, "dataless", return_value=evicted), patch.object(M, "whole_stats", side_effect=keep_rules):
+            self.run_once(free=2000)
+        own = ["/Library/Caches/", "/Pictures/Old/"]
+        self.assertEqual(given["Projects"], [own, []])
+        inside = ["/Documents/a\\[1\\].pdf", "/Documents/Scans/b.pdf"]
+        self.assertEqual(given["Documents"], [own + inside, [f"{r} {p}" for p in inside for r in "HP"]])
+        self.assertEqual(given["Music/Liked"][0], own + ["/Music/Liked/Cafe\u0301.m4a"])
+        narrow = str(self.state / "personal/rules/exclude.txt")
+        used = {(which, step): args[args.index("--exclude-from") + 1] for which, step, args, _ in self.calls}
+        self.assertEqual({used[(s, step)] for s in ("Projects", "Documents") for step in ("plan", "copy")}, {narrow})
+        # The whole-home copy has every rule, and so has the file the Drive backup reads.
+        self.assertEqual(used[("full", "copy")], str(self.state / "exclude.txt"))
+        self.assertEqual((self.state / "exclude.txt").read_text().splitlines(), own + [M.rsync_pattern(p) for p in evicted])
+        # A batch has the rules of all its sets, and a name written in another way than on the disk still counts.
+        shared = {"lines": own, "placeholders": evicted}
+        rules = M.rules_for(self.state / "exclude.txt", ["documents/scans", "Music/Liked/Caf\u00e9.m4a"], shared)
+        self.assertEqual(rules.read_text().splitlines(), own + ["/Documents/Scans/b.pdf", "/Music/Liked/Cafe\u0301.m4a"])
+        # Nothing is evicted: the run's own list serves.
+        self.assertEqual(M.rules_for(Path("/x"), ["Documents"], {"lines": own, "placeholders": []}), Path("/x"))
+
+    @unittest.skipUnless(os.path.isfile(M.RSYNC), "requires modern rsync")
+    def test_the_hub_keeps_its_copy_of_an_evicted_file_with_the_short_rules(self):
+        hub = Path(self.tmp.name) / "hub"
+        (hub / "Documents").mkdir(parents=True)
+        for name in ("evicted [1].pdf", "deleted.pdf"):
+            (hub / "Documents" / name).write_text("the real copy")
+        (self.home / "Documents/evicted [1].pdf").write_text("placeholder")
+        (self.home / "Documents/new.pdf").write_text("new")
+        rules = M.rules_for(self.state / "exclude.txt", ["Documents"],
+                            {"lines": [], "placeholders": ["Documents/evicted [1].pdf", "Desktop/other.pdf"]})
+        subprocess.run([M.RSYNC, "-a", "--delete", "--delete-excluded", *M.selection_args(rules), "--relative",
+                        f"{self.home}/./Documents", f"{hub}/"], check=True, capture_output=True)
+        self.assertEqual({p.name: p.read_text() for p in (hub / "Documents").iterdir()},
+                         {"evicted [1].pdf": "the real copy", "new.pdf": "new"})
+        self.assertNotIn("Desktop", M.dataless_filter(rules).read_text())
+
     def test_the_list_comes_from_placement_and_a_new_personal_data_set_is_covered(self):
         got = M.personal_sets(self.cfg)
         self.assertEqual(got["sets"], [{"name": "Projects", "paths": ["Projects"]},   # not Games: it can be had again
