@@ -1719,7 +1719,9 @@ def follow(cfg, status, until):
     general run followed: a request interrupts it, and somebody may start a check for one."""
     if not status.get('running') or status.get('problems') or (status.get('cycle') or {}).get('phase') == 'bulk':
         return False
-    before = int((status.get('last') or {}).get('epoch') or 0)
+    # The client lists a run while it goes, as "Running", and renames that entry when it ends: it is no result yet.
+    last = status.get('last') or {}
+    before = int(last.get('epoch') or 0) - (last.get('status') == 'Running')
     due = time.time() + CHECK_EVERY_S
     while time.time() + FOLLOW_EVERY_S < until:
         time.sleep(FOLLOW_EVERY_S)
@@ -1727,8 +1729,10 @@ def follow(cfg, status, until):
             # The client writes its result after the process has gone; judged without it, the run would have no receipt.
             if backup_age(cfg) is not None:
                 drop_dead_question(cfg)
-            elif int(((runs(cfg) or [{}])[0]).get('epoch') or 0) > before:
-                return True
+            else:
+                newest = (runs(cfg) or [{}])[0]
+                if newest.get('status') != 'Running' and int(newest.get('epoch') or 0) > before:
+                    return True
         except RuntimeError:
             return False
         if time.time() >= due:

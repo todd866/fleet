@@ -743,7 +743,8 @@ class FollowRuns(unittest.TestCase):
     """31 Dec 2026: one run per half-hourly check, so 20 runs of a minute each held up a home without a copy for hours."""
     def play(self, ages, results, statuses, **config):
         """main(['tick']) on a clock of its own. `ages`: what backup_age answers in turn (the last answer repeats);
-        `results`: the newest finished run at each look; `statuses`: what each check returns. -> (checks, seconds)."""
+        `results`: the newest entry of the client's list at each look; `statuses`: what each check returns. -> (checks,
+        seconds)."""
         import contextlib, io, json, tempfile
         clock = [1000.0]
         def turn(values):
@@ -759,7 +760,8 @@ class FollowRuns(unittest.TestCase):
             file = Path(tmp) / 'c.json'
             file.write_text(json.dumps(conf))
             with mock.patch.multiple(M, CONFIG=file, STATE=Path(tmp) / 'state', backup_age=turn(ages),
-                                     runs=turn([[{'epoch': e}] if e else None for e in results])), \
+                                     runs=turn([[e if isinstance(e, dict) else {'epoch': e, 'status': 'Success'}] if e else None
+                                                for e in results])), \
                     mock.patch.object(M, 'cycle', side_effect=list(statuses)) as checks, \
                     mock.patch.object(M.time, 'time', side_effect=lambda: clock[0]), \
                     mock.patch.object(M.time, 'sleep', side_effect=lambda s: clock.__setitem__(0, clock[0] + s)), \
@@ -780,6 +782,14 @@ class FollowRuns(unittest.TestCase):
         """The process is gone some seconds before its log is there; the older run's log must not stand in for it."""
         checks, seconds = self.play([None], [500, None, 600], [self.status(), self.status(running=False)], follow_runs_h=4)
         self.assertEqual((checks, seconds), (2, 90))
+
+    def test_the_entry_of_a_run_that_is_going_is_no_result(self):
+        """The client lists a run as "Running" from its start and renames the entry at the end, some seconds after the
+        process has gone. 31 Dec 2026: a check that came in the middle took it for the result before this one."""
+        going, done = {'epoch': 600, 'status': 'Running'}, {'epoch': 600, 'status': 'Success'}
+        found = dict(self.status(actions=()), last=going)
+        self.assertEqual(self.play([20, None], [going, done], [found, self.status(running=False)], follow_runs_h=4), (2, 90))
+        self.assertEqual(self.play([20, None], [going, done], [self.status(), self.status(running=False)], follow_runs_h=4), (2, 90))
 
     def test_a_long_run_is_looked_at_every_half_hour(self):
         """Only a check sees that a run has stalled, and gives it the speed the line can carry now."""
