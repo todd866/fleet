@@ -26,7 +26,7 @@ def load():
 M = load()
 # No test asks this Mac's own VM. A cycle under test sees a server that shows everything; ServerShows tests the rest.
 ASK_SERVER, M.ask_server = M.ask_server, lambda cfg, since, untils, folders: {
-    "windows": [{"sent": 1, "asked": 1, "shown": 1}] * len(untils), "listed": {f: 1 << 40 for f in folders}}
+    "windows": [{"sent": 1, "asked": 1, "shown": 1}] * len(untils), "listed": {f: [1 << 40, 1 << 50] for f in folders}, "indexed": {}}
 
 
 def cfg(**extra):
@@ -1233,13 +1233,19 @@ class ServerShows(unittest.TestCase):
             (logs / '1798740000_Success_Manual').write_text(row(59, 0, 'INCREMENTAL', 'd/0', '2 KB'))
             pick = lambda since, *untils: self.S.pick(lambda: self.S.sent_files(self.S.logs_since(tmp, 0), since), untils, 12)
             (count,), (names,), chosen = pick(0, 1798736600)
+            large = [n for n in names if n in {b'/backup/H/d/%d' % i for i in range(88, 100)}]                 # the largest: of equals the last by name
+            self.assertGreaterEqual(len(large), 9)
+            names = [n for i, n in enumerate(names) if n == names[-1] or int(n.rsplit(b'/', 1)[1]) in {round(k * 100 / 11) for k in range(12)}]
             self.assertEqual((count, len(names), names[0], names[-1]), (101, 12, b'/backup/H/d/0', "/backup/H/é's [1].txt".encode()))
             self.assertEqual((chosen[names[-1]], chosen[names[1]][1:]), ((1798736502, None, '9 bytes'), (1798736395, '1.50 KB')))
             self.assertEqual(chosen[names[0]], (1798739940, None, '2 KB'))                        # sent again later: that is what the server has
             self.assertEqual((pick(1798736409, 1798736419)[0], pick(1798736501, 1798736600)[0]), ([10], [1]))    # after SINCE, up to UNTIL
             self.assertEqual(pick(1798739950, 1798739960), ([0], [[]], {}))
             counts, samples, _chosen = pick(0, 1798736499, 1798736600, 1798736700, 1798739940)              # each run has its own, also a small one
-            self.assertEqual((counts, [len(s) for s in samples], samples[1][-1], samples[3]), ([100, 1, 0, 1], [12, 1, 0, 1], names[-1], [names[0]]))
+            self.assertEqual((counts, [len(s) > 11 for s in samples], samples[1:]), ([100, 1, 0, 1], [True, False, False, False], [[names[-1]], [], [names[0]]]))
+            with open(logs / '1798736395_Success_Manual', 'a') as log:
+                log.write(row(0, 37, '    FULL   ', 'video.mp4', '427.26 MB'))
+            self.assertIn(b'/backup/H/video.mp4', pick(0, 1798736600)[1][0])
 
     def test_a_file_must_be_there_as_it_was_sent(self):
         new, changed = (1798736635, 1798734563, '26.78 KB'), (1798736635, None, '26.78 KB')      # the run began 31 Dec 16:29:23Z
@@ -1250,23 +1256,34 @@ class ServerShows(unittest.TestCase):
         self.assertIs(says(changed, '2026/11/21 07:19:41', 27426), True)
         self.assertIs(says(changed, '2026/11/21 07:19:41', 27400), False)                        # still the version before
         self.assertIs(self.S.stored(self.NONE, new), False)
+        self.assertIs(says((1796231008, 1796189066, '427.26 MB'), '2026/12/02 17:04:24', 0), False)      # the name without the file, 2 Dec 2026
         for no_answer in ('', 'connection established\n', 'Invalid device id.', '<item size="27426 bytes"/>'):
             self.assertIsNone(self.S.stored(no_answer, new))
-        self.assertEqual([self.S.listed(t) for t in ('<item files_count="25837"/>', self.NONE, '', 'timeout')], [25837, 0, None, None])
+        self.assertEqual([self.S.listed(t) for t in ('<item files_count="25837"/>\n<item size="86862383390 bytes"/>', self.NONE, '', 'timeout')],
+                         [[25837, 86862383390], [0, 0], None, None])
+
+    def test_what_the_index_says_of_a_folder(self):
+        import sqlite3
+        db = sqlite3.connect(':memory:'); db.text_factory = bytes
+        db.execute('create table ibfolder (DIRID integer primary key, NAME text)'); db.execute('create table ibfile (DIRID integer, NAME text, FILE_SIZE integer)')
+        for n, (folder, *sizes) in enumerate([('/backup/D/a/', 5, 6), ('/backup/D/a/é/', 7), ('/backup/D/a b/', 100), ('/backup/D/', 1000), ('/backup/D/a0/', 1)]):
+            db.execute('insert into ibfolder values (?, ?)', (n, f"'{folder}'"))
+            db.executemany('insert into ibfile values (?, ?, ?)', [(n, f"'{i}'", size) for i, size in enumerate(sizes)])
+        self.assertEqual([self.S.indexed(db, f) for f in ('/backup/D/a', '/backup/D', '/backup/none')], [[3, 18], [6, 1119], [0, 0]])
 
     def test_every_question_without_an_answer_is_asked_once_more(self):
         chosen = {b'/backup/H/%d' % i: (1798736635, None, '9 bytes') for i in range(4)}
         said = {b'/backup/H/0': [self.FILE.format('2026/12/31 17:03:55', 9)], b'/backup/H/1': ['', self.FILE.format('2026/12/31 17:03:55', 9)],
-                b'/backup/H/2': [self.NONE], b'/backup/H/3': ['', ''], b'/backup/a': ['<item files_count="7"/>'], b'/backup/b': ['', '']}
+                b'/backup/H/2': [self.NONE], b'/backup/H/3': ['', ''], b'/backup/a': ['<item files_count="7"/><item size="70 bytes"/>'], b'/backup/b': ['', '']}
         names = list(chosen)
         self.assertEqual(self.S.questions([50, 0, 3], [names[:3], [], names[1:]], chosen, ['/backup/a', '/backup/b'], lambda path: said[path].pop(0)),
                          {'windows': [{'sent': 50, 'asked': 3, 'shown': 2, 'unanswered': 0, 'absent': ['/backup/H/2']},
                                       {'sent': 0, 'asked': 0, 'shown': 0, 'unanswered': 0, 'absent': []},
                                       {'sent': 3, 'asked': 3, 'shown': 1, 'unanswered': 1, 'absent': ['/backup/H/2']}],
-                          'listed': {'/backup/a': 7, '/backup/b': None}})
+                          'listed': {'/backup/a': [7, 70], '/backup/b': None}})
 
     def test_what_the_script_answers(self):
-        good = '{"windows": [{"sent": 3}, {"sent": 0}], "listed": {}}'
+        good = '{"windows": [{"sent": 3}, {"sent": 0}], "listed": {}, "indexed": {}}'
         for done, want in (((0, good, ''), {'listed': {}}), ((1, '', 'Traceback\nValueError: 0 answers for this device'), {'fault': 'ValueError: 0 answers for this device'}),
                            ((0, 'x', ''), {'fault': 'x'}), ((0, '{"windows": [{}], "listed": {}}', ''), {'fault': '{"windows": [{}], "listed": {}}'}), ((255, '', ''), {'fault': 'ended with 255'})):
             with mock.patch.object(M, 'run', return_value=done) as ran:
@@ -1287,9 +1304,11 @@ class ServerShows(unittest.TestCase):
         return {kind: sorted(rows) for kind, rows in out.items()}, asked, notes, problems
 
     @staticmethod
-    def said(*shown, sent=9, **counts):
+    def said(*shown, sent=9, indexed=None, **counts):
+        """What the server says; _2000=9 is a list of 9 files of 10 bytes in the folder of the scope that ended at 2000."""
         return {'windows': [{'sent': sent, 'asked': min(sent, 9), 'shown': n, 'unanswered': 0, 'absent': ['/backup/H/f'][:sent - n]} for n in shown],
-                'listed': {f'/backup/D/{k[1:]}': n for k, n in counts.items()}}
+                'listed': {f'/backup/D/{k[1:]}': n if isinstance(n, list) else n if n is None else [n, 10 * n] for k, n in counts.items()},
+                'indexed': {f'/backup/D/{k[1:]}': n for k, n in (indexed or {}).items()}}
 
     def test_a_receipt_waits_for_the_count_and_a_pass_for_the_sample(self):
         ledger = {'server': {'seen': 1000}, 'receipts': {'old': self.scope(900, listed=10), 'new': self.scope(2000)}, 'passes': {'home': self.scope(3000)}}
@@ -1303,12 +1322,24 @@ class ServerShows(unittest.TestCase):
             self.assertEqual((out['receipts'], asked, len(notes)), (sorted(there + ['old']), [(3000, [3000], ['/backup/D/2000'])], not there))
         self.assertEqual((ledger['receipts']['new']['listed'], ledger['server']['lists']), (10, {}))
         self.assertEqual(self.shown(ledger, now=99000)[1:], ([], [], []))                                                 # nothing left to ask
+        self.assertNotIn('bytes', ledger['receipts']['new'])                                                              # the index had gone on to another scope
         ledger['receipts']['new'] = self.scope(98000)                                                                     # a new run of the scope is asked for anew
         self.assertEqual(self.shown(ledger, self.said(9, _98000=99), now=99000)[0]['receipts'], ['new', 'old'])              # older files may be there too
 
+    def test_a_receipt_needs_the_bytes_too(self):
+        """3 Dec 2026: 513,033 files, all SUCCESS, and of a video the server had the name alone."""
+        ledger = {'receipts': {'a': self.scope(2000)}}
+        out, _asked, notes, _problems = self.shown(ledger, self.said(9, indexed={'_2000': [10, 5000]}, _2000=[10, 4000]))
+        self.assertEqual((out['receipts'], ledger['receipts']['a']['bytes'], notes[0].split(': ')[1]), ([], 5000, 'D/2000 10 of 10, 4,000 of 5,000 bytes'))
+        out = self.shown(ledger, self.said(0, sent=0, indexed={'_2000': [10, 1]}, _2000=[12, 4999]), now=9000)[0]       # what the index said first stands
+        self.assertEqual((out['receipts'], ledger['receipts']['a']['bytes']), ([], 5000))
+        self.assertEqual(self.shown(ledger, self.said(0, sent=0, _2000=[10, 5000]), now=19000)[0]['receipts'], ['a'])
+        other = {'receipts': {'a': self.scope(2000)}}                                                                     # not that run's files: no bytes from it
+        self.assertEqual(self.shown(other, self.said(9, indexed={'_2000': [7, 5000]}, _2000=[10, 1]))[0]['receipts'], ['a'])
+
     def test_what_the_server_does_not_have_is_a_problem_a_day_after_it_said_so(self):
         day = 24 * 3600
-        for answer in (self.said(8, 9), {'windows': [dict(self.said(0)['windows'][0], asked=0)] * 2, 'listed': {}},       # the last two: sent, says
+        for answer in (self.said(8, 9), dict(self.said(), windows=[dict(self.said(0)['windows'][0], asked=0)] * 2),       # the last two: sent, says
                        self.said(0, 0, sent=0)):                                                                          # the run, and no log of it
             ledger = {'receipts': {'a': self.scope(2000, listed=10)}, 'passes': {'h': self.scope(3000)}}
             for now, noted, red in ((9 * day, 1, 0), (9 * day + 80000, 1, 0), (10 * day + 60, 0, 1)):                     # old scopes, asked for the first time

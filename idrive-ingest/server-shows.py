@@ -6,30 +6,35 @@
 The client writes SUCCESS in its log and "held" in its index as soon as the upload was taken, so both can say that all is
 well when it is not. The server itself is asked, in two ways:
   about files     of those the logs list as sent after SINCE and up to UNTIL, a few spread evenly over them, the last among
-                  them; the same between each UNTIL and the next, so that a small run beside a large one has its own. The server says the size of the file it stores and when it first stored it, or that it has none. The
+                  them, and the largest; the same between each UNTIL and the next, so that a small run has its own. The server says the size of the file it stores and when it first stored it, or that it has none. The
                   size must be that in the log, and a file sent as new must have come during that run. This is right
-                  within seconds of an upload. (The client's index cannot help: it drops a scope when the next one starts.)
-  about FOLDERs   how many files it lists below each. Exact, one quick question for a folder of any size, but the list
-                  can be hours behind: on 1 Jan 2027 it lacked 790,000 files that the server gave back when asked by path.
+                  within seconds of an upload. A SUCCESS line proves nothing: on 2 Dec 2026 it stood for a video of
+                  448 MB of which the server has the name and 0 bytes.
+  about FOLDERs   how many files it lists below each, and their bytes. Exact, one quick question for a folder of any size,
+                  but the list can be hours behind: on 1 Jan 2027 it lacked 790,000 files that the server gave back when
+                  asked by path. Beside it what the client's index says of the folder, which it knows until the next scope starts.
 
 Read-only: the client's own program asks with its own login, and neither is printed. The answer:
   windows     for each UNTIL:
       sent        files the logs list as sent in that time
       asked, shown, unanswered       of the sample; no answer is never read as "not there"
       absent      up to 5 files that the server does not have as they were sent
-  listed      {FOLDER: files}, None without an answer"""
+  listed      {FOLDER: [files, bytes]}, None without an answer
+  indexed     {FOLDER: [files, bytes]}"""
 import bisect
 import calendar
 import concurrent.futures
 import glob
+import heapq
 import json
 import os
 import re
+import sqlite3
 import subprocess
 import sys
 import time
 
-SAMPLE = 12
+SAMPLE = 12             # of each kind
 AT_ONCE = 3             # questions at a time: the server answers slowly while a run starts
 ANSWER_S = 60
 CLIENT = '/opt/IDriveForLinux/idriveIt'
@@ -60,20 +65,28 @@ def sent_files(logs, since):
                         yield hit[3], (when, began if hit[2] == b'FULL' else None, hit[4].decode())
 
 
+def size_of(written):
+    number, unit = written.split()
+    return float(number) * UNITS[unit]
+
+
 def pick(files, untils, many):
     """For each stretch of time that ends at one of `untils`: how many files were sent, and `many` of them spread evenly,
-    the last among them. With {path: how} for all of these: a file that was sent again, also later, is known by the last
+    the last among them, and as many of the largest. With {path: how} for all of these: a file that was sent again, also later, is known by the last
     time. `files` is called twice: a log can list a million, and they are not kept."""
-    counts = [0] * (len(untils) + 1)
-    for _path, how in files():
-        counts[bisect.bisect_left(untils, how[0])] += 1
+    counts, large = [0] * (len(untils) + 1), [[] for _ in range(len(untils) + 1)]
+    for path, how in files():
+        n = bisect.bisect_left(untils, how[0])
+        counts[n] += 1
+        (heapq.heappush if len(large[n]) < many else heapq.heappushpop)(large[n], (size_of(how[2]), path))
+    large = [{path for _size, path in heap} for heap in large[:-1]] + [set()]
     wanted = [{round(i * (count - 1) / max(1, many - 1)) for i in range(many)} if count else set() for count in counts[:-1]] + [set()]
     chosen, samples, at = {}, [[] for _ in counts], [0] * len(counts)
     for path, how in files():
         n = bisect.bisect_left(untils, how[0])
-        if at[n] in wanted[n]:
+        if (at[n] in wanted[n] or path in large[n]) and path not in samples[n]:
             samples[n].append(path)
-        if path in chosen or at[n] in wanted[n]:
+        if path in chosen or path in samples[n]:
             chosen[path] = how
         at[n] += 1
     return counts[:-1], samples[:-1], chosen
@@ -91,9 +104,16 @@ def stored(said, how):
 
 
 def listed(said):
-    """The number of files in a folder's properties; 0 when there is no such folder, None when it is no answer."""
-    count = re.search(r'<item files_count="(\d+)"', said)
-    return int(count[1]) if count else 0 if NONE.search(said) else None
+    """The files and bytes in a folder's properties; none when there is no such folder, None when it is no answer."""
+    count, size = re.search(r'<item files_count="(\d+)"', said), re.search(r'<item size="(\d+) bytes"', said)
+    return [int(count[1]), int(size[1])] if count and size else [0, 0] if NONE.search(said) else None
+
+
+def indexed(db, folder):
+    """The files and bytes below a folder in the client's index. It writes names in quotes, folders with a slash at the end."""
+    below = os.fsencode(f"'{folder}/")
+    return list(db.execute('select count(*), coalesce(sum(f.FILE_SIZE), 0) from ibfolder d join ibfile f on f.DIRID = d.DIRID '
+                           'where d.NAME >= cast(? as text) and d.NAME < cast(? as text)', (below, below[:-1] + b'0')).fetchone())
 
 
 def questions(counts, samples, chosen, folders, ask):
@@ -142,7 +162,8 @@ def main(container, since, untils, *folders):
     device = one(rf'device_id="(\w+)" nick_name="{re.escape(place)}"', client('--list-device', f'{user}@{server}::home/'), 'this device')
     said = questions(*sent, folders, lambda path: client('--properties', f'--device-id=5c0b{device}4b5z',
                                                          os.fsencode(f'{user}@{server}::home') + path))
-    print(json.dumps(said))
+    db = sqlite3.connect(f'file:{found[0]}/cdp.ibenc_2.0?mode=ro', uri=True, timeout=60)
+    print(json.dumps(dict(said, indexed={folder: indexed(db, folder) for folder in folders})))
 
 
 if __name__ == '__main__':

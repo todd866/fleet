@@ -267,19 +267,23 @@ A finished run counts for others only when IDrive's own server confirms it. The 
 as soon as an upload was taken, and the index drops a scope when the next one starts. `idrive-ingest/server-shows.py`
 asks the server, read-only and with the client's own login:
 
-- about twelve of the files each run sent, spread over it, the last among them: the server must have each with the size
-  in the log, and a new file must have come during that run. Every receipt and every pass needs this. The answer is
-  right within seconds of an upload. When the server lacks one, it is a problem a day after it first said so, and
-  `proof.py` refuses everything. When it cannot be asked (the VM is off outside its window), that is a note.
-- how many files it lists in each folder of a receipt: at least as many as the run says it holds. One question of two
-  seconds, exact for a folder of any size. This list can be hours behind: on 1 Jan 2027 it lacked 790,000 files, while
-  files asked for by path came back identical. The receipt waits, with a note, since originals may be deleted on it.
+- about twelve of the files each run sent, spread over it, the last among them, and the twelve largest: the server
+  must have each with the size in the log, and a new file must have come during that run. Every receipt and every
+  pass needs this. The answer is right within seconds of an upload. When the server lacks one, it is a problem a
+  day after it first said so, and `proof.py` refuses everything. When it cannot be asked (the VM is off outside its
+  window), that is a note.
+- how many files and bytes it lists in each folder of a receipt: at least as many files as the run says it holds,
+  and as many bytes as the client's index has for them. A SUCCESS line in the log proves nothing: on 2 Dec 2026 it
+  stood for a video of 448 MB of which the server had the name and 0 bytes, in a run of 513,033 files. One question
+  of two seconds, exact for a folder of any size. This list can be hours behind: on 1 Jan 2027 it lacked 790,000
+  files, while files asked for by path came back identical. The receipt waits, with a note, since originals may be
+  deleted on it.
 
-Until then the scope stays in `cycle.json`, where the queue sees that it is done, and out of `status.json`: no receipt,
-no pass, nothing `held`. The server is asked again every 20 minutes. Read `status.json`, never `cycle.json`, to learn
-what IDrive holds. In the ledger, `server.seen` is the time up to which the sample was confirmed, and `listed` in a
-receipt is the count. To get back a file that no listing shows, name its path in the list given to the client's
-`--files-from`.
+Until then the scope stays in `cycle.json`, where the queue sees that it is done, and out of `status.json`: no
+receipt, no pass, nothing `held`. The server is asked again every 20 minutes. Read `status.json`, never
+`cycle.json`, to learn what IDrive holds. In the ledger, `server.seen` is the time up to which the sample was
+confirmed, and `listed` and `bytes` in a receipt are the server's count and the index's size. To get back a file
+that no listing shows, name its path in the list given to the client's `--files-from`.
 
 A completed, zero-failure batch receives its own path-bound receipt in `cycle.json` and
 `status.json`; it does not qualify as a complete backup of all drives. A freshly verified

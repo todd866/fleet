@@ -301,8 +301,8 @@ def compare_with_index(cfg, since):
 
 
 def ask_server(cfg, since, untils, folders):
-    """What IDrive's own server says of the files the client sent up to each of these times, and how many it lists in these
-    folders (idrive-ingest/server-shows.py); or {'fault': why}."""
+    """What IDrive's own server says of the files the client sent up to each of these times, and how many files and bytes it
+    lists in these folders (idrive-ingest/server-shows.py); or {'fault': why}."""
     script = pathlib.Path(__file__).resolve().parent.parent / "idrive-ingest/server-shows.py"
     with script.open("rb") as source:
         rc, out, err = run(cfg, ["limactl", "shell", "--workdir", "/", cfg["vm"], "--", "python3", "-B", "-", NAME,
@@ -311,7 +311,7 @@ def ask_server(cfg, since, untils, folders):
         found = json.loads(out) if rc == 0 else None
     except ValueError:
         found = None
-    if isinstance(found, dict) and isinstance(found.get("listed"), dict) and len(found.get("windows") or []) == len(untils):
+    if isinstance(found, dict) and isinstance(found.get("listed"), dict) and isinstance(found.get("indexed"), dict) and len(found.get("windows") or []) == len(untils):
         return found
     return {"fault": ((err or out).strip().splitlines() or [f"ended with {rc}"])[-1][:300]}
 
@@ -325,7 +325,8 @@ def shown_by_server(cfg, ledger, now, notes, problems):
     done, and nobody else hears of it: no proof, nothing `held`.
     Every scope: a sample of what was sent up to its end. `seen` is the time up to which the server has all it was asked for.
     A receipt, on which originals may be deleted: also at least as many files in the server's own list of its folders as
-    the run says it holds. That list can be hours behind, and the receipt waits for it.
+    the run says it holds, and as many bytes as the client's index had for them (asked for while the index still knows
+    exactly that run's files). That list can be hours behind, and the receipt waits for it.
     A server that cannot be asked (a VM that runs in one window a day) says nothing: a note. One that lacks a file: a
     problem, a day after it first said so."""
     known = ledger.setdefault('server', {})
@@ -348,10 +349,12 @@ def shown_by_server(cfg, ledger, now, notes, problems):
         if not found.get('fault'):
             known['lists'] = {}
             for name, r in list(unlisted.items()):
-                counts = [found['listed'].get(f) for f in folders(r)]
-                known['lists'][name] = counts
-                if counts and None not in counts and sum(counts) >= of(r, 'present', 'backed_up') > 0:
-                    r['listed'] = sum(counts)
+                there, index = ([found[of_whom].get(f) for f in folders(r)] for of_whom in ('listed', 'indexed'))
+                if 'bytes' not in r and None not in index and sum(files for files, _bytes in index) == of(r, 'present', 'backed_up', 'failed'):
+                    r['bytes'] = sum(size for _files, size in index)
+                known['lists'][name] = there = [sum(n) for n in zip(*there)] if there and None not in there else None
+                if there and there[0] >= of(r, 'present', 'backed_up') > 0 and there[1] >= r.get('bytes', 0):
+                    r['listed'] = there[0]
                     del unlisted[name], known['lists'][name]
         known['ask_after'] = now + ASK_AGAIN_S
     said = known.get('said') or {}
@@ -368,9 +371,9 @@ def shown_by_server(cfg, ledger, now, notes, problems):
     waiting = {name: r for name, r in unlisted.items() if at(r) <= seen}
     if waiting:
         name, r = next(iter(waiting.items()))
-        counts = (known.get('lists') or {}).get(name) or [None]
-        notes.append(f"{len(waiting)} receipt{'s' * (len(waiting) > 1)} wait until IDrive's server lists all their files: "
-                     f"{(folders(r) or [name])[0][len('/backup/'):]} {'no answer' if None in counts else format(sum(counts), ',')} of {of(r, 'present', 'backed_up'):,}")
+        there = (known.get('lists') or {}).get(name)
+        notes.append(f"{len(waiting)} receipt{'s' * (len(waiting) > 1)} wait until IDrive's server lists all their files: {(folders(r) or [name])[0][len('/backup/'):]} "
+                     + (f"{there[0]:,} of {of(r, 'present', 'backed_up'):,}" + (f", {there[1]:,} of {r['bytes']:,} bytes" if r.get('bytes') else '') if there else 'no answer'))
     return {'receipts': {name: r for name, r in receipts.items() if at(r) <= seen and name not in unlisted},
             'passes': {name: r for name, r in passes.items() if at(r) <= seen}}
 
