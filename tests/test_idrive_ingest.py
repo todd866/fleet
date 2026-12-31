@@ -1276,6 +1276,30 @@ class WholePass(unittest.TestCase):
         ledger['passes']['b']['start']['at'] = now - 95_000                      # a source that is done within two hours
         self.assertEqual(M.cycle_choice(c, ledger, now)[0], 'b')                 # keeps its place among the small ones
 
+    def test_folders_on_a_slow_drive_wait_for_the_first_run_of_a_home_elsewhere(self):
+        """31 Dec 2026: 24,164 small files on a busy disk, scanned at 55 a minute, stood ahead of a home that had never had a run."""
+        rid = lambda p: 'verified-offload-' + M.hashlib.sha256(p.encode()).hexdigest()[:16]
+        slow, near = '/Volumes/Slow/folder', '/home/bundle'
+        c = cfg(sources=[{'name': 'S', 'path': '/Volumes/Slow'}, {'name': 'H', 'path': '/home'}], scope_verified_requests=True,
+                priority_batches=[{'name': 'desk', 'paths': ['/Volumes/Slow/Desktop']}, {'name': 'daily', 'paths': ['/home/daily']},
+                                  {'name': 'home', 'paths': ['/home']}, {'name': 'drive', 'paths': ['/Volumes/Slow']}],
+                _priority_requests={slow: 50, near: 60})
+        now, ledger = 500_000, {'receipts': {}}
+        done = lambda path: {'completed_at': now, 'paths': [path], 'start': {'at': now - 5}}
+        self.assertEqual(M.cycle_choice(c, ledger, now)[0], rid(slow))           # without the setting: as before
+        c['slow_drives'] = ['/Volumes/Slow']
+        self.assertEqual(M.cycle_choice(c, ledger, now)[0], rid(near))
+        ledger['receipts'][rid(near)] = done(near)
+        self.assertEqual(M.cycle_choice(c, ledger, now)[0], 'daily')
+        ledger['receipts']['daily'] = done('/home/daily')
+        self.assertEqual(M.cycle_choice(c, ledger, now)[0], 'home')
+        aside = dict(ledger, gave_up={'home': now})                              # a home that was given up holds nobody back
+        self.assertEqual(M.cycle_choice(c, aside, now)[0], rid(slow))
+        ledger['passes'] = {'home': done('/home')}                               # one finished run, receipt or not
+        self.assertEqual(M.cycle_choice(c, ledger, now)[0], rid(slow))
+        ledger['receipts'][rid(slow)] = done(slow)
+        self.assertEqual(M.cycle_choice(c, ledger, now)[0], 'desk')
+
     def test_a_folder_that_had_its_own_run_does_not_send_its_drive_again(self):
         c = cfg(sources=[{'name': 'A', 'path': '/data'}], scope_verified_requests=True,
                 priority_batches=[{'name': 'drive', 'paths': ['/data']}], _priority_requests={'/data/folder': 900})

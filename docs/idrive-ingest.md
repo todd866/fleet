@@ -221,6 +221,13 @@ check that has a problem to report, or started nothing, ends as before. Keep the
 interval. It is off unless set; leave it off where a schedule has to stop the client at a fixed time,
 because the check holds `run.lock` while it waits.
 
+`slow_drives: ["/Volumes/Archive"]` names drives whose folders and batches wait until every whole source
+elsewhere (a home on the Mac's own disk) has had one finished run. There is one client, and a scan of
+small files on a slow, busy disk occupies it for hours while almost nothing is sent: on 31 Dec 2026 it
+went through 55 files a minute, with 214,000 to go in two folders, ahead of a home that had never had a
+run. A home that was given up holds nobody back, and a run in progress is left alone. Without the
+setting nothing waits.
+
 After a run over a whole source, `idrive-ingest/compare-index.py` looks up each file on disk in the
 client's own index and says why any is not held: newer than the run, gone, sent according to the
 run's log (the index keeps nearly every changed file as not held), or older (missed). A

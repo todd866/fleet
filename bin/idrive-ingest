@@ -1402,9 +1402,20 @@ def choose_scope(cfg, ledger, now, stuck=frozenset()):
     # one that has waited longest since its last run goes first, or a run without a result would be repeated for days
     # while another drive has never had one (31 Dec 2026).
     whole = [item for item in asked if whole_sources(cfg, [item[0]])]
+    # `slow_drives`: folders there wait until each whole source elsewhere (a home on the Mac's own disk) has had one
+    # finished run. A scan of small files on a busy disk holds the only lane for hours or days and sends next to nothing.
+    slow = {drive_of(p) for p in cfg.get('slow_drives') or []}
+    first = [b for b in batches if slow and whole_sources(cfg, b['paths'])
+             and not {drive_of(p) for p in b['paths']} & (slow | set(stuck))
+             and not finished(b['name'], sorted(expand(p).rstrip('/') for p in b['paths']))
+             and not set_aside(ledger, b['name'], 0, now)]
+
+    def waits(paths):
+        return bool(first) and any(drive_of(p) in slow for p in paths)
+
     turns = []
     for item in asked:
-        if item not in whole and (scope := requested_scope(*item)):
+        if item not in whole and not waits([item[0]]) and (scope := requested_scope(*item)):
             return scope
     for batch in batches:
         requested = max([int(stamp) for path, stamp in cfg.get('_priority_requests', {}).items()
@@ -1412,6 +1423,8 @@ def choose_scope(cfg, ledger, now, stuck=frozenset()):
                                 for root in batch['paths']) and not sent(path, stamp)] or [0])
         record = finished(batch['name'], sorted(expand(p).rstrip('/') for p in batch['paths']))
         if set_aside(ledger, batch['name'], requested, now) or any(drive_of(p) in stuck for p in batch['paths']):
+            continue
+        if waits(batch['paths']):
             continue
         if (not record or now - int(record['completed_at']) >= float(batch.get('every_h', 24)) * 3600
                 or requested > int((record.get('start') or {}).get('at') or 0)):
