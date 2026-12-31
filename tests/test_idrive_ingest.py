@@ -968,6 +968,21 @@ esac
         self.assertIsNone(M.compare_with_index(cfg(client_excludes=['bad;']), 100))
 
 
+class TrimLog(unittest.TestCase):
+    def test_the_end_is_kept_in_the_file_that_is_still_being_written(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / 'tick.log'
+            with open(path, 'ab', buffering=0) as held:              # as launchd holds it
+                held.write(b''.join(b'line %d\n' % i for i in range(1000)))
+                self.assertFalse(M.trim_log(path, most=10_000, keep=100))
+                self.assertTrue(M.trim_log(path, most=5_000, keep=100))
+                held.write(b'next\n')
+            lines = path.read_bytes().splitlines()
+            self.assertEqual((lines[-2:], lines[0][:5], path.stat().st_size < 110), ([b'line 999', b'next'], b'line ', True))
+            self.assertFalse(M.trim_log(Path(tmp) / 'none'))
+
+
 class WholePass(unittest.TestCase):
     """30 Dec 2026: a run over a whole drive or home lasts a day or more, and files come and go meanwhile, so its count
     can never be exact. It earned nothing and was scanned again, three times, while the next in the queue had no turn at all."""

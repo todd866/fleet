@@ -463,6 +463,24 @@ def spec_as_started(cfg, sources, start):
     return start["spec"] if gone and spec_hash(cfg, then) == start["spec"] else now
 
 
+def trim_log(path, most=LOG_MAX, keep=5 * 1024 * 1024):
+    """Keep the end of a log that has grown past `most`, in the same file: launchd holds it open and appends to it. Every
+    tick prints the whole status, 8 MB a day once there are a hundred receipts (170 MB on 31 Dec 2026)."""
+    try:
+        with open(path, "r+b") as log:
+            if log.seek(0, os.SEEK_END) <= most:
+                return False
+            log.seek(-keep, os.SEEK_END)
+            log.readline()                       # from the start of a line
+            end = log.read()
+            log.seek(0)
+            log.write(end)
+            log.truncate()
+    except OSError:
+        return False
+    return True
+
+
 def parse_runs(listing, read_log):
     """Finished runs, newest first, from the LOGS listing; `read_log(name)` returns a log's text."""
     rows = []
@@ -1676,6 +1694,8 @@ def main(argv=None):
         except BlockingIOError:
             print('idrive-ingest: another tick is running')
             return 0
+        if not args.dry_run:
+            trim_log(STATE / 'tick.log')
         status = cycle(cfg, dry=args.dry_run) if cfg.get('priority_batches') else tick(cfg, dry=args.dry_run)
         print(json.dumps(status, indent=1))
         return 1 if status["problems"] else 0
