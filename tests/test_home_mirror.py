@@ -88,6 +88,34 @@ class Rsync(unittest.TestCase):
             self.assertFalse(list(dst.rglob("new")))
             self.assertEqual((dst / "Projects/demo/.worktrees/worker/proof.lean").read_text(), "work in progress")
 
+    @unittest.skipUnless(os.path.isfile(M.RSYNC), "requires modern rsync")
+    def test_device_compiler_modules_leave_prior_copies_and_sibling_data_intact(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            src, dst = root / "source", root / "mirror"
+            state = Path(".local/state/demo")
+            base = state / "dd-device"
+            dirs = [base / "Build/Intermediates.noindex/ExplicitPrecompiledModules",
+                    base / "SDKExplicitPrecompiledModules", base / "ModuleCache.noindex/ABC"]
+            for rel in dirs:
+                for tree in (src, dst):
+                    (tree / rel).mkdir(parents=True)
+                (src / rel / "new.pcm").write_text("temporary")
+                (src / rel / "keep.json").write_text("details")
+                (dst / rel / "previous.pcm").write_text("previous")
+            (src / state / "audio.pcm").write_text("audio")
+            (src / state / "save").write_text("progress")
+            exclude = root / "exclude"
+            exclude.touch()
+            subprocess.run([M.RSYNC, "-a", "--relative", "--delete-excluded", *M.selection_args(exclude),
+                            str(src) + "/./" + str(state), str(dst)], check=True, capture_output=True)
+            for rel in dirs:
+                self.assertFalse((dst / rel / "new.pcm").exists())
+                self.assertEqual((dst / rel / "previous.pcm").read_text(), "previous")
+                self.assertEqual((dst / rel / "keep.json").read_text(), "details")
+            self.assertEqual((dst / state / "audio.pcm").read_text(), "audio")
+            self.assertEqual((dst / state / "save").read_text(), "progress")
+
     def test_a_floor_shortfall_has_no_stale_plan(self):
         rec = {"state": "ok", "paths": ["Documents"]}
         M.personal_walk(CFG, {}, [rec], 12.5, None, 100, False, False, {})

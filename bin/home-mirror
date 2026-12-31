@@ -494,7 +494,12 @@ def selection_args(exclude_file):
     # protection also keeps earlier mirror copies safe under --delete-excluded.
     # The tutor CI tests intentionally create unreadable mock files here.
     # Keep normal agent history and the rest of each CI run in scope.
-    transient = ("/.agent-bin/", "/.local/state/*-local-ci/runs/*-local-ci-*/tmp/agent-files-*/",
+    # Device builds rotate precompiled modules during long backup reads.
+    # Keep application state, build products and everything outside these caches.
+    transient = ("/.local/state/*/dd-device/Build/Intermediates.noindex/ExplicitPrecompiledModules/*.pcm",
+                 "/.local/state/*/dd-device/SDKExplicitPrecompiledModules/*.pcm",
+                 "/.local/state/*/dd-device/ModuleCache.noindex/*/*.pcm",
+                 "/.agent-bin/", "/.local/state/*-local-ci/runs/*-local-ci-*/tmp/agent-files-*/",
                  "/Projects/*/.worktrees/**/.lake.seeding/",
                  "/Projects/*/.worktrees/**/.next/cache/")
     return [*([f"--filter=merge {keep}"] if keep.exists() else []),   # first: protect evicted files' copies
