@@ -500,6 +500,15 @@ class BackupScheduling(unittest.TestCase):
         self.assertTrue(M.priority_busy(cfg,run=lambda *a,**kw: SimpleNamespace(returncode=75)))
         self.assertFalse(M.priority_busy(cfg,run=lambda *a,**kw: SimpleNamespace(returncode=0)))
 
+    def test_two_laptops_looking_at_the_priority_lock_at_once_do_not_defer_each_other(self):
+        # Each look holds the lock while `true` runs. Without a wait the second one was put off for an hour.
+        asked = []
+        M.priority_busy(dict(CFG, hub_priority_lock="/state/archive/run.lock"),
+                        run=lambda args, **kw: asked.append((args[-1], kw["timeout"])) or SimpleNamespace(returncode=0))
+        command, timeout = asked[0]
+        wait = int(command.split("lockf -t ")[1].split()[0])
+        self.assertTrue(0 < wait < timeout - 10, command)   # and never longer than the ssh call may take
+
 
 class HubTrigger(unittest.TestCase):
     def test_unreachable_peer_exits_zero_and_skips_run(self):
