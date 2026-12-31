@@ -158,6 +158,80 @@ class Container(unittest.TestCase):
         self.assertEqual(M.spec_hash(cfg(), one), M.spec_hash(cfg(), list(one)))
 
 
+class FolderByFolder(unittest.TestCase):
+    """31 Dec 2026: macOS keeps Documents, Library/Messages and the like from the VM's program. A run over the whole home
+    would have met "Operation not permitted" (no result after a day of upload) or a question on the screen."""
+
+    HOME = {'name': 'home', 'path': '/h', 'mask': [{'path': '.cache', 'why': 'cache'}, {'path': 'Projects/build', 'why': 'x'},
+                                                   {'path': 'Library/Caches', 'why': 'cache'}],
+            'not_in_idrive': [{'path': 'Library', 'why': 'macOS'}, {'path': 'Documents', 'why': 'macOS'}]}
+
+    def planned(self, tops=('.local', 'Projects'), **extra):
+        self.looked, self.skipped = [], []
+        def isdir(path):
+            self.looked.append(path)
+            return True
+        def listed(path, skip):
+            self.skipped.append((path, set(skip)))
+            return list(tops)
+        return M.plan(cfg(sources=[dict(self.HOME, **extra)], mask_everywhere=[]), isdir=isdir, tops=listed)
+
+    def test_every_other_folder_is_mounted_by_itself_and_the_left_out_ones_are_never_looked_at(self):
+        source, = self.planned()
+        self.assertEqual(source['folders'], ['.local', 'Projects'])
+        self.assertEqual(source['masks'], ['.cache', 'Projects/build', 'Library', 'Documents'])      # on record as left out
+        self.assertFalse([p for p in self.looked if p.startswith(('/h/Library', '/h/Documents'))])
+        self.assertEqual(self.skipped, [('/h', {'Library', 'Documents', '.cache', 'Projects/build', 'Library/Caches'})])
+        args, _spec = M.container_args(cfg(), [source])
+        mounts = [args[i + 1] for i, a in enumerate(args) if a == '--mount']
+        self.assertEqual(mounts, ['type=bind,src=/h/.local,dst=/backup/home/.local,readonly',
+                                  'type=bind,src=/h/Projects,dst=/backup/home/Projects,readonly',
+                                  'type=tmpfs,destination=/backup/home/Projects/build,tmpfs-size=1m'])
+
+    def test_the_real_listing_leaves_out_files_links_and_what_it_must_not_open(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmp:
+            for name in ('b', 'a', 'Documents'):
+                (Path(tmp) / name).mkdir()
+            (Path(tmp) / 'file').write_text('x'); (Path(tmp) / 'link').symlink_to(Path(tmp) / 'Documents')
+            with mock.patch.object(M, '_openable', side_effect=lambda p: not p.endswith('Documents') or self.fail('opened')):
+                self.assertEqual(M.top_folders(tmp, {'Documents'}), ['a', 'b'])
+        self.assertEqual(M.top_folders('/no/such/folder', set()), [])
+
+    def test_nothing_to_mount_is_a_missing_source_not_an_empty_success(self):
+        self.assertTrue(self.planned(tops=())[0]['missing'])
+
+    def test_a_new_folder_at_the_top_during_a_run_does_not_spoil_it_but_a_change_of_plan_does(self):
+        c = cfg(sources=[self.HOME], mask_everywhere=[])
+        before, = self.planned(); after, = self.planned(tops=('.local', 'Projects', 'new'))
+        start = {'spec': M.spec_hash(c, [before]), 'source_paths': {'home': {k: before[k] for k in ('path', 'masks', 'folders')}}}
+        self.assertNotEqual(M.spec_hash(c, [after]), start['spec'])         # the next run gets a new container
+        self.assertEqual(M.spec_as_started(c, [after], start), start['spec'])
+        other, = self.planned(not_in_idrive=['Library'])
+        self.assertNotEqual(M.spec_as_started(cfg(sources=[dict(self.HOME, not_in_idrive=['Library'])]), [other], start), start['spec'])
+
+    def test_sources_without_the_setting_keep_their_spec(self):
+        import hashlib, json
+        body = json.dumps(['img:1', [('A', '/a', ['x'])]])
+        self.assertEqual(M.spec_hash(cfg(), [{'name': 'A', 'path': '/a', 'masks': ['x']}]), hashlib.sha256(body.encode()).hexdigest()[:16])
+
+    def test_a_folder_inside_the_home_is_its_own_scope_unless_it_is_left_out(self):
+        base = cfg(sources=[self.HOME], mask_everywhere=[])
+        source, = M.plan(M.priority_config(base, {'paths': ['/h/Projects/a']}), isdir=lambda p: True)
+        self.assertNotIn('folders', source)
+        self.assertEqual((source['name'], source['masks']), ('home/Projects/a', []))
+        for path in ('/h/Documents', '/h/Library/Messages'):
+            with self.assertRaises(ValueError):
+                M.priority_config(base, {'paths': [path]})
+        self.assertIn('not_in_idrive', M.priority_config(base, {'paths': ['/h']})['sources'][0])
+
+    def test_it_names_top_level_folders_with_a_reason(self):
+        for bad in ('Library/Messages', '..', ''):
+            with self.assertRaises(ValueError):
+                M.not_in_idrive({'not_in_idrive': [bad]})
+        self.assertEqual(M.unexplained_masks({'sources': [{'name': 'h', 'not_in_idrive': ['Library', {'path': 'Documents', 'why': 'x'}]}]}), ['h/Library'])
+
+
 class UnmountableMask(unittest.TestCase):
     """21 Nov 2026: after a reboot the VM could not open ~/.Trash; every create failed on that
     tmpfs mask and each tick stopped the VM, so the backup never ran."""

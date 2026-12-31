@@ -173,6 +173,27 @@ An unplaced volume, a missing source, a mask without a reason or a gap over 0.5 
 morning row amber. The VM does the listing because it can read every drive: on macOS a
 background job may not be allowed to open removable volumes.
 
+### A home as a source: folders the VM may not read
+
+macOS charges the VM's file access to `limactl`. Without Full Disk Access that program gets
+"Operation not permitted" for `Library/Messages`, `Library/Mail` and the like, and for Desktop,
+Documents and Downloads it may raise a question on the screen, with every read of the VM waiting for
+the answer. A run over a whole home would then end without a result, or not end. Full Disk Access for
+`limactl` would open the same folders to every other VM on that Mac, so name them instead:
+
+```json
+{"name": "home", "path": "~",
+ "not_in_idrive": [{"path": "Library", "why": "macOS keeps parts of it from the VM; held by the second cloud"},
+                   {"path": "Documents", "why": "the same"}]}
+```
+
+The source is then mounted folder by folder, under the same names in the cloud. The folders named here, and
+top-level folders in `mask`, are neither mounted nor looked at (a mask alone does not help: docker opens
+the folder to blank it). They stand in `source_paths` as masks, with the mounted ones in `folders`, and
+`proof.py` takes nothing outside `folders` for held. Files that lie loose at the top of the home are not
+sent either. The key is separate from `mask` because `gdrive-backup` takes this file's masks as its own:
+what is named here must have its copy there. Only top-level folders can be named.
+
 ## Resuming laptop copies safely
 
 `home-mirror` can check `hub_mount` before `hub_prepare`, avoiding a disk-slot wait when the

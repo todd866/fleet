@@ -134,8 +134,29 @@ def _openable(path):
     return os.path.isdir(path) and os.access(path, os.R_OK | os.X_OK)
 
 
-def plan(cfg, isdir=_openable, busy=lambda pattern: False, exists=os.path.exists):
-    """Sources to mount now: [{name, path, masks, waiting}]. Pure apart from the two probes."""
+def not_in_idrive(src):
+    """Top-level folders of a source that the VM must not even look at, or []. macOS keeps some folders of a home
+    (Documents, Library/Messages) from a program without Full Disk Access: it refuses, or asks on the screen, and the
+    VM's drives stand still until somebody answers. A mask does not help, for docker opens the folder to blank it. A
+    key of its own, not `mask`: gdrive-backup takes this file's masks as its own, and there these folders are kept."""
+    names = [str(e.get("path") if isinstance(e, dict) else e).strip("/") for e in src.get("not_in_idrive") or []]
+    if any(not n or "/" in n or n in (".", "..") for n in names):
+        raise ValueError("not_in_idrive names top-level folders only")
+    return names
+
+
+def top_folders(path, skip):
+    """The folders directly in `path`, without links and without opening the ones in `skip`."""
+    try:
+        with os.scandir(path) as found:
+            return sorted(e.name for e in found if e.name not in skip and e.is_dir(follow_symlinks=False) and _openable(e.path))
+    except OSError:
+        return []
+
+
+def plan(cfg, isdir=_openable, busy=lambda pattern: False, exists=os.path.exists, tops=top_folders):
+    """Sources to mount now: [{name, path, masks, waiting}], with `folders` for a source that is mounted folder by
+    folder because of `not_in_idrive`. Pure apart from the probes."""
     out = []
     for src in cfg.get("sources") or []:
         path = expand(src["path"])
@@ -152,12 +173,20 @@ def plan(cfg, isdir=_openable, busy=lambda pattern: False, exists=os.path.exists
             entry["missing"] = True
         elif src.get("wait_for") and busy(src["wait_for"]):
             entry["waiting"] = src["wait_for"]
-        for mask in list(cfg.get("mask_everywhere") or []) + list(src.get("mask") or []):
-            rel = str(mask.get("path") if isinstance(mask, dict) else mask).strip("/")
+        left_out = not_in_idrive(src)
+        asked = [str(m.get("path") if isinstance(m, dict) else m).strip("/")
+                 for m in list(cfg.get("mask_everywhere") or []) + list(src.get("mask") or [])]
+        for rel in asked:
+            if rel.split("/")[0] in left_out:
+                continue
             # Only a folder the container can open can be blanked (docker resolves the mount
             # point); an unreadable one (.Trashes) the client cannot read anyway.
             if rel and ".." not in rel.split("/") and isdir(os.path.join(path, rel)):
                 entry["masks"].append(rel)
+        if left_out:
+            entry["masks"] += left_out          # on record like a mask, so that nobody takes them for held
+            entry["folders"] = [] if entry["missing"] or entry["waiting"] else tops(path, set(left_out) | set(asked))
+            entry["missing"] = entry["missing"] or not (entry["folders"] or entry["waiting"])
         out.append(entry)
     return out
 
@@ -182,7 +211,7 @@ def unexplained_masks(cfg):
     """Masks given as bare names on a source (not the shared defaults) carry no reason."""
     out = []
     for src in cfg.get("sources") or []:
-        for mask in src.get("mask") or []:
+        for mask in list(src.get("mask") or []) + list(src.get("not_in_idrive") or []):
             if not (isinstance(mask, dict) and mask.get("why")):
                 name = mask.get("path") if isinstance(mask, dict) else mask
                 out.append(f"{src.get('name')}/{name}")
@@ -424,6 +453,8 @@ def container_args(cfg, sources, problems=None):
     Sources use `--mount type=bind,...,readonly` so a path the VM does not share fails the
     create, instead of `-v`, which creates an empty directory. A comma in a path is rejected
     (mount syntax splits on commas) and left out of the spec. tmpfs masks are unchanged.
+    A source with `folders` has each of those mounted by itself, under the same names in the cloud; files that lie
+    loose beside them are not mounted.
     """
     args = ["docker", "run", "-d", "--name", NAME, "--hostname", NAME, "--restart", "unless-stopped",
             "-v", f"idrive-config:{CLIENT}/idriveIt", "-v", "idrive-cron:/var/spool/cron/crontabs"]
@@ -435,9 +466,18 @@ def container_args(cfg, sources, problems=None):
                 problems.append(problem)
             continue
         target = f"/backup/{src['name']}"
-        args += ["--mount", f"type=bind,src={src['path']},dst={target},readonly"]
+        folders = src.get("folders")
+        for folder in folders or [""]:
+            inside = f"/{folder}" if folder else ""
+            problem = mount_comma_problem({"name": src["name"] + inside, "path": src["path"] + inside})
+            if problem:
+                if problems is not None:
+                    problems.append(problem)
+                continue
+            args += ["--mount", f"type=bind,src={src['path']}{inside},dst={target}{inside},readonly"]
         for mask in src["masks"]:
-            args += ["--mount", f"type=tmpfs,destination={target}/{mask},tmpfs-size=1m"]
+            if not folders or mask.split("/")[0] in folders:
+                args += ["--mount", f"type=tmpfs,destination={target}/{mask},tmpfs-size=1m"]
         usable.append(src)
     spec = spec_hash(cfg, usable)
     args += ["--label", f"fleet.idrive-ingest.spec={spec}", cfg["image"]]
@@ -445,18 +485,20 @@ def container_args(cfg, sources, problems=None):
 
 
 def spec_hash(cfg, sources):
-    body = json.dumps([cfg["image"], [(s["name"], s["path"], sorted(s["masks"])) for s in sources]])
+    body = json.dumps([cfg["image"], [(s["name"], s["path"], sorted(s["masks"])) + ((s["folders"],) if s.get("folders") else ())
+                                      for s in sources]])
     return hashlib.sha256(body.encode()).hexdigest()[:16]
 
 
 def spec_as_started(cfg, sources, start):
     """The spec now, or the run's own when all that differs is that masked folders have gone since it began. A build
     folder in a home comes and goes, and one that is gone holds nothing the run could have missed; without this a run of
-    two days would not count because a worktree was tidied up."""
+    two days would not count because a worktree was tidied up. Nor does a new folder at the top of a source that is
+    mounted folder by folder spoil it: `folders` in the start says which ones the run had."""
     now, began = spec_hash(cfg, sources), start.get("source_paths") or {}
     if start.get("spec") in (None, now) or {s["name"]: s["path"] for s in sources} != {n: r.get("path") for n, r in began.items()}:
         return now
-    then = [dict(s, masks=began[s["name"]].get("masks") or []) for s in sources]
+    then = [dict(s, masks=began[s["name"]].get("masks") or [], folders=began[s["name"]].get("folders")) for s in sources]
     left = [(s["path"], mask) for s, old in zip(sources, then) for mask in set(old["masks"]) - set(s["masks"])]
     asked = {(expand(s["path"]), str(m.get("path") if isinstance(m, dict) else m).strip("/")) for s in cfg["sources"]
              for m in list(cfg.get("mask_everywhere") or []) + list(s.get("mask") or [])}
@@ -959,7 +1001,7 @@ def tick(cfg, dry=False, *, publish=True):
                 if rc == 0:
                     started_at, running = now, True
                     last_start = {"at": now, "spec": have_spec, "sources": [s["name"] for s in active],
-                                  "source_paths": {s["name"]: {"path": s["path"], "masks": s["masks"]} for s in active}}
+                                  "source_paths": {s["name"]: {k: s[k] for k in ("path", "masks", "folders") if k in s} for s in active}}
                     actions.append("started backup")
                 else:
                     problems.append(f"backup start failed: {err.strip()[-200:]}")
@@ -1156,6 +1198,10 @@ def priority_config(cfg, batch):
         source['path'] = path
         source['mount_at'] = safe_name(base.get('name') or pathlib.Path(root).name) + ('/' + rel if rel else '')
         source.pop('priority', None)
+        if rel and rel.split('/')[0] in not_in_idrive(source):
+            raise ValueError('priority path is not for IDrive: ' + path)
+        if rel:
+            source.pop('not_in_idrive', None)
         masks = []
         for mask in list(cfg.get('mask_everywhere', [])) + list(base.get('mask', [])):
             value = str(mask.get('path') if isinstance(mask, dict) else mask).strip('/')
