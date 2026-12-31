@@ -243,6 +243,10 @@ The configured backup set stays `/backup`. Sources outside the batch return for 
 free, so that the priority scopes keep room. It is off unless set. Do not set it where the general
 run is the only backup of a home.
 
+`ledger_copy: "~/.local/state/idrive-ledger"` leaves a copy of the ledger (`cycle.json`) and the requests there at the
+end of each check. The state folder itself is masked from every backup, since a copy of the client's login lies in it, so
+without this the record of what the server has confirmed is on one disk only.
+
 `follow_runs_h: 4` lets one check stay with the runs for up to so many hours. A check starts one run, so
 with a check every 30 minutes a queue of small requests is mostly waiting: six runs with under five
 minutes of work took 2 h 21 min on 29 Dec 2026. With the setting, the check waits for the run that is

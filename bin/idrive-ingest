@@ -59,6 +59,7 @@ import os
 import pathlib
 import re
 import shlex
+import shutil
 import subprocess
 import sys
 import time
@@ -1862,7 +1863,24 @@ def cycle(cfg, dry=False):
     status['last_full_success_epoch'] = (bulk.get('success') or {}).get('epoch')
     tmp = STATE / 'status.json.tmp'
     tmp.write_text(json.dumps(status, indent=1) + '\n'); os.replace(tmp, STATE / 'status.json')
+    copy_ledger(cfg)
     return status
+
+
+def copy_ledger(cfg):
+    """The ledger and the requests in `ledger_copy`, a folder that the backups take. This folder is left out of all of
+    them, because a copy of the client's login lies in it; so the record of what the server has confirmed, which
+    every release rests on, was on one disk only (1 Jan 2027). Without the setting nothing is copied."""
+    if not cfg.get('ledger_copy'):
+        return
+    to = pathlib.Path(expand(cfg['ledger_copy']))
+    try:
+        to.mkdir(parents=True, exist_ok=True)
+        for name in ('cycle.json', 'priority-requests.json'):
+            if (STATE / name).exists():
+                shutil.copyfile(STATE / name, to / (name + '.tmp')); os.replace(to / (name + '.tmp'), to / name)
+    except OSError as error:   # a copy that fails must not cost the check
+        print(f'idrive-ingest: no copy of the ledger in {to}: {error}', file=sys.stderr)
 
 
 FOLLOW_EVERY_S, CHECK_EVERY_S = 30, 1800

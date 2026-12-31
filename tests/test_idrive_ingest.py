@@ -425,6 +425,25 @@ class PartialSuccess(unittest.TestCase):
             receipt = result['cycle']['receipts']['lap2']
             self.assertEqual(len(receipt['success']['accepted_failures']), 2)
             self.assertEqual(result['cycle']['phase'], 'bulk')
+            self.assertEqual({p.name for p in state.iterdir()}, {'cycle.json', 'status.json'})   # no copy unless asked
+
+    def test_the_ledger_is_copied_to_a_folder_the_backups_take_and_the_login_is_not(self):
+        import tempfile
+        from unittest.mock import patch
+        with tempfile.TemporaryDirectory() as tmp:
+            state, to = Path(tmp) / 'state', Path(tmp) / 'copies/ledger'
+            state.mkdir()
+            for name in ('cycle.json', 'priority-requests.json', 'login-backup.tar'):
+                (state / name).write_text(name)
+            with patch.object(M, 'STATE', state):
+                M.copy_ledger(cfg())
+                self.assertFalse(to.exists())
+                M.copy_ledger(cfg(ledger_copy=str(to)))
+                (state / 'cycle.json').write_text('newer')
+                M.copy_ledger(cfg(ledger_copy=str(to)))
+                self.assertEqual({p.name: p.read_text() for p in to.iterdir()},
+                                 {'cycle.json': 'newer', 'priority-requests.json': 'priority-requests.json'})
+                M.copy_ledger(cfg(ledger_copy=str(state / 'cycle.json/x')))   # no folder can be made there: only a line in the log
 
 
 class RequestOrder(unittest.TestCase):
