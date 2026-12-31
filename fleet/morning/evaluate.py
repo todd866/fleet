@@ -1056,9 +1056,12 @@ def _placement(placement, existing, now=None, copies_mapped=False):
             f"{ident} {free} GB {state}",
         ))
     google_covered = _gdrive_covered_datasets(placement)
-    sets = {}
+    sets, first_to_go = {}, {}
     for viol in placement.get("violations") or []:
         if not isinstance(viol, dict):
+            continue
+        if _only_for_the_floor(viol, placement):
+            first_to_go.setdefault(str(viol["host"]), []).append(str(viol["dataset"]))
             continue
         name = str(viol.get("dataset") or viol.get("host") or "placement")
         if copies_mapped and str(viol.get("code") or "") in _PERSONAL_CODES:
@@ -1066,6 +1069,12 @@ def _placement(placement, existing, now=None, copies_mapped=False):
         if str(viol.get("code") or "") == "offsite" and name in google_covered:
             continue
         sets.setdefault(name, []).append(viol)
+    for host, names in first_to_go.items():
+        rows.append(_row(
+            f"place:floor:{host}", "warn", "place", host, f"{len(names)} set{'s' if len(names) != 1 else ''}",
+            "first to go, below its floor",
+            f"{host} is below its free-space floor; kept there with no use on record, so first to go: " + ", ".join(names),
+        ))
     personal = [name for name, viols in sets.items() if _personal_only(viols)]
     if len(personal) < 2:
         personal = []
@@ -1449,6 +1458,22 @@ def _gdrive_covered_datasets(placement):
         for ds in datasets
         if isinstance(ds, dict) and ds.get("name") and _gdrive_dataset_covered(ds, gdrive)
     }
+
+
+def _only_for_the_floor(viol, placement):
+    """True for a set that is in its place, on a Mac below its free-space floor. `placement` calls every set there without
+    a recorded use "not placed" until there is room again, the ones listed for that Mac too: on 1 Jan 2027 a Mac 3 GB
+    short had 15 red rows that way. A set the definitions do not have is a folder that is kept in step on several Macs."""
+    if viol.get("code") != "misplaced" or viol.get("detail") != "not placed" or not viol.get("dataset"):
+        return False
+    host = viol.get("host")
+    if not any(isinstance(h, dict) and h.get("id") == host and h.get("state") == "below-floor" for h in placement.get("hosts") or []):
+        return False
+    known = [ds for ds in placement.get("datasets") or [] if isinstance(ds, dict)]
+    if not known:
+        return False
+    listed = [ds.get("keep") or [] for ds in known if ds.get("name") == viol["dataset"]]
+    return all(host in keep or "*" in keep for keep in listed)
 
 
 def _personal_only(viols):
