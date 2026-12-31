@@ -24,6 +24,9 @@ def load():
 
 
 M = load()
+# No test asks this Mac's own VM. A cycle under test sees a server that shows everything; ServerShows tests the rest.
+ASK_SERVER, M.ask_server = M.ask_server, lambda cfg, since, until, folders: {
+    "sent": 1, "asked": 1, "shown": 1, "listed": {f: 1 << 40 for f in folders}}
 
 
 def cfg(**extra):
@@ -1209,6 +1212,114 @@ class TrimLog(unittest.TestCase):
             lines = path.read_bytes().splitlines()
             self.assertEqual((lines[-2:], lines[0][:5], path.stat().st_size < 110), ([b'line 999', b'next'], b'line ', True))
             self.assertFalse(M.trim_log(Path(tmp) / 'none'))
+class ServerShows(unittest.TestCase):
+    """server-shows.py and what the queue does with its answer: a finished run counts when IDrive's own server has its files."""
+    FILE = '<item create_time="{}"/>\n<item mod_time="2026/11/29 07:13:41"/>\n<item size="{} bytes"/>\n'
+    NONE = 'ERROR /D01/backup/H/f, Reason: No such file or directory\n'
+
+    def setUp(self):
+        loader = importlib.machinery.SourceFileLoader('server_shows', str(ROOT / 'idrive-ingest/server-shows.py'))
+        spec = importlib.util.spec_from_loader('server_shows', loader)
+        self.S = importlib.util.module_from_spec(spec); loader.exec_module(self.S)
+
+    def test_the_sample_is_spread_over_what_was_sent_and_holds_the_last(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmp:
+            logs = Path(tmp) / 'LOGS'; logs.mkdir()
+            row = '[Thu Dec 31 17:{:02d}:{:02d} 2026] [SUCCESS] [{}] [/backup/H/{}] [{}]\n'.format
+            (logs / '1798736395_Success_Manual').write_text(
+                ''.join(row(i // 60, i % 60, '    FULL   ', f'd/{i}', '1.50 KB') for i in range(100)) + row(1, 42, 'INCREMENTAL', "é's [1].txt", '9 bytes')
+                + '[Thu Dec 31 17:01:43 2026] [FAILED] [/backup/H/no] Reason : no.\n')
+            (logs / '1798740000_Success_Manual').write_text(row(59, 0, 'INCREMENTAL', 'd/0', '2 KB'))
+            pick = lambda since, until: self.S.pick(lambda: self.S.sent_files(self.S.logs_since(tmp, 0), since), until, 12)
+            count, chosen = pick(0, 1798736600)
+            names = list(chosen)
+            self.assertEqual((count, len(names), names[0], names[-1]), (101, 12, b'/backup/H/d/0', "/backup/H/é's [1].txt".encode()))
+            self.assertEqual((chosen[names[-1]], chosen[names[1]][1:]), ((1798736502, None, '9 bytes'), (1798736395, '1.50 KB')))
+            self.assertEqual(chosen[names[0]], (1798739940, None, '2 KB'))                        # sent again later: that is what the server has
+            self.assertEqual((pick(1798736409, 1798736419)[0], pick(1798736501, 1798736600)[0]), (10, 1))      # after SINCE, up to UNTIL
+            self.assertEqual(pick(1798739950, 1798739960), (0, {}))
+
+    def test_a_file_must_be_there_as_it_was_sent(self):
+        new, changed = (1798736635, 1798734563, '26.78 KB'), (1798736635, None, '26.78 KB')      # the run began 31 Dec 16:29:23Z
+        says = lambda how, came, size: self.S.stored('connection established\n' + self.FILE.format(came, size), how)
+        self.assertIs(says(new, '2026/12/31 17:03:55', 27426), True)
+        self.assertIs(says(new, '2026/12/31 16:30:00', 27426), True)                             # the log can write minutes late
+        self.assertIs(says(new, '2026/11/21 07:19:41', 27426), False)                            # what an earlier run brought
+        self.assertIs(says(changed, '2026/11/21 07:19:41', 27426), True)
+        self.assertIs(says(changed, '2026/11/21 07:19:41', 27400), False)                        # still the version before
+        self.assertIs(self.S.stored(self.NONE, new), False)
+        for no_answer in ('', 'connection established\n', 'Invalid device id.', '<item size="27426 bytes"/>'):
+            self.assertIsNone(self.S.stored(no_answer, new))
+        self.assertEqual([self.S.listed(t) for t in ('<item files_count="25837"/>', self.NONE, '', 'timeout')], [25837, 0, None, None])
+
+    def test_every_question_without_an_answer_is_asked_once_more(self):
+        chosen = {b'/backup/H/%d' % i: (1798736635, None, '9 bytes') for i in range(4)}
+        said = {b'/backup/H/0': [self.FILE.format('2026/12/31 17:03:55', 9)], b'/backup/H/1': ['', self.FILE.format('2026/12/31 17:03:55', 9)],
+                b'/backup/H/2': [self.NONE], b'/backup/H/3': ['', ''], b'/backup/a': ['<item files_count="7"/>'], b'/backup/b': ['', '']}
+        self.assertEqual(self.S.questions(chosen, ['/backup/a', '/backup/b'], lambda path: said[path].pop(0)),
+                         {'asked': 4, 'shown': 2, 'unanswered': 1, 'absent': ['/backup/H/2'], 'listed': {'/backup/a': 7, '/backup/b': None}})
+
+    def test_what_the_script_answers(self):
+        good = '{"sent": 3, "asked": 3, "shown": 2, "unanswered": 0, "absent": [], "listed": {}}'
+        for done, want in (((0, good, ''), {'shown': 2}), ((1, '', 'Traceback\nValueError: 0 answers for this device'), {'fault': 'ValueError: 0 answers for this device'}),
+                           ((0, 'x', ''), {'fault': 'x'}), ((0, '{"sent": 3}', ''), {'fault': '{"sent": 3}'}), ((255, '', ''), {'fault': 'ended with 255'})):
+            with mock.patch.object(M, 'run', return_value=done) as ran:
+                found = ASK_SERVER(cfg(), 100, 200, ['/backup/a b'])
+            self.assertEqual({k: found.get(k) for k in want}, want)
+            self.assertEqual(ran.call_args[0][1][-4:], [M.NAME, '100', '200', '/backup/a b'])
+
+    @staticmethod
+    def scope(at, backed_up=5, present=5, **more):
+        return dict({'completed_at': at, 'success': {'backed_up': backed_up, 'present': present}, 'start': {'source_paths': {f'D/{at}': {}}}}, **more)
+
+    def shown(self, ledger, answer=None, now=5000):
+        asked, notes, problems = [], [], []
+        def ask(_cfg, since, until, folders):
+            asked.append((since, until, folders)); return answer
+        with mock.patch.object(M, 'ask_server', ask):
+            out = M.shown_by_server({}, ledger, now, notes, problems)
+        return {kind: sorted(rows) for kind, rows in out.items()}, asked, notes, problems
+
+    @staticmethod
+    def said(shown=9, asked=9, sent=9, **counts):
+        return {'sent': sent, 'asked': asked, 'shown': shown, 'unanswered': 0, 'absent': [], 'listed': {f'/backup/D/{k[1:]}': n for k, n in counts.items()}}
+
+    def test_a_receipt_waits_for_the_count_and_a_pass_for_the_sample(self):
+        ledger = {'server': {'seen': 1000}, 'receipts': {'old': self.scope(900, listed=10), 'new': self.scope(2000)}, 'passes': {'home': self.scope(3000)}}
+        out, asked, notes, problems = self.shown(ledger, self.said(_2000=9))
+        self.assertEqual((out, asked), ({'receipts': ['old'], 'passes': ['home']}, [(1000, 3000, ['/backup/D/2000'])]))
+        self.assertEqual((ledger['server']['seen'], sorted(ledger['receipts']), problems), (3000, ['new', 'old'], []))     # the ledger keeps it: the queue goes on
+        self.assertEqual((len(notes), notes[0].split(': ')[1]), (1, 'D/2000 9 of 10'))
+        self.assertEqual((self.shown(ledger, now=5100)[1], self.shown(ledger, now=5100)[2]), ([], notes))                # not asked again at once
+        for now, n, there in ((9000, None, []), (13000, 0, []), (18000, 10, ['new'])):
+            out, asked, notes, problems = self.shown(ledger, self.said(asked=0, shown=0, sent=0, _2000=n), now=now)
+            self.assertEqual((out['receipts'], asked, len(notes)), (sorted(there + ['old']), [(3000, 3000, ['/backup/D/2000'])], not there))
+        self.assertEqual((ledger['receipts']['new']['listed'], ledger['server']['lists']), (10, {}))
+        self.assertEqual(self.shown(ledger, now=99000)[1:], ([], [], []))                                                 # nothing left to ask
+        ledger['receipts']['new'] = self.scope(98000)                                                                     # a new run of the scope is asked for anew
+        self.assertEqual(self.shown(ledger, self.said(_98000=99), now=99000)[0]['receipts'], ['new', 'old'])              # older files may be there too
+
+    def test_what_the_server_does_not_have_is_a_problem_after_a_day(self):
+        lost = dict(self.said(shown=8), absent=['/backup/H/f'])
+        for answer in (lost, {'fault': 'no VM'}, self.said(asked=0, shown=0, sent=0), self.said(asked=0, shown=0)):       # the last two: sent, says the run, and no log of it
+            ledger = {'receipts': {'a': self.scope(2000, listed=10)}, 'passes': {'h': self.scope(3000)}}
+            out, _asked, notes, problems = self.shown(ledger, answer)
+            self.assertEqual((out, len(notes), problems), ({'receipts': [], 'passes': []}, 1, []))
+        out, _asked, notes, problems = self.shown(ledger, lost, now=2000 + 25 * 3600)
+        self.assertEqual((out['receipts'], notes, len(problems)), ([], [], 1))                                            # proof.py then refuses every receipt
+        self.assertIn('8 of 9 files asked for, 9 sent; not there: /backup/H/f', problems[0])
+        idle = {'receipts': {}, 'passes': {'h': self.scope(3000, backed_up=0)}}
+        self.assertEqual(self.shown(idle, self.said(asked=0, shown=0, sent=0))[0]['passes'], ['h'])                       # a run that had nothing to send
+
+    def test_a_cycle_keeps_a_scope_to_itself_until_the_server_has_it(self):
+        run_cycle = WholePass().run_cycle
+        with mock.patch.object(M, 'ask_server', return_value=self.said(shown=0)):
+            result, ledger = run_cycle(WholePass.RUN, 1000)
+        self.assertEqual((list(ledger['receipts']), result['scope_receipts'], result['cycle']['receipts'], result['held']), (['home'], [], {}, {}))
+        self.assertIn('has not shown yet', ' '.join(result['notes']))
+        result, _ledger = run_cycle(WholePass.RUN, 1000)
+        self.assertEqual((len(result['scope_receipts']), result['held']), (1, {'A': 100002}))
 
 
 class WholePass(unittest.TestCase):

@@ -263,6 +263,23 @@ run is recorded under `passes`, which lets the queue move on. It is not a receip
 a delete. Files that came since the run began do not count against it, however many. With more than
 200,000 files missed there is no pass, and the note names the folders that lack most.
 
+A finished run counts for others only when IDrive's own server confirms it. The client's log and index say "sent"
+as soon as an upload was taken, and the index drops a scope when the next one starts. `idrive-ingest/server-shows.py`
+asks the server, read-only and with the client's own login:
+
+- about twelve of the files sent, spread over the run, the last among them: the server must have each with the size in
+  the log, and a new file must have come during that run. Every receipt and every pass needs this. The answer is right
+  within seconds of an upload. Without it for 24 hours there is a problem, and `proof.py` refuses everything.
+- how many files it lists in each folder of a receipt: at least as many as the run says it holds. One question of two
+  seconds, exact for a folder of any size. This list can be hours behind: on 1 Jan 2027 it lacked 790,000 files, while
+  files asked for by path came back identical. The receipt waits, with a note, since originals may be deleted on it.
+
+Until then the scope stays in `cycle.json`, where the queue sees that it is done, and out of `status.json`: no receipt,
+no pass, nothing `held`. The server is asked again every 20 minutes. Read `status.json`, never `cycle.json`, to learn
+what IDrive holds. In the ledger, `server.seen` is the time up to which the sample was confirmed, and `listed` in a
+receipt is the count. To get back a file that no listing shows, name its path in the list given to the client's
+`--files-from`.
+
 A completed, zero-failure batch receives its own path-bound receipt in `cycle.json` and
 `status.json`; it does not qualify as a complete backup of all drives. A freshly verified
 offload sends `idrive-ingest request PATH VERIFIED_AT`. This makes its priority batch due

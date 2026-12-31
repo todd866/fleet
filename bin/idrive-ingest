@@ -300,6 +300,70 @@ def compare_with_index(cfg, since):
     return {"fault": ((err or out).strip().splitlines() or [f"ended with {rc}"])[-1][:300]}
 
 
+def ask_server(cfg, since, until, folders):
+    """What IDrive's own server says of the files the client sent in this time, and how many it lists in these folders
+    (idrive-ingest/server-shows.py); or {'fault': why}."""
+    script = pathlib.Path(__file__).resolve().parent.parent / "idrive-ingest/server-shows.py"
+    with script.open("rb") as source:
+        rc, out, err = run(cfg, ["limactl", "shell", "--workdir", "/", cfg["vm"], "--", "python3", "-B", "-", NAME,
+                                 str(int(since)), str(int(until)), *folders], timeout=1800, stdin=source)
+    try:
+        found = json.loads(out) if rc == 0 else None
+    except ValueError:
+        found = None
+    if isinstance(found, dict) and all(type(found.get(k)) is int for k in ("sent", "asked", "shown")) and isinstance(found.get("listed"), dict):
+        return found
+    return {"fault": ((err or out).strip().splitlines() or [f"ended with {rc}"])[-1][:300]}
+
+
+ASK_AGAIN_S, SERVER_LATE_S = 1200, 24 * 3600
+
+
+def shown_by_server(cfg, ledger, now, notes, problems):
+    """The receipts and passes that count for others. The client's log and index say "sent" as soon as an upload was taken,
+    so the server is asked. Until it has answered, a finished scope stays in the ledger, where the queue sees that it is
+    done, and nobody else hears of it: no proof, nothing `held`.
+    Every scope: a sample of what was sent since `seen`, up to which the server has shown all it was asked for.
+    A receipt, on which originals may be deleted: also at least as many files in the server's own list of its folders as
+    the run says it holds. That list can be hours behind, and the receipt waits for it."""
+    known = ledger.setdefault('server', {})
+    seen = int(known.get('seen') or 0)
+    at = lambda r: int(r.get('completed_at') or 0)
+    of = lambda r, *names: sum(int((r.get('success') or {}).get(n) or 0) for n in names)
+    receipts, passes = (ledger.get(kind) or {} for kind in ('receipts', 'passes'))
+    folders = lambda r: ['/backup/' + name for name in ((r.get('start') or {}).get('source_paths') or {})]
+    unlisted = {name: r for name, r in receipts.items() if not r.get('listed')}
+    late = [r for r in [*receipts.values(), *passes.values()] if at(r) > seen]
+    if (late or unlisted) and now >= int(known.get('ask_after') or 0):
+        until = max([seen, *map(at, late)])
+        found = ask_server(cfg, seen, until, sorted({f for r in unlisted.values() for f in folders(r)}))
+        known['said'] = {k: v for k, v in found.items() if k != 'listed'}
+        if not found.get('fault'):
+            if found['asked'] == found['shown'] and (found['asked'] or not found['sent'] and not any(of(r, 'backed_up') for r in late)):
+                known['seen'] = seen = until
+            for name, r in list(unlisted.items()):
+                counts = [found['listed'].get(f) for f in folders(r)]
+                known.setdefault('lists', {})[name] = counts
+                if counts and None not in counts and sum(counts) >= of(r, 'present', 'backed_up') > 0:
+                    r['listed'] = sum(counts)
+                    del unlisted[name], known['lists'][name]
+        known['ask_after'] = now + ASK_AGAIN_S
+    known['lists'] = {name: counts for name, counts in (known.get('lists') or {}).items() if name in unlisted}
+    if late := [r for r in late if at(r) > seen]:
+        said = known.get('said') or {}
+        text = (f"IDrive's server has not shown yet that it holds what was sent since {time.strftime('%d %b %H:%MZ', time.gmtime(seen))}: "
+                + (said.get('fault') or f"{said.get('shown')} of {said.get('asked')} files asked for, {said.get('sent')} sent"
+                   + (f"; not there: {said['absent'][0]}" if said.get('absent') else '')))
+        (problems if now - min(map(at, late)) > SERVER_LATE_S else notes).append(text)
+    if unlisted:
+        name, r = next(iter(unlisted.items()))
+        counts = known['lists'].get(name) or [None]
+        notes.append(f"{len(unlisted)} receipt{'s' * (len(unlisted) > 1)} wait until IDrive's server lists all their files: "
+                     f"{(folders(r) or [name])[0][len('/backup/'):]} {'no answer' if None in counts else format(sum(counts), ',')} of {of(r, 'present', 'backed_up'):,}")
+    return {'receipts': {name: r for name, r in receipts.items() if at(r) <= seen and name not in unlisted},
+            'passes': {name: r for name, r in passes.items() if at(r) <= seen}}
+
+
 def without_accepted(compared, failures):
     """Files IDrive cannot store and the config accepts (accept_failed) are not files the run missed."""
     accepted = {f.get('path') for f in failures or []} & set(compared.get('older_files') or [])
@@ -1701,7 +1765,8 @@ def cycle(cfg, dry=False):
                                   f"set aside for {GIVE_UP_FOR_S // 3600} h")
             ledger.setdefault('gave_up', {})[phase] = now
             attempts.pop(phase, None)
-    apply_receipts(observed, ledger)
+    shown = shown_by_server(cfg, ledger, now, notes, cycle_problems)
+    apply_receipts(observed, shown)
     wanted, next_cfg = cycle_choice(cfg, ledger, now)
     if observed.get('running'):
         if phase == 'bulk' and wanted not in (None, 'bulk') and cfg.get('preempt_bulk_for_priority'):
@@ -1734,9 +1799,9 @@ def cycle(cfg, dry=False):
                          "for the batches; leave replaceable folders out of it, or make room")
     if dry:
         observed['cycle'] = {'phase': phase, 'next': wanted}
-        observed['scope_receipts'] = list(ledger.get('receipts', {}).values())
+        observed['scope_receipts'] = list(shown['receipts'].values())
         observed['notes'] = notes
-        observed['passes'] = list(ledger.get('passes', {}).values())
+        observed['passes'] = list(shown['passes'].values())
         observed['configured_sources'] = plan(cfg, busy=busy(cfg))
         return observed
     # Persist the phase first, so a restart uses the same mount scope.
@@ -1760,19 +1825,19 @@ def cycle(cfg, dry=False):
     if waiting := sorted(unanswered(ledger, now)):
         cycle_problems.append(f"the VM could not open {', '.join(waiting)}; folders there wait{', nothing else is due' if resting else ''} "
                               f"(tried again within {UNANSWERED_FOR_S // 3600} h)")
-    apply_receipts(status, ledger)
+    apply_receipts(status, shown)
     status.setdefault('problems', []).extend(cycle_problems)
-    status['cycle'] = {'phase': wanted, 'receipts': ledger.get('receipts', {})}
-    status['scope_receipts'] = list(ledger.get('receipts', {}).values())
+    status['cycle'] = {'phase': wanted, 'receipts': shown['receipts']}
+    status['scope_receipts'] = list(shown['receipts'].values())
     if status.get('login_backup_failed'):
         last = status.get('login_backup_at')
         notes.append(f"the daily copy of the client's login failed ({status['login_backup_failed']}); the last good one is "
                      + (time.strftime('of %d %b %Y', time.gmtime(last)) if last else 'missing'))
     status['notes'] = notes
-    status['passes'] = list(ledger.get('passes', {}).values())   # finished runs over whole sources, not exact: no proof
+    status['passes'] = list(shown['passes'].values())   # finished runs over whole sources, not exact: no proof
     status['configured_sources'] = plan(cfg, busy=busy(cfg))
     # A successful narrow batch is never a successful backup of the whole fleet.
-    bulk = ledger.get('receipts', {}).get('bulk', {})
+    bulk = shown['receipts'].get('bulk', {})
     status['last_full_success_epoch'] = (bulk.get('success') or {}).get('epoch')
     tmp = STATE / 'status.json.tmp'
     tmp.write_text(json.dumps(status, indent=1) + '\n'); os.replace(tmp, STATE / 'status.json')

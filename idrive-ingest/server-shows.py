@@ -1,0 +1,139 @@
+#!/usr/bin/env python3
+"""Runs inside the backup VM after a run has ended: does IDrive's server hold what the client says it has sent?
+
+  python3 - CONTAINER SINCE UNTIL [FOLDER ...] < server-shows.py      prints one JSON line
+
+The client writes SUCCESS in its log and "held" in its index as soon as the upload was taken, so both can say that all is
+well when it is not. The server itself is asked, in two ways:
+  about files     of those the logs list as sent after SINCE and up to UNTIL, a few spread evenly over them, the last among
+                  them. The server says the size of the file it stores and when it first stored it, or that it has none. The
+                  size must be that in the log, and a file sent as new must have come during that run. This is right
+                  within seconds of an upload. (The client's index cannot help: it drops a scope when the next one starts.)
+  about FOLDERs   how many files it lists below each. Exact, one quick question for a folder of any size, but the list
+                  can be hours behind: on 1 Jan 2027 it lacked 790,000 files that the server gave back when asked by path.
+
+Read-only: the client's own program asks with its own login, and neither is printed. The answer:
+  sent        files the logs list as sent in that time
+  asked, shown, unanswered       of the sample; no answer is never read as "not there"
+  absent      up to 5 files that the server does not have as they were sent
+  listed      {FOLDER: files}, None without an answer"""
+import calendar
+import concurrent.futures
+import glob
+import json
+import os
+import re
+import subprocess
+import sys
+import time
+
+SAMPLE = 12
+AT_ONCE = 3             # questions at a time: the server answers slowly while a run starts
+ANSWER_S = 60
+CLIENT = '/opt/IDriveForLinux/idriveIt'
+SLACK_S = 120           # the client names a log some seconds after the start, and its clock is not the server's
+UNITS = {'bytes': 1, 'KB': 1 << 10, 'MB': 1 << 20, 'GB': 1 << 30, 'TB': 1 << 40}
+SENT = re.compile(rb'^\[([^\]]+)\] \[SUCCESS\] \[\s*(\w+)\s*\] \[(/.*)\] \[([\d.]+ \w+)\]\s*$')
+NONE = re.compile(r'^ERROR .*Reason: No such file or directory', re.M)
+
+
+def logs_since(folder, since):
+    """(time in the name, path) of the logs written to since then, oldest first."""
+    return sorted((int(os.path.basename(log).split('_')[0]), log) for log in glob.glob(glob.escape(folder) + '/LOGS/[0-9]*_*')
+                  if os.stat(log).st_mtime >= since)
+
+
+def sent_files(logs, since):
+    """(path, (sent at, start of the run if sent as a new file, size as the log writes it)) of every file these logs list as
+    sent since then. The log writes UTC, for some files minutes late."""
+    at = {}
+    for began, log in logs:
+        with open(log, 'rb') as lines:
+            for line in lines:
+                if hit := SENT.match(line):
+                    when = at.get(hit[1])
+                    if when is None:
+                        when = at[hit[1]] = calendar.timegm(time.strptime(hit[1].decode(), '%a %b %d %H:%M:%S %Y'))
+                    if when > since:
+                        yield hit[3], (when, began if hit[2] == b'FULL' else None, hit[4].decode())
+
+
+def pick(files, until, many):
+    """How many were sent up to then, and {path: how} of `many` spread evenly over them, the last among them. A file that was
+    sent again, also later, is known by the last time. `files` is called twice: a log can list a million, and they are not kept."""
+    count = sum(how[0] <= until for _path, how in files())
+    wanted = {round(i * (count - 1) / max(1, many - 1)) for i in range(many)} if count else set()
+    chosen, i = {}, -1
+    for path, how in files():
+        i += how[0] <= until
+        if path in chosen or how[0] <= until and i in wanted:
+            chosen[path] = how
+    return count, chosen
+
+
+def stored(said, how):
+    """Does the server have the file as it was sent? None when it is no answer."""
+    size, first = re.search(r'<item size="(\d+) bytes"', said), re.search(r'<item create_time="([^"]+)"', said)
+    if not size or not first:
+        return False if NONE.search(said) else None
+    _when, began, written = how
+    number, unit = written.split()
+    return (abs(int(size[1]) / UNITS[unit] - float(number)) < 0.0051                     # the log writes two decimals
+            and (began is None or calendar.timegm(time.strptime(first[1], '%Y/%m/%d %H:%M:%S')) >= began - SLACK_S))
+
+
+def listed(said):
+    """The number of files in a folder's properties; 0 when there is no such folder, None when it is no answer."""
+    count = re.search(r'<item files_count="(\d+)"', said)
+    return int(count[1]) if count else 0 if NONE.search(said) else None
+
+
+def questions(chosen, folders, ask):
+    """Every question, asked again once when it had no answer."""
+    def twice(path, read):
+        said = read(ask(path))
+        return read(ask(path)) if said is None else said
+    with concurrent.futures.ThreadPoolExecutor(AT_ONCE) as pool:
+        there = list(pool.map(lambda path: twice(path, lambda said: stored(said, chosen[path])), chosen))
+        counts = list(pool.map(lambda folder: twice(os.fsencode(folder), listed), folders))
+    return {'asked': len(there), 'shown': there.count(True), 'unanswered': there.count(None),
+            'absent': [path.decode('utf-8', 'replace') for path, seen in zip(chosen, there) if seen is False][:5],
+            'listed': dict(zip(folders, counts))}
+
+
+def main(container, since, until, *folders):
+    base = subprocess.run(['docker', 'volume', 'inspect', 'idrive-config', '--format', '{{.Mountpoint}}'],
+                          capture_output=True, text=True, check=True).stdout.strip()
+    found = glob.glob(glob.escape(base) + '/user_profile/root/*@*/Backup/DefaultBackupSet')
+    if len(found) != 1:
+        raise ValueError(f'{len(found)} backup sets found')
+    since, until, user = int(since), int(until), found[0].split('/')[-3]
+    logs = logs_since(found[0], 0)
+    count, chosen = pick(lambda: sent_files([log for log in logs if os.stat(log[1]).st_mtime >= since], since), until, SAMPLE)
+
+    def client(*command):
+        """What the client's own program answers. Its login is used by path, inside the container."""
+        try:
+            return subprocess.run(['docker', 'exec', container, 'timeout', str(ANSWER_S), f'{CLIENT}/idevsutil_dedup',
+                                   f'--password-file={CLIENT}/user_profile/root/{user}/.userInfo/IDPWD', '--encode',
+                                   f'--timeout={ANSWER_S}', '--xml-output', *command],
+                                  stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=ANSWER_S + 10).stdout.decode('utf-8', 'replace')
+        except subprocess.TimeoutExpired:
+            return ''
+
+    def one(pattern, text, what):
+        hits = set(re.findall(pattern, text))
+        if len(hits) != 1:
+            raise ValueError(f'{len(hits)} answers for {what}')
+        return hits.pop()
+    server = one(r'cmdUtilityServerIP="([\d.]+)"', client('--getServerAddress', user), 'the address of the server')
+    with open(logs[-1][1], 'rb') as log:              # the client says in every log which of the account's devices it writes to
+        place = one(r'Backup location: ([^\]\s]+)', log.read(20000).decode('utf-8', 'replace'), 'the backup location')
+    device = one(rf'device_id="(\w+)" nick_name="{re.escape(place)}"', client('--list-device', f'{user}@{server}::home/'), 'this device')
+    said = questions(chosen, folders, lambda path: client('--properties', f'--device-id=5c0b{device}4b5z',
+                                                          os.fsencode(f'{user}@{server}::home') + path))
+    print(json.dumps({'sent': count, **said}))
+
+
+if __name__ == '__main__':
+    main(*sys.argv[1:])
