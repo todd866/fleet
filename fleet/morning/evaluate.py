@@ -1199,7 +1199,7 @@ def _float(value):
 def _home_datum(top):
     parts = []
     for item in list(top)[:2]:
-        path = str(item.get("path") or "").strip("/")
+        path = str(item.get("path") or "").rstrip("/")
         if path.startswith("~") or path.startswith("/"):
             shown = path
         else:

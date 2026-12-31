@@ -2,7 +2,7 @@
 import re
 import shlex
 import tomllib
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 from fleet import site
@@ -22,6 +22,7 @@ class Check:
     # A file the repo's own scheduled check writes. The collector reads it; it never starts `command`.
     result: str | None = None
     max_age_h: float | None = None
+    path: Path | None = None               # the checkout, when it is not the one of that name in the projects folder
 
 
 @dataclass(frozen=True)
@@ -31,17 +32,22 @@ class Plan:
     deferred: bool
 
 
-def discover(registry, projects):
+def discover(registry, projects, home=None):
     """Active registry projects, plus any repo that carries `.fleet/check`.
 
     Archive and dormant projects are skipped unless they declare a check.
     A project without a check file gets a default (no command).
+    A row named `~/NAME` says that a Mac may keep the live checkout of NAME in the home folder itself: it is read
+    there when the projects folder has no checkout of that name.
     """
     registry = Path(registry)
     projects = Path(projects)
     described = _descriptions(registry / "descriptions.tsv")
     found = []
     seen = set()
+    beside = {name[2:]: Path(home) / name[2:] for name in described if name.startswith("~/")} if home else {}
+    beside = {name: path for name, path in beside.items() if (path / ".git").exists() and not (projects / name / ".git").exists()}
+    described = {name: row for name, row in described.items() if not name.startswith("~/")}
     names = list(described)
     if projects.is_dir():
         for child in sorted(projects.iterdir()):
@@ -49,10 +55,10 @@ def discover(registry, projects):
                 names.append(child.name)
     for name in names:
         status = (described.get(name) or {}).get("status", "")
-        path = projects / name / ".fleet" / "check"
+        path = beside.get(name, projects / name) / ".fleet" / "check"
         if path.is_file():
             try:
-                found.append(_parse(name, path.read_text()))
+                found.append(replace(_parse(name, path.read_text()), path=beside.get(name)))
             except (OSError, ValueError, TypeError):
                 # A check file that does not parse is this repo's fault, not a reason to lose
                 # every other project's row: it is reported as an unreadable check.
@@ -63,7 +69,7 @@ def discover(registry, projects):
             continue
         if name in described or status in ("active", "unknown", ""):
             if name in described:
-                found.append(Check(name, None, None, "any", True))
+                found.append(Check(name, None, None, "any", True, path=beside.get(name)))
                 seen.add(name)
     return found
 
@@ -107,8 +113,8 @@ def _descriptions(path):
             continue
         parts = line.split("\t")
         name = parts[0].strip()
-        if not name or not re.fullmatch(r"[A-Za-z0-9._-]+", name) or name in (".", ".."):
-            continue                                   # a project name is one plain folder name, nothing else
+        if not re.fullmatch(r"(~/)?[A-Za-z0-9._-]+", name) or name.removeprefix("~/") in (".", ".."):
+            continue             # a project name is one plain folder name, `~/` before it says where; nothing else
         status = parts[2].strip().lower() if len(parts) > 2 else ""
         rows[name] = {"status": status}
     return rows

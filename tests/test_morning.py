@@ -686,6 +686,20 @@ class ProjectChecks(unittest.TestCase):
             self.assertIsNone(found["selector"].command)
             self.assertNotIn("old", found)
 
+    def test_a_checkout_kept_in_the_home_folder_is_read_there(self):
+        """1 Jan 2027: the hub runs one app from ~/NAME and had an old copy without git in the projects folder. The app's
+        own check ran every day, and the report said that no Mac had written a result."""
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp); projects = home / "Projects"; registry = home / "registry"; registry.mkdir()
+            (registry / "descriptions.tsv").write_text("tv\tapp\tactive\tx\n~/tv\tapp\tactive\tlive\n~/../out\tapp\tactive\tx\n~/..\tapp\tactive\tx\n")
+            (projects / "tv").mkdir(parents=True); (home / "tv/.fleet").mkdir(parents=True)
+            (home / "tv/.fleet/check").write_text('result = "state.json"\n')
+            self.assertEqual([(c.name, c.path, c.result) for c in discover(registry, projects, home)], [("tv", None, None)])    # no git there
+            (home / "tv/.git").mkdir()
+            self.assertEqual([(c.name, c.path, c.result) for c in discover(registry, projects, home)], [("tv", home / "tv", "state.json")])
+            (projects / "tv/.git").mkdir()                                              # the projects folder has one: that one counts
+            self.assertEqual([(c.name, c.path, c.result) for c in discover(registry, projects, home)], [("tv", None, None)])
+
     # A repo's own check reaches the digest only through the result file its `.fleet/check`
     # names. Each case below is a way that file could lie: absent, old, broken, or unknown.
     def test_check_file_names_a_result_and_a_broken_file_is_reported(self):

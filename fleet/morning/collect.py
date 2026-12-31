@@ -355,8 +355,8 @@ def _projects_here(config, home, here, reading, run, now=None):
         return []
     rows = []
     shaped = {"hosts": {here: reading}}
-    for spec in discover(registry_dir, projects_root):
-        path = projects_root / spec.name
+    for spec in discover(registry_dir, projects_root, home):
+        path = spec.path or projects_root / spec.name
         if not (path / ".git").exists():
             continue
         git = _git(path, run) or {"dirty": False, "ahead": 0, "behind": 0, "unpushed": 0, "remote": ""}

@@ -120,6 +120,9 @@ restore drill on the server.
 
 `mac-registry` descriptions name the projects (`name`, category, status, text). Status `active` or `unknown` is checked. `archive` and `dormant` are skipped unless the repo has a check file.
 
+A `descriptions.tsv` row named `~/NAME` says that a Mac may keep the live checkout of NAME in the home folder itself.
+It is read there when the projects folder has no checkout of that name.
+
 A repo may declare `.fleet/check` (TOML):
 
 ```toml
