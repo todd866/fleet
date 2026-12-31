@@ -214,10 +214,10 @@ run is the only backup of a home.
 
 `follow_short_runs_s: 1500` lets one check run a chain of short scopes. A check starts one run, so with a
 check every 30 minutes a queue of small requests is mostly waiting: six runs with under five minutes of
-work took 2 h 21 min on 29 Dec 2026. With the setting, the check waits for the run it started. When that
-ends within so many seconds of the check's own start, it is judged as always (result, file count,
-receipt) and the next scope starts at once. A run that takes longer is left to the next check, and a
-check that has a problem to report, or started nothing, ends as before. Keep the number below the job's
+work took 2 h 21 min on 29 Dec 2026. With the setting, the check waits for the run that is going. When
+that ends within so many seconds of the check's own start, it is judged as always (result, file count,
+receipt) and the next scope starts at once. A run that takes longer is waited for by the next check. A
+check that has a problem to report, or finds no run, ends as before. Keep the number below the job's
 interval. It is off unless set; leave it off where a schedule has to stop the client at a fixed time,
 because the check holds `run.lock` while it waits.
 

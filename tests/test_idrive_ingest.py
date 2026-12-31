@@ -768,17 +768,17 @@ class FollowShortRuns(unittest.TestCase):
         return checks.call_count, clock[0] - 1000
 
     @staticmethod
-    def status(started=True, last=500, problems=(), phase='verified-offload-1'):
-        return {'actions': ['started backup'] if started else [], 'problems': list(problems), 'last': {'epoch': last},
+    def status(running=True, last=500, problems=(), phase='verified-offload-1', actions=('started backup',)):
+        return {'running': running, 'actions': list(actions), 'problems': list(problems), 'last': {'epoch': last},
                 'cycle': {'phase': phase}}
 
     def test_a_run_that_ends_early_is_followed_by_the_next(self):
-        checks, _s = self.play([20, None], [600], [self.status(), self.status(started=False, last=600)], follow_short_runs_s=1500)
+        checks, _s = self.play([20, None], [600], [self.status(), self.status(running=False, last=600)], follow_short_runs_s=1500)
         self.assertEqual(checks, 2)
 
     def test_it_waits_until_the_client_has_written_the_result(self):
         """The process is gone some seconds before its log is there; the older run's log must not stand in for it."""
-        checks, seconds = self.play([None], [500, None, 600], [self.status(), self.status(started=False)], follow_short_runs_s=1500)
+        checks, seconds = self.play([None], [500, None, 600], [self.status(), self.status(running=False)], follow_short_runs_s=1500)
         self.assertEqual((checks, seconds), (2, 90))
 
     def test_a_long_run_is_left_to_the_next_check_before_that_is_due(self):
@@ -792,9 +792,14 @@ class FollowShortRuns(unittest.TestCase):
         self.assertLess(seconds, 300)
         self.assertEqual(checks, 10)
 
-    def test_a_check_that_started_nothing_or_has_a_problem_ends(self):
+    def test_a_run_an_earlier_check_started_is_followed_too(self):
+        """31 Dec 2026: a run of 38 minutes ended eight minutes after a check had looked, and the next one began 18 later."""
+        found = self.status(actions=())
+        self.assertEqual(self.play([20, None], [600], [found, self.status(running=False)], follow_short_runs_s=1500)[0], 2)
+
+    def test_a_check_without_a_run_or_with_a_problem_ends(self):
         """A scope without a receipt may not start again within the hour: following it would spin."""
-        for status in (self.status(started=False), self.status(problems=['count failed']), self.status(phase='bulk')):
+        for status in (self.status(running=False), self.status(problems=['count failed']), self.status(phase='bulk')):
             self.assertEqual(self.play([None], [600], [status], follow_short_runs_s=1500), (1, 0))
 
     def test_a_client_that_cannot_be_asked_is_left_alone(self):

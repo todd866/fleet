@@ -37,7 +37,7 @@ With `scope_verified_requests: true`, a verified folder inside `priority_batches
 narrow confirmation pass before broad archive batches. Its original /backup cloud path and
 masks are preserved. Exact configured batches keep their names; active priority uploads finish
 uninterrupted. Only a successful, file-count-checked receipt can clear a verification request.
-With `follow_short_runs_s: 1500`, a check waits for the run it started and, when that ends within so many
+With `follow_short_runs_s: 1500`, a check waits for the run that is going and, when that ends within so many
 seconds of the check's own start, judges it and starts the next at once. Off unless set.
 
 State: ~/.local/state/idrive-ingest/ (status.json, tick.log, login-backup.tar). The client's own
@@ -1694,13 +1694,13 @@ FOLLOW_EVERY_S = 30
 
 
 def follow(cfg, status, until):
-    """Wait here for the run this check has just started. True when it ended before `until` with a result to judge.
+    """Wait here for the run that is going. True when it ended before `until` with a result to judge.
     One check starts one run, and most requests are over in a minute or two, so with a check every half hour the client
-    did nothing for most of an evening (31 Dec 2026: 20 short scopes ahead of a home that had no copy yet). A check that
-    started nothing or has a problem to show ends as before: a failed run is never repeated from here, and the problem
-    stays in the status. Nor is the general run waited for: only a new check can interrupt it for a request."""
-    if ('started backup' not in (status.get('actions') or []) or status.get('problems')
-            or (status.get('cycle') or {}).get('phase') == 'bulk'):
+    did nothing for most of an evening (31 Dec 2026: 20 short scopes ahead of a home that had no copy yet). A run an
+    earlier check started is waited for as well: one of 38 minutes ended between two checks, and the next began 18
+    minutes later. Without a run, or with a problem to show, a check ends as before, so that the problem stays in the
+    status. Nor is the general run waited for: only a new check can interrupt it for a request."""
+    if not status.get('running') or status.get('problems') or (status.get('cycle') or {}).get('phase') == 'bulk':
         return False
     before = int((status.get('last') or {}).get('epoch') or 0)
     while time.time() + FOLLOW_EVERY_S < until:
