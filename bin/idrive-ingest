@@ -762,11 +762,32 @@ EGRESS = ("dev=$(ip -o route get 1.1.1.1 | sed -n 's/.* dev \\([^ ]*\\).*/\\1/p'
           "[ -n \"$dev\" ] || { echo 'no route out' >&2; exit 3; }; ")
 
 
+GOVERNOR = pathlib.Path.home() / ".local/state/bw-governor/state.json"
+
+
+def governed_mbit(target, level):
+    """The limit at this level of bin/bw-governor, which has the same function; a test compares them."""
+    return max(6, round(target * level)) if target > 6 else target
+
+
+def governor_level(now=None):
+    """The part of the configured limits bin/bw-governor allows at present, or 1. Without this every tick put the full limit back
+    on a line that had just been found full."""
+    try:
+        state = json.loads(GOVERNOR.read_text())
+        age = (time.time() if now is None else float(now)) - float(state["checked_at"])
+        level = float(state["level"])
+    except (OSError, ValueError, KeyError, TypeError):
+        return 1.0
+    return level if 0 <= age < 1800 and 0 < level <= 1 else 1.0
+
+
 def ensure_shaping(cfg, dry, actions, problems, now=None):
     """Keep the Lima VM's way out shaped via CAKE (or TBF fallback) when `bandwidth` is configured."""
     target = desired_bandwidth_mbit(cfg, now=now)
     if target is None:
         return None
+    target = governed_mbit(target, governor_level(now))
     rc, out, err = run(cfg, ["limactl", "shell", cfg["vm"], "--", "sh", "-c", EGRESS + 'tc qdisc show dev "$dev"'], timeout=30)
     if rc != 0:
         problems.append(f"tc inspect failed: {(err or out).strip()[-200:]}")

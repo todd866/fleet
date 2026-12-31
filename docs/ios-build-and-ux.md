@@ -25,6 +25,10 @@ by 27.1, but 27.1 supports only the iPhone Duo, so every other iPhone test was i
 on 30 Dec (64 device types). Before removing a runtime, count what the remaining one supports:
 `xcrun simctl list runtimes -j` and read `supportedDeviceTypes`.
 
+Never give `devicectl device copy to` the option `--remove-existing-content`. Its help speaks of the destination directory, but it
+empties the app's whole data container: on 31 Dec 2026 it was meant to clear one test folder on the Apple TV and took every game's save
+and an installed 8 GB game with it. Let the app clear its own files, and copy the saves off a device before writing to it in a new way.
+
 ## Phone UX acceptance
 
 Pick the action someone opens this app to finish. Start from a realistic fixture, use the visible controls, and assert the specific result. For a reply, assert the expected thread and exactly one stored message. For a saved track, relaunch with the server unavailable and check the selected recording plays from the local file with silent audio QA. For typing, assert the expected text including spacing. Keep account changes, personal media and real outgoing messages out of these fixtures.

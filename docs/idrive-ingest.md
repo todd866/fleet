@@ -35,9 +35,12 @@ client backs up any path it is given and runs where it cannot touch the host.
 ## Setup
 
 1. `brew install lima docker`. Create the VM (once):
-   `limactl create --name=idrive-ingest --tty=false --vm-type=vz --mount-type=virtiofs --cpus=2 --memory=3 --disk=40 --mount-only=/Volumes,$HOME template:docker`
+   `limactl create --name=idrive-ingest --tty=false --vm-type=vz --mount-type=virtiofs --cpus=2 --memory=3 --disk=40 --mount-only=/Volumes,$HOME --network=vzNAT template:docker`
    then `limactl start --tty=false idrive-ingest`. Start it from a terminal or ssh session, not
    from launchd, the first time: macOS may ask for access to removable volumes.
+   Then let the VM send with BBR (it stays set across restarts):
+   `limactl shell idrive-ingest -- sudo sh -c 'echo tcp_bbr > /etc/modules-load.d/bbr.conf; echo net.ipv4.tcp_congestion_control=bbr > /etc/sysctl.d/90-bbr.conf; sysctl --system'`
+   (see Sizing for why both are needed).
 2. Write `~/.config/fleet/idrive-ingest.json` (format at the top of `bin/idrive-ingest`).
    `idrive-ingest plan` prints what would be backed up and what is blanked.
 3. `idrive-ingest build` fetches IDrive's installer and builds the image in the VM.
@@ -56,6 +59,16 @@ deletes from the backup whatever is no longer at the source.
 
 The client uploads at the line's full rate (63 Mbit/s here, about 0.65 TB a day). A first seed
 of a few terabytes takes about a week; the morning check stays amber until it finishes.
+
+**The route decides the speed (31 Dec 2026).** The client sends over one connection to a server 250 ms away. A single lost
+packet makes the usual congestion control (cubic) slow down, and at that distance it takes minutes to recover: 5 to 7 Mbit/s of
+the 30 allowed, whatever else the line was doing. BBR does not take loss for a full line: ten readings of 40 s gave 12 to 24,
+19 on average. It has to be the VM's own connection for that. On the VM's default network the connections end on the host, which
+sends with cubic, so the VM needs its own way out (`vzNAT`, interface `lima0`). The `bandwidth` limit is set on whichever
+interface has the route out. To see it: `ip route get 1.1.1.1`, then `ss -tin` must name `bbr` for the connection to the server.
+
+The limits of all uploads together may be more than the line carries. `bw-governor check` (every 5 minutes) lowers them all
+in proportion when a ping gets slow and raises them again in small steps; a tick sets the VM's limit by the same level.
 
 ## Laptops
 

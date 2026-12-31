@@ -19,6 +19,7 @@ def load():
     spec = importlib.util.spec_from_loader("idrive_ingest", loader)
     mod = importlib.util.module_from_spec(spec)
     loader.exec_module(mod)
+    mod.GOVERNOR = Path("/nonexistent/bw-governor.json")     # never this Mac's own: its level would decide a test
     return mod
 
 
@@ -1347,6 +1348,9 @@ class BandwidthShaping(unittest.TestCase):
         l = importlib.machinery.SourceFileLoader("bwg", str(ROOT / "bin/bw-governor"))
         g = importlib.util.module_from_spec(importlib.util.spec_from_loader("bwg", l)); l.exec_module(g)
         self.assertEqual(g.EGRESS, M.EGRESS)
+        for target in (4, 14, 30, 60):
+            for level in (0.25, 0.34, 0.7, 1.0):
+                self.assertEqual(g.governed_mbit(target, level), M.governed_mbit(target, level))
         with tempfile.TemporaryDirectory() as tmp:
             for name, body in (("ip", 'cat "$HERE/route"'), ("sudo", 'exec "$@"'),
                                ("tc", 'echo "$*" >> "$HERE/asked"; echo "qdisc fq_codel 0: root"'),
@@ -1368,6 +1372,19 @@ class BandwidthShaping(unittest.TestCase):
             with mock.patch.object(M, "run", run):
                 self.assertIsNone(M.ensure_shaping(cfg(bandwidth={"day_mbit": 14, "night_mbit": 14}), False, [], problems))
             self.assertIn("no route out", problems[0])
+
+    def test_a_tick_keeps_the_level_the_governor_found(self):
+        import tempfile
+        c = cfg(bandwidth={"day_mbit": 30, "night_mbit": 30}); now = 1798700000
+        with tempfile.TemporaryDirectory() as tmp:
+            state = Path(tmp, "state.json")
+            with mock.patch.object(M, "GOVERNOR", state), mock.patch.object(M, "run", return_value=(0, "qdisc fq_codel 0: root", "")):
+                shaped = lambda: M.ensure_shaping(c, True, [], [], now=now)
+                self.assertEqual(shaped(), 30)                                    # no governor
+                state.write_text('{"level": 0.5, "checked_at": %d}' % (now - 300)); self.assertEqual(shaped(), 15)
+                state.write_text('{"level": 0.5, "checked_at": %d}' % (now - 3600)); self.assertEqual(shaped(), 30)   # it stopped
+                state.write_text('{"backed_off": true}'); self.assertEqual(shaped(), 30)
+                state.write_text('['); self.assertEqual(shaped(), 30)
 
     def test_cycle_applies_live_bandwidth_to_saved_phase_config(self):
         import tempfile, json
