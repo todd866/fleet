@@ -19,6 +19,8 @@ be {"pattern": ..., "why": ...} so every skip says why (a coverage audit reads t
 Optional `personal_subsets` maps batch names to lists of direct child folders, for example
 {"work": ["Projects/one", "Projects/two"]}. Each batch has its own reserve check and receipt
 at the usual destination. The parent still runs and only its own success counts for it.
+Optional `leave_out` ({"Photos library": "in both clouds"}) names data sets of the personal pass that have their copies
+elsewhere, with the reason. They are not copied, and what the hub has of them stays.
 `first_pass_free_gb`: the first pass waits until the destination has this much free.
 Files that are cloud placeholders (dataless) under `skip_dataless` are never read: reading one
 makes the cloud download it. Deleted or changed files are moved to `<dest>-versions/<stamp>` on
@@ -149,7 +151,8 @@ def personal_sets(cfg, run=subprocess.run):
     covered with no change here. The order is the file's, which is the owner's priority; a data
     set's optional integer `priority` moves it (lower first, none counts as 0). A path that is not
     on this Mac, or that the config excludes, is named in `skipped`; within a set a path inside
-    another is dropped (its parent carries it). `state` is set when there is no pass to run: "not
+    another is dropped (its parent carries it). `leave_out` in the config ({data set: why}) names whole
+    sets that have their copies elsewhere, and its reason is the one shown. `state` is set when there is no pass to run: "not
     applicable" (no placement.toml, or nothing of it here) or "failed" (the file could not be read,
     which must never look like a copy)."""
     out = {"sets": [], "skipped": [], "state": None}
@@ -160,7 +163,7 @@ def personal_sets(cfg, run=subprocess.run):
     if not rows:
         out["state"] = "failed: placement.toml gave no data sets (unreadable, or no python3 with tomllib)"
         return out
-    excluded = excepted(cfg["exclude"])
+    excluded, left_out = excepted(cfg["exclude"]), cfg.get("leave_out") or {}
     for ds in sorted(rows, key=lambda ds: ds.get("priority") or 0):   # stable: ties keep the file's order
         if ds.get("class") != "personal-unique":
             continue
@@ -169,6 +172,8 @@ def personal_sets(cfg, run=subprocess.run):
             rel = home_relative(path)
             if rel is None:
                 why = "outside this home"
+            elif ds.get("name") in left_out:
+                why = f"left out: {left_out[ds['name']]}"
             elif any(rel == e or rel.startswith(e + "/") for e in excluded):
                 why = "excluded in home-mirror.json"
             elif not os.path.lexists(HOME / rel):

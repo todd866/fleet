@@ -94,6 +94,13 @@ read from placement.toml on every run, so a newly declared personal data set is 
 change to home-mirror. A path that is not on this Mac, or that `home-mirror.json` excludes, is
 named in `personal.skipped` with the reason.
 
+A set that reaches two clouds without the hub does not need the hub's slow drive as well. `leave_out` in
+`home-mirror.json` names it with the reason; what the hub already has of it stays. On 1 Jan 2027 three Photos
+libraries of the same iCloud account, and the hub's own projects and agent files, had kept that drive busy for nine
+days without one of them finishing: small files by the hundred thousand, and a database of 3 GB that Photos changes
+every day and the drive writes at 0.4 MB/s. Check both clouds first: IDrive's own count of the folder
+(`idrive-ingest/server-shows.py`) and the receipts of `gdrive-backup`.
+
 The data sets are taken in the order placement.toml declares them, which is the order of
 importance. An optional integer `priority` on a data set moves it: lower goes first, a data set
 without one counts as 0, and equal numbers keep the file's order. Each set is planned alone and

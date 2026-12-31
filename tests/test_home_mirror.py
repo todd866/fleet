@@ -1141,6 +1141,14 @@ class PersonalPass(unittest.TestCase):
         # One row per copy: Scans is inside Documents, which is copied too.
         self.assertEqual(st["personal"]["copied_paths"], ["Documents", "Music/Liked", "Notes", "Projects"])
 
+    def test_a_set_with_its_copies_elsewhere_can_be_left_out_by_name_with_the_reason(self):
+        """1 Jan 2027: the hub's own 92 GB of agent files, in both clouds, had never finished on the slow drive in nine days."""
+        got = M.personal_sets(dict(self.cfg, leave_out={"Projects": "in both clouds", "Music": "elsewhere", "Not a set": "x"}))
+        self.assertEqual([row["name"] for row in got["sets"]], ["Documents"])
+        self.assertEqual({(s["path"], s["dataset"], s["why"]) for s in got["skipped"] if s["dataset"] != "Documents"},
+                         {("Projects", "Projects", "left out: in both clouds"), ("Music/Liked", "Music", "left out: elsewhere"),
+                          ("Music/Gone", "Music", "left out: elsewhere"), ("Pictures/Old", "Old phone", "excluded in home-mirror.json")})
+
     def test_an_unreadable_placement_file_is_a_failure_and_a_missing_one_is_no_personal_pass(self):
         self.placement.write_text("[[dataset]\nname = broken")
         st = self.run_once(free=2000)
