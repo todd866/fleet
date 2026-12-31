@@ -1190,6 +1190,10 @@ def tick(cfg, dry=False, *, publish=True):
     return status
 
 
+class BrokenArchive(Exception):
+    """The copy of the client's folder cannot be read to its end: what went wrong, and after which file."""
+
+
 def check_login_archive(path):
     """Read the whole gzip stream, including its CRC. Require a real payload and tar terminator."""
     class Reader:
@@ -1200,19 +1204,39 @@ def check_login_archive(path):
                 self.tail = (self.tail + data)[-1024:]
             return data
 
-    with gzip.open(path, "rb") as stream:
-        reader = Reader()
-        with tarfile.open(fileobj=reader, mode="r|", bufsize=256 * 1024) as archive:
-            payload = False
-            for item in archive:
-                if item.isfile() and item.size > 0:
-                    payload = True
-        while reader.read(256 * 1024):
-            pass
-        return payload and reader.tail == bytes(1024)
+    after, payload = "nothing", False
+    try:
+        with gzip.open(path, "rb") as stream:
+            reader = Reader()
+            with tarfile.open(fileobj=reader, mode="r|", bufsize=256 * 1024) as archive:
+                for item in archive:
+                    after = os.path.basename(item.name)   # not the path: it has the account's name in it
+                    if item.isfile() and item.size > 0:
+                        payload = True
+            while reader.read(256 * 1024):
+                pass
+    except (tarfile.TarError, gzip.BadGzipFile, EOFError, zlib.error) as err:
+        raise BrokenArchive(f"invalid recovery archive: {err or type(err).__name__}, after {after}") from err
+    if not payload or reader.tail != bytes(1024):
+        raise BrokenArchive(f"empty or incomplete recovery archive, after {after}")
+
+
+LOGIN_TRIES = 3
 
 
 def save_login(cfg):
+    """Copy the client's folder; "" when that worked, else why not. The client goes on writing while `docker cp` reads,
+    and docker can end with 0 and a stream that breaks off (1 Jan 2027: one copy broke off, the next five were whole).
+    So a copy that cannot be read to its end is made again at once. Any other failure waits for the next time."""
+    for left in reversed(range(LOGIN_TRIES)):
+        try:
+            return copy_login(cfg)
+        except BrokenArchive as err:
+            if not left:
+                return f"{err} ({LOGIN_TRIES} tries)"
+
+
+def copy_login(cfg):
     """Keep the existing restore path. Both plain and gzip tar work with tar -xf FILE."""
     target = STATE / "login-backup.tar"
     tmp = None
@@ -1234,15 +1258,12 @@ def save_login(cfg):
             if done.returncode:
                 return done.stderr.decode(errors="replace").strip()[-200:] or f"docker cp ended with {done.returncode}"
             os.fsync(handle.fileno())
-        if not check_login_archive(tmp):
-            return "empty or incomplete recovery archive"
+        check_login_archive(tmp)
         os.replace(tmp, target)
         tmp = None
         return ""
     except subprocess.TimeoutExpired:
         return "it was not done in 10 minutes"
-    except (tarfile.TarError, gzip.BadGzipFile, EOFError, zlib.error):
-        return "invalid recovery archive"
     except OSError as err:
         return str(err)
     finally:

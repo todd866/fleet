@@ -2104,6 +2104,16 @@ class TickSecurity(unittest.TestCase):
             self.assertEqual(gzip.decompress(good), archive)
             self.assertEqual(path.stat().st_mode & 0o777, 0o600)
             self.assertEqual(subprocess.check_output(["tar", "-xOf", path, "history.txt"]), data)
+            # A copy that breaks off is made again at once; one that docker itself failed is not.
+            cut = archive[:512 + len(data)]
+            for given, tries, says in [([(0, cut), (0, archive)], 2, ""), ([(0, cut)] * 3, 3, "history.txt (3 tries)"),
+                                       ([(1, archive)], 1, "failed")]:
+                fakes = [result(rc, out, b"failed") for rc, out in given]
+                with mock.patch.object(M.subprocess, "run", side_effect=lambda *a, **k: fakes.pop(0)(*a, **k)) as docker:
+                    why = M.save_login({})
+                self.assertEqual((docker.call_count, why[-len(says):] if says else why), (tries, says))
+                self.assertEqual(path.read_bytes(), good)
+                self.assertEqual([p.name for p in Path(tmp).iterdir()], ["login-backup.tar"])
             for rc, out in [(1, archive), (0, b""), (0, b"invalid"), (0, bytes(10240)),
                             (0, archive[:8192]), (0, archive[:512 + len(data)])]:
                 with mock.patch.object(M.subprocess, "run", side_effect=result(rc, out, b"failed")):
@@ -2115,7 +2125,7 @@ class TickSecurity(unittest.TestCase):
                 self.assertIn("disk full", M.save_login({}))
             self.assertEqual([(p.name, p.read_bytes()) for p in Path(tmp).iterdir()], [("login-backup.tar", good)])
             path.write_bytes(good[:-8] + bytes(8))
-            with self.assertRaises(gzip.BadGzipFile):
+            with self.assertRaisesRegex(M.BrokenArchive, "CRC"):
                 M.check_login_archive(path)
 
     def test_partial_count_cannot_credit_success(self):
