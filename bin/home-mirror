@@ -19,8 +19,10 @@ be {"pattern": ..., "why": ...} so every skip says why (a coverage audit reads t
 Optional `personal_subsets` maps batch names to lists of direct child folders, for example
 {"work": ["Projects/one", "Projects/two"]}. Each batch has its own reserve check and receipt
 at the usual destination. The parent still runs and only its own success counts for it.
-Optional `leave_out` ({"Photos library": "in both clouds"}) names data sets of the personal pass that have their copies
-elsewhere, with the reason. They are not copied, and what the hub has of them stays.
+Optional `leave_out` ({"Photos library": "in both clouds"}) names personal data sets that have their copies elsewhere,
+with the reason. Neither pass copies them, what the hub has of them stays, and no row claims a copy of them. Do not use
+`exclude` for that: the Drive backup reads those lines too and would stop sending the set, and the hub's copy would move
+out to `-versions`.
 `first_pass_free_gb`: the first pass waits until the destination has this much free.
 Files that are cloud placeholders (dataless) under `skip_dataless` are never read: reading one
 makes the cloud download it. Deleted or changed files are moved to `<dest>-versions/<stamp>` on
@@ -155,7 +157,7 @@ def personal_sets(cfg, run=subprocess.run):
     sets that have their copies elsewhere, and its reason is the one shown. `state` is set when there is no pass to run: "not
     applicable" (no placement.toml, or nothing of it here) or "failed" (the file could not be read,
     which must never look like a copy)."""
-    out = {"sets": [], "skipped": [], "state": None}
+    out = {"sets": [], "skipped": [], "left_out": [], "state": None}
     if not (HOME / ".config/fleet/placement.toml").is_file():
         out["state"] = "not applicable: no placement.toml on this Mac"
         return out
@@ -174,6 +176,7 @@ def personal_sets(cfg, run=subprocess.run):
                 why = "outside this home"
             elif ds.get("name") in left_out:
                 why = f"left out: {left_out[ds['name']]}"
+                out["left_out"].append(rel)
             elif any(rel == e or rel.startswith(e + "/") for e in excluded):
                 why = "excluded in home-mirror.json"
             elif not os.path.lexists(HOME / rel):
@@ -534,8 +537,8 @@ def rules_for(exclude_file, sources, shared):
     each of its files against each rule, and an anchored path elsewhere can never match. On 1 Jan 2027 a laptop with
     60,000 evicted files gave it 179,000 rules, 0.7 ms for each file: a set without one placeholder was planned for
     more than half an hour with the hub's drive reserved and idle. The run's own exclude.txt stays complete."""
-    placeholders = shared.get("placeholders")
-    if not placeholders:
+    placeholders, left_out = shared.get("placeholders") or [], shared.get("left_out") or []
+    if not placeholders and not left_out:
         return exclude_file
 
     def plain(rel):   # the disk and placement.toml may write one name in two ways; a rule too many costs little
@@ -549,18 +552,22 @@ def rules_for(exclude_file, sources, shared):
 
     narrow = STATE / "personal/rules/exclude.txt"
     narrow.parent.mkdir(parents=True, exist_ok=True)
-    write_rules(narrow, shared["lines"], [rel for rel in placeholders if inside(rel)])
+    # A set may lie inside one that is left out, or hold one. Its own paths are always copied.
+    write_rules(narrow, shared["lines"], [rel for rel in placeholders if inside(rel)],
+                [rel for rel in left_out if inside(rel) and plain(rel) not in paths])
     return narrow
 
 
-def write_rules(exclude_file, lines, placeholders):
+def write_rules(exclude_file, lines, placeholders, left_out=()):
     """exclude.txt and the filter file beside it. A file the cloud has evicted is excluded (never read: that would
     download it; the Drive backup reads exclude.txt too), but the hub keeps the copy it already has. Without this,
     --delete-excluded moves the mirror's real copy out to -versions the first time macOS evicts the file
-    ("Optimise Mac Storage"), and the mirror holds only what is local."""
+    ("Optimise Mac Storage"), and the mirror holds only what is local. A left-out set gets the same protection but
+    no line in exclude.txt: the Drive backup must go on sending it, since that copy is why it is left out here."""
     patterns = [rsync_pattern(rel) for rel in placeholders]
     exclude_file.write_text("\n".join([*lines, *patterns]) + "\n")
-    dataless_filter(exclude_file).write_text("".join(f"H {p}\nP {p}\n" for p in patterns))
+    kept = [*map(rsync_pattern, left_out), *patterns]
+    dataless_filter(exclude_file).write_text("".join(f"H {p}\nP {p}\n" for p in kept))
 
 
 def whole_stats(cfg, exclude_file, sources, log):
@@ -633,6 +640,7 @@ def replica_rows(cfg, status, entries, held_at=None):
         return max([when for p, when in wrote if p == top or p.startswith(top + "/")], default=0)
 
     skip = set(excepted(cfg["exclude"]))
+    absent = skip | set(status.get("left_out") or []) | set(personal.get("left_out") or [])
     # A set whose files are all cloud placeholders copies without error and holds nothing. Placement counts no
     # copy of 0 bytes, so a row carries its own set's size, never the whole pass's.
     size = {p: s.get("total_bytes") or 0 for s in personal.get("sets") or [] if s.get("last_success_epoch")
@@ -641,14 +649,14 @@ def replica_rows(cfg, status, entries, held_at=None):
               and not any(p == e or p.startswith(e + "/") for e in skip)]
     found = []
     for name in sorted(entries) if full_pass else []:
-        if name.startswith(".") or name in skip:
+        if name.startswith(".") or name in absent:
             continue
         found.append((name, max(full_pass, newest(name)), status["total_bytes"]))
     tops = {name for name, _, _ in found}
     found += [(p, newest(p), size[p]) for p in copied if p.split("/")[0] not in tops]
     rows = []
     for path, since, held_bytes in found:
-        inner = sorted(e for e in skip if e.startswith(path + "/"))
+        inner = sorted(e for e in absent if e.startswith(path + "/"))
         base = {"path": path, "bytes": held_bytes, "verified": True, "except": inner, "pass": since}
         rows.append(dict(base, volume=cfg.get("volume") or cfg["hub"], encrypted=bool(cfg.get("encrypted"))))
         when = held(since)
@@ -732,7 +740,7 @@ def exclude_list(cfg, rec, save, shared):
             # The personal sets' logs change while a copy runs and are no part of the home's data.
             own = [rsync_pattern(str((STATE / "personal").relative_to(HOME))) + "/"] if HOME in STATE.parents else []
             placeholders = dataless(HOME, cfg["skip_dataless"])
-            write_rules(exclude_file, list(cfg["exclude"]) + own, placeholders)
+            write_rules(exclude_file, list(cfg["exclude"]) + own, placeholders, shared.get("left_out") or ())
             shared.update(lines=list(cfg["exclude"]) + own, placeholders=placeholders, dataless=len(placeholders))
         except (RuntimeError, OSError, subprocess.SubprocessError) as exc:
             shared["failed"] = f"failed: {exc}"
@@ -820,6 +828,8 @@ def copy_pass(cfg, rec, save, now, dry, shared, sources=None, promised=0.0):
     if done.returncode in (0, 24) and not dry:
         rec.update(state="ok", last_success_epoch=int(time.time()))
         rec.setdefault("first_success_epoch", rec["last_success_epoch"])
+        if sources is None:
+            rec["left_out"] = list(shared.get("left_out") or [])   # what this pass did not copy, whatever is set later
         rec.pop("slice_hits", None)
     elif not dry and done.returncode == 75 and "Slice used (" in text:
         rec["state"] = "slice used, continues"
@@ -1027,6 +1037,9 @@ def run_once(cfg, force=False, dry=False, full=True):
                         sets=[dict(old[s["name"]] if old.get(s["name"], {}).get("paths") == s["paths"] else {}, **s)
                               for s in wanted["sets"]])
 
+    unread = cfg.get("leave_out") and str(wanted["state"]).startswith("failed")
+    personal["left_out"] = None if unread else wanted["left_out"]   # None: named, but not known where they are
+
     def save():
         if not dry:
             summarise(personal, cfg, wanted["state"])
@@ -1105,7 +1118,9 @@ def passes(cfg, status, sets, previous, save, now, force, dry, full):
     if free is None:
         return stop("skipped: hub unreachable or destination missing")
     capacity(status, free, float(cfg["min_free_gb"]))
-    shared = {}
+    shared = {"left_out": personal["left_out"]}
+    if personal["left_out"] is None:
+        shared["failed"] = "failed: leave_out names data sets, and placement.toml could not be read to find them"
     if do_personal:
         personal.update(attempt_epoch=now)
         personal.pop("rc", None)

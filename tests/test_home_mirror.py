@@ -1149,6 +1149,53 @@ class PersonalPass(unittest.TestCase):
                          {("Projects", "Projects", "left out: in both clouds"), ("Music/Liked", "Music", "left out: elsewhere"),
                           ("Music/Gone", "Music", "left out: elsewhere"), ("Pictures/Old", "Old phone", "excluded in home-mirror.json")})
 
+    def test_a_left_out_set_is_not_copied_by_the_full_pass_either_and_the_drive_backup_still_sends_it(self):
+        """1 Jan 2027: an exclude for a set that is safe in two clouds would have ended its upload to one of them,
+        since that upload reads exclude.txt, and moved the hub's copy to -versions, file by file on the slow drive."""
+        st = self.run_once(free=2000, leave_out={"Projects": "in both clouds"})
+        self.assertNotIn("Projects", [which for which, _ in self.steps()])
+        self.assertEqual(self.steps()[-1], ("full", "copy"))
+        self.assertNotIn("Projects", (self.state / "exclude.txt").read_text())
+        self.assertEqual((self.state / "dataless-keep.txt").read_text().splitlines(), ["H /Projects", "P /Projects"])
+        self.assertEqual((self.state / "personal/rules/dataless-keep.txt").read_text(), "")   # the other sets need no such rule
+        self.assertEqual((st["left_out"], st["personal"]["left_out"]), (["Projects"], ["Projects"]))
+        # No row says the hub holds it, not even after it is wanted again and before a pass has copied it.
+        for status in (st, dict(st, personal=dict(st["personal"], left_out=[]))):
+            rows = M.replica_rows(dict(self.cfg, offsite={}), status, ["Documents", "Music", "Projects"])
+            self.assertEqual({r["path"] for r in rows}, {"Documents", "Music"})
+        # placement.toml cannot be read: the full pass must not take the set for an ordinary folder.
+        self.calls.clear()
+        self.placement.write_text("[[dataset]\nname = broken")
+        st = self.run_once(free=2000, force=True, leave_out={"Projects": "in both clouds"})
+        self.assertTrue(st["state"].startswith("failed: leave_out"), st["state"])
+        self.assertEqual(self.steps(), [])
+
+    def test_a_set_inside_a_left_out_one_is_copied_and_a_left_out_one_inside_a_set_is_not(self):
+        shared = {"lines": ["/x/"], "placeholders": [], "left_out": ["Projects", "Music/Liked/Live"]}
+        rules = M.rules_for(self.state / "exclude.txt", ["Projects/One", "Music/Liked"], shared)
+        self.assertEqual(M.dataless_filter(rules).read_text().splitlines(), ["H /Music/Liked/Live", "P /Music/Liked/Live"])
+        self.assertEqual(rules.read_text(), "/x/\n")
+        rules = M.rules_for(self.state / "exclude.txt", ["Projects"], shared)   # named by a second set: that one wants it
+        self.assertEqual(M.dataless_filter(rules).read_text(), "")
+
+    @unittest.skipUnless(os.path.isfile(M.RSYNC), "requires modern rsync")
+    def test_the_hub_keeps_what_it_has_of_a_left_out_set(self):
+        hub = Path(self.tmp.name) / "hub"
+        for name in ("Pictures/Lib [1]/db", "Pictures/gone.jpg"):
+            (hub / name).parent.mkdir(parents=True, exist_ok=True)
+            (hub / name).write_text("the hub's")
+        for name in ("Pictures/Lib [1]/db", "Pictures/Lib [1]/new", "Pictures/kept.jpg"):
+            (self.home / name).parent.mkdir(parents=True, exist_ok=True)
+            (self.home / name).write_text("the laptop's")
+        self.state.mkdir(exist_ok=True)
+        rules = self.state / "exclude.txt"
+        M.write_rules(rules, [], [], ["Pictures/Lib [1]"])
+        subprocess.run([M.RSYNC, "-a", "--delete", "--delete-excluded", "--backup", f"--backup-dir={hub}-versions/1",
+                        *M.selection_args(rules), f"{self.home}/", f"{hub}/"], check=True, capture_output=True)
+        found = {str(p.relative_to(hub)): p.read_text() for p in (hub / "Pictures").rglob("*") if p.is_file()}
+        self.assertEqual(found, {"Pictures/Lib [1]/db": "the hub's", "Pictures/kept.jpg": "the laptop's"})
+        self.assertEqual([p.name for p in Path(f"{hub}-versions/1").rglob("*") if p.is_file()], ["gone.jpg"])
+
     def test_an_unreadable_placement_file_is_a_failure_and_a_missing_one_is_no_personal_pass(self):
         self.placement.write_text("[[dataset]\nname = broken")
         st = self.run_once(free=2000)
