@@ -198,6 +198,21 @@ class FolderByFolder(unittest.TestCase):
                 self.assertEqual(M.top_folders(tmp, {'Documents'}), ['a', 'b'])
         self.assertEqual(M.top_folders('/no/such/folder', set()), [])
 
+    def test_a_name_docker_cannot_take_is_left_out_of_the_record_and_named_in_the_morning(self):
+        """One such folder must not fail the create for all the others, nor stand in `folders` as sent."""
+        odd = ('a,b', 'say "x"', 'two\nlines', 'tab\there')
+        source, = self.planned(tops=('.local',) + odd)
+        self.assertEqual(source['folders'], ['.local'])
+        problems = []
+        args, _spec = M.container_args(cfg(), [source], problems)
+        self.assertEqual(([a for a in args if a.startswith('type=bind')], problems),
+                         (['type=bind,src=/h/.local,dst=/backup/home/.local,readonly'], []))
+        c = cfg(sources=[self.HOME, {'name': 'drive', 'path': '/d'}])
+        self.assertEqual(M.odd_folders(c, tops=lambda path, skip: ['.local', *odd] if path == '/h' else self.fail(path)),
+                         ["home/'a,b'", 'home/\'say "x"\'', "home/'two\\nlines'", "home/'tab\\there'"])
+        self.assertIsNotNone(M.mount_comma_problem({'name': 'A', 'path': '/V/A "x"'}))
+        self.assertIsNone(M.mount_comma_problem({'name': 'A', 'path': "/V/It's = fine"}))
+
     def test_nothing_to_mount_is_a_missing_source_not_an_empty_success(self):
         self.assertTrue(self.planned(tops=())[0]['missing'])
 

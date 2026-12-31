@@ -154,6 +154,17 @@ def top_folders(path, skip):
         return []
 
 
+# docker reads a --mount as one line of CSV: with one of these in a name, the whole create fails or means another path.
+_NOT_IN_A_MOUNT = re.compile(r'[,"\x00-\x1f\x7f]')
+
+
+def odd_folders(cfg, tops=top_folders):
+    """`source/folder` for each top-level folder that cannot be mounted by itself because of its name. Such a folder is
+    not in `folders`, so nobody takes it for held; the morning row names it, and the others are sent as usual."""
+    return [f"{src.get('name')}/{name!r}" for src in cfg.get("sources") or [] if not_in_idrive(src)
+            for name in tops(expand(src["path"]), set(not_in_idrive(src))) if _NOT_IN_A_MOUNT.search(name)]
+
+
 def plan(cfg, isdir=_openable, busy=lambda pattern: False, exists=os.path.exists, tops=top_folders):
     """Sources to mount now: [{name, path, masks, waiting}], with `folders` for a source that is mounted folder by
     folder because of `not_in_idrive`. Pure apart from the probes."""
@@ -185,7 +196,8 @@ def plan(cfg, isdir=_openable, busy=lambda pattern: False, exists=os.path.exists
                 entry["masks"].append(rel)
         if left_out:
             entry["masks"] += left_out          # on record like a mask, so that nobody takes them for held
-            entry["folders"] = [] if entry["missing"] or entry["waiting"] else tops(path, set(left_out) | set(asked))
+            entry["folders"] = [] if entry["missing"] or entry["waiting"] else [
+                name for name in tops(path, set(left_out) | set(asked)) if not _NOT_IN_A_MOUNT.search(name)]
             entry["missing"] = entry["missing"] or not (entry["folders"] or entry["waiting"])
         out.append(entry)
     return out
@@ -418,11 +430,11 @@ def remember_considered(baseline, held, success, last_start, blocked):
 
 
 def mount_comma_problem(src):
-    """`--mount` splits on commas, so a comma in a path cannot be mounted safely."""
+    """`--mount` is a line of CSV, so a comma, quote or control character in a path cannot be mounted safely."""
     path = str((src or {}).get("path") or "")
     target = f"/backup/{(src or {}).get('name')}"
-    if "," in path or "," in target:
-        return f"{src.get('name')}: path has a comma, cannot mount ({path})"
+    if _NOT_IN_A_MOUNT.search(path + target):
+        return f"{src.get('name')}: path has a comma, quote or control character, cannot mount ({path!r})"
     return None
 
 
@@ -468,12 +480,7 @@ def container_args(cfg, sources, problems=None):
         target = f"/backup/{src['name']}"
         folders = src.get("folders")
         for folder in folders or [""]:
-            inside = f"/{folder}" if folder else ""
-            problem = mount_comma_problem({"name": src["name"] + inside, "path": src["path"] + inside})
-            if problem:
-                if problems is not None:
-                    problems.append(problem)
-                continue
+            inside = f"/{folder}" if folder else ""       # plan() has left out the names docker cannot take
             args += ["--mount", f"type=bind,src={src['path']}{inside},dst={target}{inside},readonly"]
         for mask in src["masks"]:
             if not folders or mask.split("/")[0] in folders:
@@ -1013,7 +1020,8 @@ def tick(cfg, dry=False, *, publish=True):
                           timeout=120)
         if rc == 0:
             volumes = [v for v in out.splitlines() if v.strip()]
-            audit.update(checked_at=now, volumes=volumes, unplaced=coverage(cfg.get("_coverage_config", cfg), volumes),
+            whole = cfg.get("_coverage_config", cfg)
+            audit.update(checked_at=now, volumes=volumes, unplaced=coverage(whole, volumes) + odd_folders(whole),
                          unexplained_masks=unexplained_masks(cfg))
     if (is_running and not running and success and not dry
             and audit.get("counted_for") != success["epoch"]):

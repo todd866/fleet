@@ -192,7 +192,8 @@ top-level folders in `mask`, are neither mounted nor looked at (a mask alone doe
 the folder to blank it). They stand in `source_paths` as masks, with the mounted ones in `folders`, and
 `proof.py` takes nothing outside `folders` for held. Files that lie loose at the top of the home are not
 sent either. The key is separate from `mask` because `gdrive-backup` takes this file's masks as its own:
-what is named here must have its copy there. Only top-level folders can be named.
+what is named here must have its copy there. Only top-level folders can be named. A folder whose name docker
+cannot take in a mount (a comma, a quote, a control character) is left out too, and the morning row names it.
 
 ## Resuming laptop copies safely
 
