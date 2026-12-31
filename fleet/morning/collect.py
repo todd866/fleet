@@ -949,20 +949,31 @@ def _ci(path, remote, run):
         return None
     if shutil.which("gh") is None:
         return None
+    # The project is judged on its default branch: a red run on somebody's side branch is that branch's business.
+    head = (_git_out(run, path, "symbolic-ref", "--short", "refs/remotes/origin/HEAD") or "").strip()
+    branch = head.partition("/")[2]
     try:
         result = run(
-            ["gh", "run", "list", "--limit", "1", "--json", "conclusion,status"],
+            ["gh", "run", "list", "--limit", "20", "--json", "conclusion,status,workflowName,headSha",
+             *(["--branch", branch] if branch else [])],
             cwd=str(path), capture_output=True, text=True, timeout=20,
         )
     except (OSError, subprocess.TimeoutExpired):
         return None
     try:
-        rows = json.loads(result.stdout or "")
-    except ValueError:
+        rows = [row for row in json.loads(result.stdout or "") if isinstance(row, dict)]
+    except (TypeError, ValueError):
         return None
     if not rows:
         return None
-    return {"conclusion": (rows[0] or {}).get("conclusion"), "status": (rows[0] or {}).get("status")}
+    # Newest first. Every workflow of the newest commit counts, each by its latest run: the last one to end may be
+    # green while another is red.
+    latest = {}
+    for row in rows:
+        if row.get("headSha") == rows[0].get("headSha"):
+            latest.setdefault(row.get("workflowName"), row)
+    worst = next((row for row in latest.values() if row.get("conclusion") in ("failure", "failed", "cancelled")), rows[0])
+    return {"conclusion": worst.get("conclusion"), "status": worst.get("status")}
 
 
 def _project_jobs(snapshot, name):

@@ -442,6 +442,42 @@ class ProjectRows(unittest.TestCase):
         self.assertEqual(rows(away)["project:selector"].status, "fail")
 
 
+class ContinuousIntegration(unittest.TestCase):
+    """31 Dec 2026: a project was red for a run on a side branch while its main branch was green."""
+
+    def ci(self, runs, head="origin/trunk"):
+        asked = []
+
+        def run(args, **kwargs):
+            if args[0] == "git":
+                text = head + "\n" if head and "symbolic-ref" in args else ""
+                return subprocess.CompletedProcess(args, 0 if text or "symbolic-ref" not in args else 1, text, "")
+            asked.append(args)
+            return subprocess.CompletedProcess(args, 0, json.dumps(runs), "")
+
+        with tempfile.TemporaryDirectory() as tmp, patch.object(collect.shutil, "which", return_value="/tool"):
+            subprocess.run(["git", "init", "-q", tmp], check=True)
+            found = collect._ci(Path(tmp), "https://github.com/someone/project.git", run)
+        return found, asked[0]
+
+    def test_the_default_branch_is_asked_for_and_its_name_comes_from_the_remote(self):
+        green = [{"conclusion": "success", "status": "completed", "workflowName": "Verify", "headSha": "a"}]
+        found, asked = self.ci(green)
+        self.assertEqual(found, {"conclusion": "success", "status": "completed"})
+        self.assertEqual(asked[asked.index("--branch") + 1], "trunk")
+        self.assertNotIn("--branch", self.ci(green, head="")[1])       # unknown: any branch, rather than no answer
+
+    def test_every_workflow_of_the_newest_commit_counts_by_its_latest_run(self):
+        def runs(*rows):
+            return [dict(zip(("workflowName", "headSha", "conclusion"), row), status="completed") for row in rows]
+        for rows, want in (
+                (runs(("Mirror", "b", "success"), ("Verify", "b", "failure")), "failure"),
+                (runs(("Verify", "b", "success"), ("Verify", "b", "failure")), "success"),       # run again, now green
+                (runs(("Verify", "b", "success"), ("Mirror", "a", "failure")), "success")):      # an older commit
+            self.assertEqual(self.ci(rows)[0]["conclusion"], want)
+        self.assertIsNone(self.ci([])[0])
+
+
 class QueueStall(unittest.TestCase):
     STALL = {"id": "review-7", "state": "needs_review", "revision": 12, "host": "hub",
              "since": NOW_S - 5 * HOUR, "blocker": "No live owner or completion receipt; outcome uncertain",
