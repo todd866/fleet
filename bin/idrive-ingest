@@ -1634,7 +1634,8 @@ def cycle(cfg, dry=False):
         if fault := (found or {}).get('fault'):
             notes.append(f"{phase}: the client's index could not be compared, so its files were only counted ({fault})")
         elif found:
-            compared = without_accepted(found, success.get('accepted_failures') or acceptable(cfg, last))
+            # `success` can be an earlier run: then its list says nothing about this one.
+            compared = without_accepted(found, (success.get('accepted_failures') or []) + acceptable(cfg, last))
         n = compared['files'] if compared else count_source_files(phase_cfg)
         if n is None:
             known['faults'] = int(known.get('faults') or 0) + 1

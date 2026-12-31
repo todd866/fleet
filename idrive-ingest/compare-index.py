@@ -8,7 +8,8 @@ names in each, both in single quotes; BACKUP_STATUS is 1 for a file IDrive holds
 file the log names as failed and never as sent is not held, whatever the index says. Every path LISTING prints in the
 container is looked up there. A file that is not held is `newer` when it was created or changed after SINCE, `gone` when
 it is seen to have left the disk meanwhile, `sent` when the run's own log says it was sent (the index keeps 0 for nearly
-every changed file it sends), and `older` otherwise: a file the run should have sent and did not. A listing
+every changed file it sends) or an earlier log does and the file has not changed since that run began, and `older`
+otherwise: a file the run should have sent and did not. A listing
 that reaches its own time limit (124) answers {"slow": true}. More than TOO_MANY `older` files answer {"many": true} with
 the counts up to there and the folders that lack most. Folders it could not open (1, named on its stderr) are counted as `unlisted`: nobody knows what is in them. Every other fault is an error and no answer. The index is only read, and
 nothing here writes to the backup set."""
@@ -75,13 +76,34 @@ def paths(stream):
         raise CutOff('the listing was cut off')
 
 
+def logs_of(folder):
+    """The run logs, oldest first, with the time in the name of each."""
+    return sorted((int(os.path.basename(log).split('_')[0]), log) for log in glob.glob(glob.escape(folder) + '/LOGS/[0-9]*_*'))
+
+
+def sent_before(folder, since, dated):
+    """Those of these files (path -> its last change) that a run before the one that began at `since` sent, by the last log
+    that names them, and that have not changed since that run began. On 1 Jan 2027 a run had sent 1,209 files that the
+    index had 0 for; the next run had no reason to send or to name them."""
+    last = {}
+    for began, log in logs_of(folder) if dated else ():
+        if began >= since - 120:
+            break
+        with open(log, 'rb') as lines:
+            named = [(hit.group(1), bool(sent)) for line in lines for sent in (SENT_LINE.search(line),)
+                     if (hit := sent or FAILED_LINE.search(line)) and hit.group(1) in dated]
+        last.update({path: None for path, ok in named if not ok})
+        last.update({path: began - 120 for path, ok in named if ok})          # tried again and sent: sent, as in logged()
+    return {path for path, began in last.items() if began is not None and dated[path] < began}
+
+
 def logged(folder, since):
     """The files that the logs of runs that began at `since` or later list as sent, and those listed only as failed. A log
     is named EPOCH_STATUS_KIND; the client names it some seconds after its start. A name with a line break in it is in
     neither: the index alone speaks for it."""
     sent, failed = set(), set()
-    for log in glob.glob(glob.escape(folder) + '/LOGS/[0-9]*_*'):
-        if int(os.path.basename(log).split('_')[0]) < since - 120:
+    for began, log in logs_of(folder):
+        if began < since - 120:
             continue
         with open(log, 'rb') as lines:
             for line in lines:
@@ -92,9 +114,10 @@ def logged(folder, since):
     return sent, failed - sent
 
 
-def compare(listing, held, changed, since, sent=frozenset(), failed=frozenset()):
-    files, missing, older = 0, [], []
-    tally, places = collections.Counter(), {'newer': collections.Counter(), 'older': collections.Counter()}
+def compare(listing, held, changed, since, sent=frozenset(), failed=frozenset(), before=lambda dated: ()):
+    files, missing, older = 0, [], {}           # older: path -> its last change, None when nobody could tell
+    tally, newer = collections.Counter(), collections.Counter()
+    place = lambda path: b'/'.join(path.split(b'/')[:-1][:7])
 
     def date():
         """Ask for the dates of the files in `missing` and sort them. The date comes before any verdict: in a run of two
@@ -104,10 +127,10 @@ def compare(listing, held, changed, since, sent=frozenset(), failed=frozenset())
             kind = ('gone' if path in left else 'newer' if when.get(path, 0) >= since      # no date and not gone: unexplained
                     else 'sent' if path in sent else 'older')
             tally[kind] += 1
-            if kind in places:
-                places[kind][b'/'.join(path.split(b'/')[:-1][:7])] += 1
+            if kind == 'newer':
+                newer[place(path)] += 1
             if kind == 'older':
-                older.append(path)
+                older[path] = when.get(path)
         missing.clear()
 
     def found():
@@ -115,7 +138,7 @@ def compare(listing, held, changed, since, sent=frozenset(), failed=frozenset())
         most = lambda counts, n: [[os.fsdecode(folder), many] for folder, many in counts.most_common(n)]
         return {'files': files, 'held': files - sum(tally.values()), **{k: tally[k] for k in ('newer', 'gone', 'sent', 'older')},
                 'older_files': [os.fsdecode(p) for p in sorted(older)[:EXAMPLES]], 'older_folders': most(folders, 20),
-                'newer_places': most(places['newer'], 20), 'older_places': most(places['older'], 20)}
+                'newer_places': most(newer, 20), 'older_places': most(collections.Counter(map(place, older)), 20)}
 
     for path in listing:
         files += 1
@@ -127,6 +150,9 @@ def compare(listing, held, changed, since, sent=frozenset(), failed=frozenset())
                 if tally['older'] > TOO_MANY:
                     raise TooMany(found())
     date()
+    for path in before({path: at for path, at in older.items() if at is not None and path not in failed}):
+        del older[path]
+        tally.update(sent=1, older=-1)
     if tally['older'] > TOO_MANY:
         raise TooMany(found())
     return found()
@@ -156,7 +182,8 @@ def main(container, since, listing):
     before = state(found[0])
     with subprocess.Popen(['docker', 'exec', container, 'sh', '-c', listing], stdout=subprocess.PIPE, stderr=subprocess.PIPE) as find:
         try:
-            result = compare(paths(find.stdout), index(found[0]), changed, int(since), *logged(os.path.dirname(found[0]), int(since)))
+            result = compare(paths(find.stdout), index(found[0]), changed, int(since), *logged(os.path.dirname(found[0]), int(since)),
+                             lambda dated: sent_before(os.path.dirname(found[0]), int(since), dated))
             complaints = os.fsdecode(find.stderr.read()).strip().splitlines()
         except CutOff:
             result = None

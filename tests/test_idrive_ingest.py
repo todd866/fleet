@@ -1074,6 +1074,23 @@ class CompareIndex(unittest.TestCase):
         out = self.C.compare(listed, self.index([]), dates, 200, *self.C.logged(str(self.tmp), 200))
         self.assertEqual((out['held'], out['sent'], out['newer'], out['older_files']), (0, 1, 1, ['/backup/H/b', '/backup/H/c']))
 
+    def test_a_file_an_earlier_run_sent_and_nobody_changed_is_not_missed(self):
+        """1 Jan 2027: a run over a home had sent 1,209 files that the index had 0 for. The next run finds them there, sends
+        nothing and names none of them."""
+        logs = self.tmp / 'LOGS'; logs.mkdir()
+        sent, failed = '[x] [SUCCESS] [FULL] [/backup/H/{}] [1 KB]\n'.format, '[x] [FAILED] [/backup/H/{}] Reason : no.\n'.format
+        (logs / '1000_Failure_Manual').write_text(sent('a') + sent('later') + sent('lost') + failed('retried') + sent('retried')
+                                                  + sent('now') + sent('undated') + failed('mended'))
+        (logs / '1500_Success*_Manual').write_text(failed('lost') + sent('mended'))
+        (logs / '2010_Success*_Manual').write_text(failed('now'))                               # the run in question
+        dates = {'a': 800, 'later': 900, 'lost': 800, 'retried': 800, 'now': 800, 'mended': 1100, 'silent': 800}
+        listed = [f'/backup/H/{name}'.encode() for name in [*dates, 'undated']]
+        out = self.C.compare(listed, self.index([]), lambda missing: ({f'/backup/H/{n}'.encode(): at for n, at in dates.items()}, set()), 2000,
+                             *self.C.logged(str(self.tmp), 2000), lambda dated: self.C.sent_before(str(self.tmp), 2000, dated))
+        # `later` changed within the two minutes before the log's name, which can be after that run began: it is not vouched for.
+        self.assertEqual((out['sent'], out['older_files']), (3, [f'/backup/H/{n}' for n in ('later', 'lost', 'now', 'silent', 'undated')]))
+        self.assertEqual((out['held'], out['older'], out['older_folders'], out['older_places']), (0, 5, [['/backup/H', 5]], [['/backup/H', 5]]))
+
     def test_a_file_the_log_only_names_as_failed_is_not_held_whatever_the_index_says(self):
         """31 Dec 2026: the index had 1 for 4,000 files that the run's log names as failed and never as sent."""
         logs = self.tmp / 'LOGS'; logs.mkdir()
@@ -1198,7 +1215,7 @@ class WholePass(unittest.TestCase):
     """30 Dec 2026: a run over a whole drive or home lasts a day or more, and files come and go meanwhile, so its count
     can never be exact. It earned nothing and was scanned again, three times, while the next in the queue had no turn at all."""
 
-    def run_cycle(self, last, count, *, after=30 * 3600, whole=True, requests=None, batches=True, storage=None, phase_name='home', problems=(), compared=None, leave=0, ended=None, masked=(), began=(), accept=(), change=lambda data: None):
+    def run_cycle(self, last, count, *, after=30 * 3600, whole=True, requests=None, batches=True, storage=None, phase_name='home', problems=(), compared=None, leave=0, ended=None, masked=(), began=(), accept=(), before=None, change=lambda data: None):
         import tempfile, json
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp); (root / 'data/part').mkdir(parents=True); (root / 'other').mkdir(); state = root / 'state'; state.mkdir()
@@ -1213,7 +1230,7 @@ class WholePass(unittest.TestCase):
                      'source_paths': {sources[0]['name']: {'path': path, 'masks': sources[0]['masks']}}}
             change(root / 'data')
             last = dict({'epoch': 100002, 'status': 'Success', 'failed': 0}, **last)
-            good = last if last['status'] == 'Success' and not last['failed'] else None
+            good = last if last['status'] == 'Success' and not last['failed'] else before
             seen = {'running': False, 'last_start': start, 'last': last, 'last_success': good, 'spec': spec,
                     'storage': storage, 'problems': list(problems), 'actions': []}
             (state / 'cycle.json').write_text(json.dumps(dict({'phase': phase_name, 'phase_config': phase, 'receipts': {}},
@@ -1321,6 +1338,10 @@ class WholePass(unittest.TestCase):
         _result, ledger = self.run_cycle(self.ODD, 0, compared=icon, accept=['/Icon\r$'])
         home = ledger['passes']['home']
         self.assertEqual((home['failed'], home['compared']['older'], home['compared']['accepted'], ledger['receipts']), (1, 0, 1, {}))
+        # The last run that did count is another one, with a refused file of its own: that list says nothing about this run.
+        other = {'epoch': 90000, 'status': 'Success', 'failed': 0, 'accepted_failures': [{'path': '/backup/B/long.js', 'reason': 'x'}]}
+        _result, ledger = self.run_cycle(self.ODD, 0, compared=icon, accept=['/Icon\r$'], before=other)
+        self.assertEqual((ledger['passes']['home']['compared']['older'], ledger['receipts']), (0, {}))
         # The run it was written for had also passed over 165 files without a word: that one has to be repeated.
         for why, found in (('a missed file', dict(icon, older=2, older_files=['/backup/A/Icon\r', '/backup/A/b'])),
                            ('more missed than named', dict(icon, older=166)), ('a folder nobody could list', dict(icon, unlisted=1)), ('no answer', None)):
