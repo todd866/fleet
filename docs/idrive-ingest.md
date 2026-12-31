@@ -200,7 +200,8 @@ free, so that the priority scopes keep room. It is off unless set. Do not set it
 run is the only backup of a home.
 
 After a run over a whole source, `idrive-ingest/compare-index.py` looks up each file on disk in the
-client's own index and says why any is not held: newer than the run, gone, or older (missed). A
+client's own index and says why any is not held: newer than the run, gone, sent according to the
+run's log (the index keeps nearly every changed file as not held), or older (missed). A
 drive that is in use changes during a run of many hours, so its totals never match exactly; such a
 run is recorded under `passes`, which lets the queue move on. It is not a receipt and never allows
 a delete.

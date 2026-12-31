@@ -281,7 +281,7 @@ class PartialSuccess(unittest.TestCase):
         row = self.rows()[0]
         self.assertEqual((row["status"], row["failed"], row["present"]), ("Success*", 2, 8))
         self.assertTrue(row["failures"][0]["path"].endswith("<request-data>"))
-        self.assertEqual(row["failures"][0]["reason"], "file name too long.")
+        self.assertEqual((row["failures"][0]["reason"], row["failed_named"]), ("file name too long.", 2))
         self.assertEqual(row["failures"][1]["path"], "/backup/V/lap2/Applications/Chrome Apps.localized/Icon\r")
 
     def test_accepted_only_when_every_failure_matches(self):
@@ -847,7 +847,21 @@ class CompareIndex(unittest.TestCase):
     def test_a_missing_file_is_newer_gone_or_older(self):
         out = self.compare(['/backup/H/a', '/backup/H/new', '/backup/H/gone', '/backup/H/d/missed'], ['/backup/H/a'],
                            {'/backup/H/new': 100, '/backup/H/d/missed': 99, '/backup/H/gone': 0})
-        self.assertEqual(out, {'files': 4, 'held': 1, 'newer': 1, 'gone': 1, 'older': 1, 'older_files': ['/backup/H/d/missed']})
+        self.assertEqual(out, {'files': 4, 'held': 1, 'newer': 1, 'gone': 1, 'sent': 0, 'older': 1, 'older_files': ['/backup/H/d/missed'],
+                               'older_folders': [['/backup/H/d', 1]]})
+
+    def test_a_changed_file_that_the_log_says_was_sent_is_not_missed(self):
+        """31 Dec 2026: the index kept 0 for 1,381 of the 1,392 changed files that a run had sent."""
+        logs = self.tmp / 'LOGS'; logs.mkdir(); row = '[Wed Dec 30 11:50:50 2026] [{}] [{}] [{}] [2.71 KB]\n'.format
+        (logs / '103_Success*_Manual').write_text(
+            row('SUCCESS', 'INCREMENTAL', '/backup/H/a [1].txt') + '[Wed Dec 30 11:50:51 2026] [FAILED] [/backup/H/b] Reason : no.\n'
+            + row('SUCCESS', '    FULL   ', '/backup/H/not asked about'))
+        (logs / '-20_Success_Manual').write_text(row('SUCCESS', 'FULL', '/backup/H/c'))       # an odd name is no log
+        (logs / '50_Success_Manual').write_text(row('SUCCESS', 'FULL', '/backup/H/c'))
+        listed = [b'/backup/H/a [1].txt', b'/backup/H/b', b'/backup/H/c', b'/backup/H/new']
+        sent = lambda wanted: self.C.sent_since(str(self.tmp), 200, wanted)
+        out = self.C.compare(listed, self.index([]), lambda missing: ({p: 300 if p.endswith(b'new') else 5 for p in missing}, set()), 200, sent)
+        self.assertEqual((out['held'], out['sent'], out['newer'], out['older_files']), (0, 1, 1, ['/backup/H/b', '/backup/H/c']))
 
     def test_a_file_nobody_could_date_is_not_taken_for_gone(self):
         self.assertEqual(self.compare(['/backup/H/x'], [], {})['older'], 1)
@@ -994,6 +1008,20 @@ class WholePass(unittest.TestCase):
         run = {'status': 'Success*', 'considered': 1000, 'backed_up': 300, 'present': 699, 'failed': 1, 'failures': failed}
         _result, ledger = self.run_cycle(run, 1003)
         self.assertEqual((ledger['passes']['home']['failed'], ledger['passes']['home']['failures']), (1, failed))
+
+    def test_a_summary_that_leaves_out_files_its_log_names_as_failed(self):
+        """31 Dec 2026, a run of 33 hours: 72 failed by its summary, 166 by its other totals. It was about to be scanned again."""
+        run = {'status': 'Success*', 'considered': 1000, 'backed_up': 300, 'present': 694, 'failed': 2}
+        _result, ledger = self.run_cycle(dict(run, failed_named=40), 1003)
+        self.assertEqual((ledger['passes']['home']['failed'], ledger['receipts']), (6, {}))
+        for why, more in (('the log names too few', {'failed_named': 5}), ('no names at all', {}), ('more than 1 in 100', {'present': 680, 'failed_named': 40}),
+                          ('fewer than the summary says', {'present': 699, 'failed_named': 40})):
+            self.assertNotIn('passes', self.run_cycle(dict(run, **more), 1003)[1], why)
+
+    def test_files_the_log_says_were_sent_do_not_make_a_receipt(self):
+        found = dict(self.found(1000, older=4), older=0, sent=4)
+        _result, ledger = self.run_cycle(self.RUN, 0, compared=found)
+        self.assertEqual((ledger['receipts'], ledger['passes']['home']['compared']['sent']), ({}, 4))
 
     def test_equal_totals_that_hide_a_missed_file_earn_no_receipt(self):
         result, ledger = self.run_cycle(self.RUN, 0, compared=self.found(1000, newer=1, older=1))

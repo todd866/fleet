@@ -466,8 +466,9 @@ def parse_runs(listing, read_log):
         if size:
             row["size"] = size.group(1).strip()
         if row["status"].endswith("*"):
-            row["failures"] = [{"path": f.group(1), "reason": (f.group(2) or "").strip()}
-                               for f in FAILED_FILE.finditer(text)][:200]
+            named = [{"path": f.group(1), "reason": (f.group(2) or "").strip()} for f in FAILED_FILE.finditer(text)]
+            row["failures"] = named[:200]
+            row["failed_named"] = len({f["path"] for f in named})
     for row in rows:
         row.pop("log", None)
     return rows
@@ -1256,12 +1257,17 @@ def whole_pass(cfg, start, last, count, compared, slow, took, now):
     must be proven asks for its own scope. `compared` (compare-index.py) says why files are not held: `older` ones
     were there before the run and should have been sent. A drive too slow to list has None for its count; one that
     could not be counted for another reason has no pass. `failures` names every file IDrive refused, for whoever has to
-    find it elsewhere."""
+    find it elsewhere.
+    The client's summary can leave out files that its own log lists as FAILED (31 Dec 2026, 3.2 million files: 72 in the
+    summary, 166 neither sent nor there). What it did not send is then counted from the other totals, as long as the log
+    names at least that many files."""
     paths = [r['path'] for r in (start.get('source_paths') or {}).values()]
-    considered, sent, present, failed = (_count(last.get(k)) for k in ('considered', 'backed_up', 'present', 'failed'))
+    considered, sent, present, reported = (_count(last.get(k)) for k in ('considered', 'backed_up', 'present', 'failed'))
     if (count is None and not slow or not whole_sources(cfg, paths) or took < LONG_RUN_S or last.get('status') not in ('Success', 'Success*')
-            or not considered or None in (sent, present, failed) or sent + present + failed != considered
-            or failed > considered * 0.01):
+            or not considered or None in (sent, present, reported)):
+        return None
+    failed = considered - sent - present
+    if failed != reported and not reported < failed <= (_count(last.get('failed_named')) or 0) or failed > considered * 0.01:
         return None
     explained = compared is not None and not compared['older'] and not compared['unlisted']
     # Files that came are explained by their dates. Many fewer than IDrive saw can also be a drive that dropped out.
@@ -1493,7 +1499,8 @@ def cycle(cfg, dry=False):
         notes.append(f"{phase}: {shut} folders could not be listed, so nobody knows whether IDrive has them "
                      f"({'; '.join(compared.get('unlisted_folders', [])[:3])})")
     if missed := (compared or {}).get('older'):
-        notes.append(f"{phase}: IDrive does not hold {missed} files that were there before its run")
+        most = '; '.join(f'{n} in {folder}' for folder, n in compared.get('older_folders', [])[:3])
+        notes.append(f"{phase}: IDrive does not hold {missed} files that were there before its run" + (f' (most: {most})' if most else ''))
     # A priority run that ended without a receipt (failed, cancelled, or files IDrive would not take)
     # is retried, not skipped: its scope stays first in the order. After GIVE_UP_AFTER such runs it is
     # set aside for a day with a problem that names what failed, so it cannot block the queue.
