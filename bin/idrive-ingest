@@ -37,6 +37,8 @@ With `scope_verified_requests: true`, a verified folder inside `priority_batches
 narrow confirmation pass before broad archive batches. Its original /backup cloud path and
 masks are preserved. Exact configured batches keep their names; active priority uploads finish
 uninterrupted. Only a successful, file-count-checked receipt can clear a verification request.
+With `follow_short_runs_s: 1500`, a check waits for the run it started and, when that ends within so many
+seconds of the check's own start, judges it and starts the next at once. Off unless set.
 
 State: ~/.local/state/idrive-ingest/ (status.json, tick.log, login-backup.tar). The client's own
 config (login, history) lives in the Docker volume `idrive-config` inside the VM; the tick copies
@@ -1675,6 +1677,30 @@ def cycle(cfg, dry=False):
     return status
 
 
+FOLLOW_EVERY_S = 30
+
+
+def follow(cfg, status, until):
+    """Wait here for the run this check has just started. True when it ended before `until` with a result to judge.
+    One check starts one run, and most requests are over in a minute or two, so with a check every half hour the client
+    did nothing for most of an evening (31 Dec 2026: 20 short scopes ahead of a home that had no copy yet). A check that
+    started nothing or has a problem to show ends as before: a failed run is never repeated from here, and the problem
+    stays in the status. Nor is the general run waited for: only a new check can interrupt it for a request."""
+    if ('started backup' not in (status.get('actions') or []) or status.get('problems')
+            or (status.get('cycle') or {}).get('phase') == 'bulk'):
+        return False
+    before = int((status.get('last') or {}).get('epoch') or 0)
+    while time.time() + FOLLOW_EVERY_S < until:
+        time.sleep(FOLLOW_EVERY_S)
+        try:
+            # The client writes its result after the process has gone; judged without it, the run would have no receipt.
+            if backup_age(cfg) is None and int(((runs(cfg) or [{}])[0]).get('epoch') or 0) > before:
+                return True
+        except RuntimeError:
+            return False
+    return False
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(prog="idrive-ingest", description=__doc__.splitlines()[0])
     sub = parser.add_subparsers(dest="cmd", required=True)
@@ -1723,7 +1749,13 @@ def main(argv=None):
             return 0
         if not args.dry_run:
             trim_log(STATE / 'tick.log')
+        began = time.time()
         status = cycle(cfg, dry=args.dry_run) if cfg.get('priority_batches') else tick(cfg, dry=args.dry_run)
+        while (cfg.get('priority_batches') and not args.dry_run
+                and follow(cfg, status, began + float(cfg.get('follow_short_runs_s') or 0))):
+            print(f"idrive-ingest: {status['cycle']['phase']} has ended; checking again at once")
+            cfg = load_config(CONFIG)       # a setting or request made meanwhile counts, as it would at the next check
+            status = cycle(cfg)
         print(json.dumps(status, indent=1))
         return 1 if status["problems"] else 0
     if args.cmd == "plan":

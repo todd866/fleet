@@ -739,6 +739,76 @@ class VerifiedRequestsAnySource(unittest.TestCase):
                 self.assertIn('/pool/laptop-archives/ok',json.loads((Path(tmp)/'state/priority-requests.json').read_text()))
 
 
+class FollowShortRuns(unittest.TestCase):
+    """31 Dec 2026: one run per half-hourly check, so 20 runs of a minute each held up a home without a copy for hours."""
+    def play(self, ages, results, statuses, **config):
+        """main(['tick']) on a clock of its own. `ages`: what backup_age answers in turn (the last answer repeats);
+        `results`: the newest finished run at each look; `statuses`: what each check returns. -> (checks, seconds)."""
+        import contextlib, io, json, tempfile
+        clock = [1000.0]
+        def turn(values):
+            values = list(values)
+            def answer(*_a, **_k):
+                value = values.pop(0) if len(values) > 1 else values[0]
+                if isinstance(value, Exception):
+                    raise value
+                return value
+            return answer
+        conf = cfg(priority_batches=[{'name': 'b', 'paths': ['/p']}], **config)
+        with tempfile.TemporaryDirectory() as tmp:
+            file = Path(tmp) / 'c.json'
+            file.write_text(json.dumps(conf))
+            with mock.patch.multiple(M, CONFIG=file, STATE=Path(tmp) / 'state', backup_age=turn(ages),
+                                     runs=turn([[{'epoch': e}] if e else None for e in results])), \
+                    mock.patch.object(M, 'cycle', side_effect=list(statuses)) as checks, \
+                    mock.patch.object(M.time, 'time', side_effect=lambda: clock[0]), \
+                    mock.patch.object(M.time, 'sleep', side_effect=lambda s: clock.__setitem__(0, clock[0] + s)), \
+                    contextlib.redirect_stdout(io.StringIO()):
+                M.main(['tick'])
+        return checks.call_count, clock[0] - 1000
+
+    @staticmethod
+    def status(started=True, last=500, problems=(), phase='verified-offload-1'):
+        return {'actions': ['started backup'] if started else [], 'problems': list(problems), 'last': {'epoch': last},
+                'cycle': {'phase': phase}}
+
+    def test_a_run_that_ends_early_is_followed_by_the_next(self):
+        checks, _s = self.play([20, None], [600], [self.status(), self.status(started=False, last=600)], follow_short_runs_s=1500)
+        self.assertEqual(checks, 2)
+
+    def test_it_waits_until_the_client_has_written_the_result(self):
+        """The process is gone some seconds before its log is there; the older run's log must not stand in for it."""
+        checks, seconds = self.play([None], [500, None, 600], [self.status(), self.status(started=False)], follow_short_runs_s=1500)
+        self.assertEqual((checks, seconds), (2, 90))
+
+    def test_a_long_run_is_left_to_the_next_check_before_that_is_due(self):
+        checks, seconds = self.play([20], [500], [self.status()], follow_short_runs_s=1500)
+        self.assertEqual(checks, 1)
+        self.assertLess(seconds, 1500)
+
+    def test_the_time_counts_from_the_start_of_the_first_check(self):
+        endless = (self.status(last=n) for n in range(500, 600))
+        checks, seconds = self.play([None], range(501, 700), endless, follow_short_runs_s=300)
+        self.assertLess(seconds, 300)
+        self.assertEqual(checks, 10)
+
+    def test_a_check_that_started_nothing_or_has_a_problem_ends(self):
+        """A scope without a receipt may not start again within the hour: following it would spin."""
+        for status in (self.status(started=False), self.status(problems=['count failed']), self.status(phase='bulk')):
+            self.assertEqual(self.play([None], [600], [status], follow_short_runs_s=1500), (1, 0))
+
+    def test_a_client_that_cannot_be_asked_is_left_alone(self):
+        self.assertEqual(self.play([RuntimeError('no answer')], [600], [self.status()], follow_short_runs_s=1500)[0], 1)
+
+    def test_without_the_setting_nothing_waits(self):
+        self.assertEqual(self.play([None], [600], [self.status()]), (1, 0))
+
+    def test_a_setting_changed_meanwhile_counts(self):
+        with mock.patch.object(M, 'load_config', side_effect=[
+                cfg(priority_batches=[1], follow_short_runs_s=1500), cfg(priority_batches=[2])]):
+            self.assertEqual(self.play([None], [600], [self.status(), self.status(last=600)])[0], 2)
+
+
 class CycleTransitions(unittest.TestCase):
     def test_priority_success_is_not_a_full_success_when_bulk_starts(self):
         import tempfile,json
