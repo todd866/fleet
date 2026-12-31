@@ -300,18 +300,18 @@ def compare_with_index(cfg, since):
     return {"fault": ((err or out).strip().splitlines() or [f"ended with {rc}"])[-1][:300]}
 
 
-def ask_server(cfg, since, until, folders):
-    """What IDrive's own server says of the files the client sent in this time, and how many it lists in these folders
-    (idrive-ingest/server-shows.py); or {'fault': why}."""
+def ask_server(cfg, since, untils, folders):
+    """What IDrive's own server says of the files the client sent up to each of these times, and how many it lists in these
+    folders (idrive-ingest/server-shows.py); or {'fault': why}."""
     script = pathlib.Path(__file__).resolve().parent.parent / "idrive-ingest/server-shows.py"
     with script.open("rb") as source:
         rc, out, err = run(cfg, ["limactl", "shell", "--workdir", "/", cfg["vm"], "--", "python3", "-B", "-", NAME,
-                                 str(int(since)), str(int(until)), *folders], timeout=1800, stdin=source)
+                                 str(int(since)), ",".join(str(int(t)) for t in untils), *folders], timeout=1800, stdin=source)
     try:
         found = json.loads(out) if rc == 0 else None
     except ValueError:
         found = None
-    if isinstance(found, dict) and all(type(found.get(k)) is int for k in ("sent", "asked", "shown")) and isinstance(found.get("listed"), dict):
+    if isinstance(found, dict) and isinstance(found.get("listed"), dict) and len(found.get("windows") or []) == len(untils):
         return found
     return {"fault": ((err or out).strip().splitlines() or [f"ended with {rc}"])[-1][:300]}
 
@@ -323,9 +323,11 @@ def shown_by_server(cfg, ledger, now, notes, problems):
     """The receipts and passes that count for others. The client's log and index say "sent" as soon as an upload was taken,
     so the server is asked. Until it has answered, a finished scope stays in the ledger, where the queue sees that it is
     done, and nobody else hears of it: no proof, nothing `held`.
-    Every scope: a sample of what was sent since `seen`, up to which the server has shown all it was asked for.
+    Every scope: a sample of what was sent up to its end. `seen` is the time up to which the server has all it was asked for.
     A receipt, on which originals may be deleted: also at least as many files in the server's own list of its folders as
-    the run says it holds. That list can be hours behind, and the receipt waits for it."""
+    the run says it holds. That list can be hours behind, and the receipt waits for it.
+    A server that cannot be asked (a VM that runs in one window a day) says nothing: a note. One that lacks a file: a
+    problem, a day after it first said so."""
     known = ledger.setdefault('server', {})
     seen = int(known.get('seen') or 0)
     at = lambda r: int(r.get('completed_at') or 0)
@@ -335,30 +337,39 @@ def shown_by_server(cfg, ledger, now, notes, problems):
     unlisted = {name: r for name, r in receipts.items() if not r.get('listed')}
     late = [r for r in [*receipts.values(), *passes.values()] if at(r) > seen]
     if (late or unlisted) and now >= int(known.get('ask_after') or 0):
-        until = max([seen, *map(at, late)])
-        found = ask_server(cfg, seen, until, sorted({f for r in unlisted.values() for f in folders(r)}))
-        known['said'] = {k: v for k, v in found.items() if k != 'listed'}
+        untils = sorted({at(r) for r in late}) or [seen]
+        found = ask_server(cfg, seen, untils, sorted({f for r in unlisted.values() for f in folders(r)}))
+        known['said'] = {'fault': found['fault']} if found.get('fault') else {}
+        for until, w in zip(untils, found.get('windows') or []):
+            if w['asked'] != w['shown'] or not w['asked'] and (w['sent'] or any(of(r, 'backed_up') for r in late if at(r) == until)):
+                known['said'] = w
+                break
+            known['seen'] = seen = until
         if not found.get('fault'):
-            if found['asked'] == found['shown'] and (found['asked'] or not found['sent'] and not any(of(r, 'backed_up') for r in late)):
-                known['seen'] = seen = until
+            known['lists'] = {}
             for name, r in list(unlisted.items()):
                 counts = [found['listed'].get(f) for f in folders(r)]
-                known.setdefault('lists', {})[name] = counts
+                known['lists'][name] = counts
                 if counts and None not in counts and sum(counts) >= of(r, 'present', 'backed_up') > 0:
                     r['listed'] = sum(counts)
                     del unlisted[name], known['lists'][name]
         known['ask_after'] = now + ASK_AGAIN_S
-    known['lists'] = {name: counts for name, counts in (known.get('lists') or {}).items() if name in unlisted}
+    said = known.get('said') or {}
     if late := [r for r in late if at(r) > seen]:
-        said = known.get('said') or {}
-        text = (f"IDrive's server has not shown yet that it holds what was sent since {time.strftime('%d %b %H:%MZ', time.gmtime(seen))}: "
+        if not said.get('fault'):
+            known.setdefault('lacks_since', now)
+        text = (f"IDrive's server {'could not be asked' if said.get('fault') else 'does not have'} what was sent since "
+                f"{time.strftime('%d %b %H:%MZ', time.gmtime(seen))}; {len(late)} finished scope{'s' * (len(late) > 1)} wait: "
                 + (said.get('fault') or f"{said.get('shown')} of {said.get('asked')} files asked for, {said.get('sent')} sent"
                    + (f"; not there: {said['absent'][0]}" if said.get('absent') else '')))
-        (problems if now - min(map(at, late)) > SERVER_LATE_S else notes).append(text)
-    if unlisted:
-        name, r = next(iter(unlisted.items()))
-        counts = known['lists'].get(name) or [None]
-        notes.append(f"{len(unlisted)} receipt{'s' * (len(unlisted) > 1)} wait until IDrive's server lists all their files: "
+        (problems if now - known.get('lacks_since', now) > SERVER_LATE_S else notes).append(text)
+    else:
+        known.pop('lacks_since', None)
+    waiting = {name: r for name, r in unlisted.items() if at(r) <= seen}
+    if waiting:
+        name, r = next(iter(waiting.items()))
+        counts = (known.get('lists') or {}).get(name) or [None]
+        notes.append(f"{len(waiting)} receipt{'s' * (len(waiting) > 1)} wait until IDrive's server lists all their files: "
                      f"{(folders(r) or [name])[0][len('/backup/'):]} {'no answer' if None in counts else format(sum(counts), ',')} of {of(r, 'present', 'backed_up'):,}")
     return {'receipts': {name: r for name, r in receipts.items() if at(r) <= seen and name not in unlisted},
             'passes': {name: r for name, r in passes.items() if at(r) <= seen}}

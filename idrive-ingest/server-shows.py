@@ -1,22 +1,24 @@
 #!/usr/bin/env python3
 """Runs inside the backup VM after a run has ended: does IDrive's server hold what the client says it has sent?
 
-  python3 - CONTAINER SINCE UNTIL [FOLDER ...] < server-shows.py      prints one JSON line
+  python3 - CONTAINER SINCE UNTIL[,UNTIL ...] [FOLDER ...] < server-shows.py      prints one JSON line
 
 The client writes SUCCESS in its log and "held" in its index as soon as the upload was taken, so both can say that all is
 well when it is not. The server itself is asked, in two ways:
   about files     of those the logs list as sent after SINCE and up to UNTIL, a few spread evenly over them, the last among
-                  them. The server says the size of the file it stores and when it first stored it, or that it has none. The
+                  them; the same between each UNTIL and the next, so that a small run beside a large one has its own. The server says the size of the file it stores and when it first stored it, or that it has none. The
                   size must be that in the log, and a file sent as new must have come during that run. This is right
                   within seconds of an upload. (The client's index cannot help: it drops a scope when the next one starts.)
   about FOLDERs   how many files it lists below each. Exact, one quick question for a folder of any size, but the list
                   can be hours behind: on 1 Jan 2027 it lacked 790,000 files that the server gave back when asked by path.
 
 Read-only: the client's own program asks with its own login, and neither is printed. The answer:
-  sent        files the logs list as sent in that time
-  asked, shown, unanswered       of the sample; no answer is never read as "not there"
-  absent      up to 5 files that the server does not have as they were sent
+  windows     for each UNTIL:
+      sent        files the logs list as sent in that time
+      asked, shown, unanswered       of the sample; no answer is never read as "not there"
+      absent      up to 5 files that the server does not have as they were sent
   listed      {FOLDER: files}, None without an answer"""
+import bisect
 import calendar
 import concurrent.futures
 import glob
@@ -58,17 +60,23 @@ def sent_files(logs, since):
                         yield hit[3], (when, began if hit[2] == b'FULL' else None, hit[4].decode())
 
 
-def pick(files, until, many):
-    """How many were sent up to then, and {path: how} of `many` spread evenly over them, the last among them. A file that was
-    sent again, also later, is known by the last time. `files` is called twice: a log can list a million, and they are not kept."""
-    count = sum(how[0] <= until for _path, how in files())
-    wanted = {round(i * (count - 1) / max(1, many - 1)) for i in range(many)} if count else set()
-    chosen, i = {}, -1
+def pick(files, untils, many):
+    """For each stretch of time that ends at one of `untils`: how many files were sent, and `many` of them spread evenly,
+    the last among them. With {path: how} for all of these: a file that was sent again, also later, is known by the last
+    time. `files` is called twice: a log can list a million, and they are not kept."""
+    counts = [0] * (len(untils) + 1)
+    for _path, how in files():
+        counts[bisect.bisect_left(untils, how[0])] += 1
+    wanted = [{round(i * (count - 1) / max(1, many - 1)) for i in range(many)} if count else set() for count in counts[:-1]] + [set()]
+    chosen, samples, at = {}, [[] for _ in counts], [0] * len(counts)
     for path, how in files():
-        i += how[0] <= until
-        if path in chosen or how[0] <= until and i in wanted:
+        n = bisect.bisect_left(untils, how[0])
+        if at[n] in wanted[n]:
+            samples[n].append(path)
+        if path in chosen or at[n] in wanted[n]:
             chosen[path] = how
-    return count, chosen
+        at[n] += 1
+    return counts[:-1], samples[:-1], chosen
 
 
 def stored(said, how):
@@ -88,28 +96,30 @@ def listed(said):
     return int(count[1]) if count else 0 if NONE.search(said) else None
 
 
-def questions(chosen, folders, ask):
+def questions(counts, samples, chosen, folders, ask):
     """Every question, asked again once when it had no answer."""
     def twice(path, read):
         said = read(ask(path))
         return read(ask(path)) if said is None else said
     with concurrent.futures.ThreadPoolExecutor(AT_ONCE) as pool:
-        there = list(pool.map(lambda path: twice(path, lambda said: stored(said, chosen[path])), chosen))
-        counts = list(pool.map(lambda folder: twice(os.fsencode(folder), listed), folders))
-    return {'asked': len(there), 'shown': there.count(True), 'unanswered': there.count(None),
-            'absent': [path.decode('utf-8', 'replace') for path, seen in zip(chosen, there) if seen is False][:5],
-            'listed': dict(zip(folders, counts))}
+        there = dict(zip(chosen, pool.map(lambda path: twice(path, lambda said: stored(said, chosen[path])), chosen)))
+        many = list(pool.map(lambda folder: twice(os.fsencode(folder), listed), folders))
+    def window(count, sample):
+        seen = [there[path] for path in sample]
+        return {'sent': count, 'asked': len(seen), 'shown': seen.count(True), 'unanswered': seen.count(None),
+                'absent': [path.decode('utf-8', 'replace') for path in sample if there[path] is False][:5]}
+    return {'windows': [window(count, sample) for count, sample in zip(counts, samples)], 'listed': dict(zip(folders, many))}
 
 
-def main(container, since, until, *folders):
+def main(container, since, untils, *folders):
     base = subprocess.run(['docker', 'volume', 'inspect', 'idrive-config', '--format', '{{.Mountpoint}}'],
                           capture_output=True, text=True, check=True).stdout.strip()
     found = glob.glob(glob.escape(base) + '/user_profile/root/*@*/Backup/DefaultBackupSet')
     if len(found) != 1:
         raise ValueError(f'{len(found)} backup sets found')
-    since, until, user = int(since), int(until), found[0].split('/')[-3]
+    since, untils, user = int(since), sorted(map(int, untils.split(','))), found[0].split('/')[-3]
     logs = logs_since(found[0], 0)
-    count, chosen = pick(lambda: sent_files([log for log in logs if os.stat(log[1]).st_mtime >= since], since), until, SAMPLE)
+    sent = pick(lambda: sent_files([log for log in logs if os.stat(log[1]).st_mtime >= since], since), untils, SAMPLE)
 
     def client(*command):
         """What the client's own program answers. Its login is used by path, inside the container."""
@@ -130,9 +140,9 @@ def main(container, since, until, *folders):
     with open(logs[-1][1], 'rb') as log:              # the client says in every log which of the account's devices it writes to
         place = one(r'Backup location: ([^\]\s]+)', log.read(20000).decode('utf-8', 'replace'), 'the backup location')
     device = one(rf'device_id="(\w+)" nick_name="{re.escape(place)}"', client('--list-device', f'{user}@{server}::home/'), 'this device')
-    said = questions(chosen, folders, lambda path: client('--properties', f'--device-id=5c0b{device}4b5z',
-                                                          os.fsencode(f'{user}@{server}::home') + path))
-    print(json.dumps({'sent': count, **said}))
+    said = questions(*sent, folders, lambda path: client('--properties', f'--device-id=5c0b{device}4b5z',
+                                                         os.fsencode(f'{user}@{server}::home') + path))
+    print(json.dumps(said))
 
 
 if __name__ == '__main__':

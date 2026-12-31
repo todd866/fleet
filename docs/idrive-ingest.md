@@ -267,9 +267,10 @@ A finished run counts for others only when IDrive's own server confirms it. The 
 as soon as an upload was taken, and the index drops a scope when the next one starts. `idrive-ingest/server-shows.py`
 asks the server, read-only and with the client's own login:
 
-- about twelve of the files sent, spread over the run, the last among them: the server must have each with the size in
-  the log, and a new file must have come during that run. Every receipt and every pass needs this. The answer is right
-  within seconds of an upload. Without it for 24 hours there is a problem, and `proof.py` refuses everything.
+- about twelve of the files each run sent, spread over it, the last among them: the server must have each with the size
+  in the log, and a new file must have come during that run. Every receipt and every pass needs this. The answer is
+  right within seconds of an upload. When the server lacks one, it is a problem a day after it first said so, and
+  `proof.py` refuses everything. When it cannot be asked (the VM is off outside its window), that is a note.
 - how many files it lists in each folder of a receipt: at least as many as the run says it holds. One question of two
   seconds, exact for a folder of any size. This list can be hours behind: on 1 Jan 2027 it lacked 790,000 files, while
   files asked for by path came back identical. The receipt waits, with a note, since originals may be deleted on it.
