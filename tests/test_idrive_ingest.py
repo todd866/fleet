@@ -1329,7 +1329,7 @@ class BandwidthShaping(unittest.TestCase):
         with patch.object(M, "run", return_value=(0, "qdisc pfifo_fast 0: root refcnt 2\n", "")) as mock_run:
             self.assertEqual(M.ensure_shaping(c, True, actions, problems, now=day_ts), 14)
         self.assertEqual(mock_run.call_count, 1)
-        self.assertEqual(actions, ["would shape eth0 to 14mbit"])
+        self.assertEqual(actions, ["would shape the VM to 14mbit"])
 
         actions, problems = [], []
         with patch.object(M, "run", side_effect=[
@@ -1338,8 +1338,36 @@ class BandwidthShaping(unittest.TestCase):
         ]) as mock_run:
             self.assertEqual(M.ensure_shaping(c, False, actions, problems, now=day_ts), 14)
         self.assertEqual(mock_run.call_count, 2)
-        self.assertEqual(actions, ["shaped eth0 to 14mbit"])
+        self.assertEqual(actions, ["shaped the VM to 14mbit"])
         self.assertEqual(problems, [])
+
+    def test_the_limit_goes_on_the_interface_with_the_route_out(self):
+        """31 Dec 2026: with a second network the VM's way out is no longer eth0. The scripts run against stand-ins."""
+        import importlib.machinery, importlib.util, os, subprocess, tempfile
+        l = importlib.machinery.SourceFileLoader("bwg", str(ROOT / "bin/bw-governor"))
+        g = importlib.util.module_from_spec(importlib.util.spec_from_loader("bwg", l)); l.exec_module(g)
+        self.assertEqual(g.EGRESS, M.EGRESS)
+        with tempfile.TemporaryDirectory() as tmp:
+            for name, body in (("ip", 'cat "$HERE/route"'), ("sudo", 'exec "$@"'),
+                               ("tc", 'echo "$*" >> "$HERE/asked"; echo "qdisc fq_codel 0: root"'),
+                               ("limactl", 'while [ "$1" != -- ]; do shift; done; shift; exec "$@"')):
+                Path(tmp, name).write_text(f'#!/bin/sh\n{body}\n'); Path(tmp, name).chmod(0o755)
+            env = dict(os.environ, PATH=f"{tmp}:{os.environ['PATH']}", HERE=tmp)
+            def run(c, cmd, timeout=0):
+                p = subprocess.run(cmd, capture_output=True, text=True, env=env); return p.returncode, p.stdout, p.stderr
+            for route, dev in (("1.1.1.1 via 192.0.2.1 dev lima0 src 192.0.2.3 uid 0 \\    cache", "lima0"),
+                               ("1.1.1.1 via 198.51.100.2 dev eth0 src 198.51.100.15 uid 0", "eth0")):
+                Path(tmp, "route").write_text(route + "\n"); Path(tmp, "asked").write_text("")
+                actions, problems = [], []
+                with mock.patch.object(M, "run", run):
+                    self.assertEqual(M.ensure_shaping(cfg(bandwidth={"day_mbit": 14, "night_mbit": 14}), False, actions, problems), 14)
+                self.assertEqual(problems, [])
+                self.assertEqual(Path(tmp, "asked").read_text().splitlines(),
+                                 [f"qdisc show dev {dev}", f"qdisc replace dev {dev} root cake bandwidth 14mbit besteffort nat"])
+            Path(tmp, "route").write_text(""); problems = []
+            with mock.patch.object(M, "run", run):
+                self.assertIsNone(M.ensure_shaping(cfg(bandwidth={"day_mbit": 14, "night_mbit": 14}), False, [], problems))
+            self.assertIn("no route out", problems[0])
 
     def test_cycle_applies_live_bandwidth_to_saved_phase_config(self):
         import tempfile, json

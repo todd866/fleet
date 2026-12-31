@@ -729,7 +729,7 @@ def busy(cfg):
 
 
 def desired_bandwidth_mbit(cfg, now=None):
-    """Target eth0 egress rate (Mbit/s) from optional `bandwidth` config, or None."""
+    """Target egress rate of the VM (Mbit/s) from optional `bandwidth` config, or None."""
     bw = cfg.get("bandwidth")
     if not isinstance(bw, dict):
         return None
@@ -756,27 +756,33 @@ def desired_bandwidth_mbit(cfg, now=None):
     return day_mbit if is_day else night_mbit
 
 
+# The limit belongs on the interface that has the route out. With a second network in the VM that is no longer eth0, and a
+# limit left on eth0 would say 30 Mbit/s and hold nothing back. The same line is in bin/bw-governor; a test compares them.
+EGRESS = ("dev=$(ip -o route get 1.1.1.1 | sed -n 's/.* dev \\([^ ]*\\).*/\\1/p'); "
+          "[ -n \"$dev\" ] || { echo 'no route out' >&2; exit 3; }; ")
+
+
 def ensure_shaping(cfg, dry, actions, problems, now=None):
-    """Keep Lima VM eth0 shaped via CAKE (or TBF fallback) when `bandwidth` is configured."""
+    """Keep the Lima VM's way out shaped via CAKE (or TBF fallback) when `bandwidth` is configured."""
     target = desired_bandwidth_mbit(cfg, now=now)
     if target is None:
         return None
-    rc, out, err = run(cfg, ["limactl", "shell", cfg["vm"], "--", "tc", "qdisc", "show", "dev", "eth0"], timeout=30)
+    rc, out, err = run(cfg, ["limactl", "shell", cfg["vm"], "--", "sh", "-c", EGRESS + 'tc qdisc show dev "$dev"'], timeout=30)
     if rc != 0:
         problems.append(f"tc inspect failed: {(err or out).strip()[-200:]}")
         return None
     if re.search(rf"\bqdisc cake\b.*\bbandwidth {target}Mbit\b", out) or re.search(rf"\bqdisc tbf\b.*\brate {target}Mbit\b", out):
         return target
     if dry:
-        actions.append(f"would shape eth0 to {target}mbit")
+        actions.append(f"would shape the VM to {target}mbit")
         return target
     cmd = (
-        f"sudo tc qdisc replace dev eth0 root cake bandwidth {target}mbit besteffort nat || "
-        f"sudo tc qdisc replace dev eth0 root tbf rate {target}mbit burst 64kbit latency 50ms"
+        EGRESS + f'sudo tc qdisc replace dev "$dev" root cake bandwidth {target}mbit besteffort nat || '
+        f'sudo tc qdisc replace dev "$dev" root tbf rate {target}mbit burst 64kbit latency 50ms'
     )
     rc, _o, err = run(cfg, ["limactl", "shell", cfg["vm"], "--", "sh", "-c", cmd], timeout=30)
     if rc == 0:
-        actions.append(f"shaped eth0 to {target}mbit")
+        actions.append(f"shaped the VM to {target}mbit")
         return target
     problems.append(f"tc shape failed: {err.strip()[-200:]}")
     return None
