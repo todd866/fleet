@@ -528,6 +528,21 @@ class BackupScheduling(unittest.TestCase):
         self.assertTrue(M.priority_busy(cfg,run=lambda *a,**kw: SimpleNamespace(returncode=75)))
         self.assertFalse(M.priority_busy(cfg,run=lambda *a,**kw: SimpleNamespace(returncode=0)))
 
+    def test_a_look_that_did_not_get_through_is_made_again_before_a_copy_is_put_off(self):
+        cfg = dict(CFG, hub_priority_lock="/state/archive/run.lock")
+        def look(*answers):
+            left, waits = list(answers), []
+            def run(*a, **kw):
+                got = left.pop(0)
+                if isinstance(got, Exception):
+                    raise got
+                return SimpleNamespace(returncode=got)
+            return M.priority_busy(cfg, run=run, wait=waits.append), len(waits), len(left)
+        self.assertEqual(look(255, 0), (False, 1, 0))
+        self.assertEqual(look(M.subprocess.TimeoutExpired("ssh", 30), 255, 0), (False, 2, 0))
+        self.assertEqual(look(255, 255, 255), (True, 2, 0))        # unreachable: as before, no copy
+        self.assertEqual(look(75, 0), (True, 0, 1))                 # really held: no second look
+
     def test_two_laptops_looking_at_the_priority_lock_at_once_do_not_defer_each_other(self):
         # Each look holds the lock while `true` runs. Without a wait the second one was put off for an hour.
         asked = []

@@ -380,19 +380,26 @@ def guarded_copy(args, handle, cfg, slice_s=None):
             child.wait()
 
 
-def priority_busy(cfg, run=subprocess.run):
+def priority_busy(cfg, run=subprocess.run, wait=time.sleep):
     """Yield new attempts to an already-running hub archive batch; never stop a copy. The look waits a few
-    seconds: another laptop's look holds the same lock for an instant, and that is no archive batch."""
+    seconds: another laptop's look holds the same lock for an instant, and that is no archive batch.
+    Only lockf's own answer (75) says the lock is held. A look that did not get through is made again: one
+    lost connection put off fifteen sets for an hour on 31 Dec 2026, with nothing using the lock for a week."""
     lock = cfg.get('hub_priority_lock')
     if not lock:
         return False
-    try:
-        check = run(['ssh', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=10', cfg['hub'],
-                     '/usr/bin/lockf -t 5 ' + sh(lock) + ' /usr/bin/true'],
-                    capture_output=True, timeout=30)
-        return check.returncode != 0
-    except (OSError, subprocess.SubprocessError):
-        return True
+    for again in (20, 40, None):
+        try:
+            code = run(['ssh', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=10', cfg['hub'],
+                        '/usr/bin/lockf -t 5 ' + sh(lock) + ' /usr/bin/true'],
+                       capture_output=True, timeout=30).returncode
+        except (OSError, subprocess.SubprocessError):
+            code = None
+        if code in (0, 75):
+            return code == 75
+        if again:
+            wait(again)
+    return True
 
 
 def cached_capacity(cfg, free, now):
