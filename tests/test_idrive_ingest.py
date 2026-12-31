@@ -848,7 +848,7 @@ class CompareIndex(unittest.TestCase):
         out = self.compare(['/backup/H/a', '/backup/H/new', '/backup/H/gone', '/backup/H/d/missed'], ['/backup/H/a'],
                            {'/backup/H/new': 100, '/backup/H/d/missed': 99, '/backup/H/gone': 0})
         self.assertEqual(out, {'files': 4, 'held': 1, 'newer': 1, 'gone': 1, 'sent': 0, 'older': 1, 'older_files': ['/backup/H/d/missed'],
-                               'older_folders': [['/backup/H/d', 1]]})
+                               'older_folders': [['/backup/H/d', 1]], 'newer_places': [['/backup/H', 1]], 'older_places': [['/backup/H/d', 1]]})
 
     def test_a_changed_file_that_the_log_says_was_sent_is_not_missed(self):
         """31 Dec 2026: the index kept 0 for 1,381 of the 1,392 changed files that a run had sent."""
@@ -878,8 +878,20 @@ class CompareIndex(unittest.TestCase):
         self.assertEqual(self.compare(['/backup/H/x'], [], {})['older'], 1)
 
     def test_far_too_many_missing_files_are_an_answer_of_their_own(self):
-        with mock.patch.object(self.C, 'TOO_MANY', 2), self.assertRaises(self.C.TooMany):
-            self.compare([f'/backup/H/{i}' for i in range(5)], [], {})
+        with mock.patch.object(self.C, 'TOO_MANY', 2), self.assertRaises(self.C.TooMany) as raised:
+            self.compare([f'/backup/H/{i}' for i in range(5)] + ['/backup/H/a/b/c/d/e/f/g'], [], {})
+        found = raised.exception.args[0]
+        self.assertEqual((found['older'], found['older_places']), (6, [['/backup/H', 5], ['/backup/H/a/b/c/d', 1]]))
+
+    def test_new_files_are_no_fault_of_the_run_however_many(self):
+        """31 Dec 2026: the check gave up at 200,000 files not held, before it had asked for one date."""
+        listed = [f'/backup/H/{i}' for i in range(11)]
+        with mock.patch.object(self.C, 'TOO_MANY', 2), mock.patch.object(self.C, 'AT_ONCE', 3):
+            out = self.compare(listed, ['/backup/H/0'], {p: 5 if p == '/backup/H/7' else 100 for p in listed})
+            self.assertEqual([out[k] for k in ('files', 'held', 'newer', 'older')], [11, 1, 9, 1])
+            with self.assertRaises(self.C.TooMany):          # it stops as soon as it knows, not at the end of the drive
+                self.C.compare((p.encode() if i < 9 else 1 / 0 for i, p in enumerate(listed)), lambda folder: set(),
+                               lambda missing: ({p: 5 for p in missing}, set()), 100)
 
     def test_the_commands_that_ask_the_container(self):
         """main() against stand-ins for docker: what each exit status means."""
@@ -916,7 +928,8 @@ esac
         self.assertEqual((shut['unlisted'], shut['unlisted_folders'], shut['older']), (2, ['find: one', 'find: two'], 0))
         (self.tmp / 'stopped').unlink()                          # the faults above ended their listing as well
         with mock.patch.object(self.C, 'TOO_MANY', 0):
-            self.assertEqual(run(both, 'true', 'true'), {'many': True})
+            out = run(both, 'true', 'true')
+            self.assertEqual((out['many'], out['older_places']), (True, [['/backup/H', 1]]))
         self.assertTrue((self.tmp / 'stopped').exists())          # the listing inside the container ends too
 
     def test_a_file_only_looked_at_is_not_held(self):
@@ -944,9 +957,9 @@ esac
 
     def test_the_answer_from_the_vm_is_used_only_when_it_is_whole(self):
         good = '{"files": 3, "held": 2, "newer": 1, "gone": 0, "older": 0, "older_files": [], "unlisted": 0}'
-        for answer in ('{"slow": true}', '{"many": true}'):
+        for answer in ('{"slow": true}', '{"many": true, "older": 9}'):
             with mock.patch.object(M, 'run', return_value=(0, answer, '')):
-                self.assertEqual(len(M.compare_with_index(cfg(), 100)), 1)
+                self.assertNotIn('fault', M.compare_with_index(cfg(), 100))
         for rc, out, want in ((0, good, 3), (1, good, None), (0, '', None), (0, '{"files": 3}', None)):
             with mock.patch.object(M, 'run', return_value=(rc, out, 'Traceback\nValueError: why')) as ran:
                 found = M.compare_with_index(cfg(client_excludes=['.lake/']), 100)
@@ -959,7 +972,7 @@ class WholePass(unittest.TestCase):
     """30 Dec 2026: a run over a whole drive or home lasts a day or more, and files come and go meanwhile, so its count
     can never be exact. It earned nothing and was scanned again, three times, while the next in the queue had no turn at all."""
 
-    def run_cycle(self, last, count, *, after=30 * 3600, whole=True, requests=None, batches=True, storage=None, phase_name='home', problems=(), compared=None, leave=0):
+    def run_cycle(self, last, count, *, after=30 * 3600, whole=True, requests=None, batches=True, storage=None, phase_name='home', problems=(), compared=None, leave=0, ended=None):
         import tempfile, json
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp); (root / 'data/part').mkdir(parents=True); (root / 'other').mkdir(); state = root / 'state'; state.mkdir()
@@ -974,7 +987,8 @@ class WholePass(unittest.TestCase):
             good = last if last['status'] == 'Success' and not last['failed'] else None
             seen = {'running': False, 'last_start': start, 'last': last, 'last_success': good, 'spec': spec,
                     'storage': storage, 'problems': list(problems), 'actions': []}
-            (state / 'cycle.json').write_text(json.dumps({'phase': phase_name, 'phase_config': phase, 'receipts': {}}))
+            (state / 'cycle.json').write_text(json.dumps(dict({'phase': phase_name, 'phase_config': phase, 'receipts': {}},
+                                                              **({'ended': ended} if ended else {}))))
             if requests:
                 (state / 'priority-requests.json').write_text(json.dumps({str(root / k): v for k, v in requests.items()}))
             with mock.patch.object(M, 'STATE', state), mock.patch.object(M.time, 'time', return_value=100000 + after), \
@@ -993,6 +1007,22 @@ class WholePass(unittest.TestCase):
     def test_a_difference_the_index_explains_is_a_pass_whatever_its_size(self):
         _result, ledger = self.run_cycle(self.RUN, 0, compared=self.found(1400, newer=400))
         self.assertEqual((ledger['passes']['home']['difference'], ledger['passes']['home']['compared']['older']), (400, 0))
+
+    def test_new_files_do_not_hide_a_few_missed_ones_nor_excuse_many(self):
+        _result, ledger = self.run_cycle(self.RUN, 0, compared=self.found(1405, newer=400, older=5))
+        self.assertEqual((ledger['passes']['home']['compared']['older'], ledger['receipts']), (5, {}))
+        for found in (self.found(1420, newer=400, older=20), self.found(980, newer=100)):
+            self.assertNotIn('passes', self.run_cycle(self.RUN, 0, compared=found)[1])
+
+    def test_far_too_many_missing_files_are_named_by_folder(self):
+        result, ledger = self.run_cycle(self.RUN, 1000, compared={'many': True, 'older': 9, 'older_places': [['/backup/A/x', 9]]})
+        self.assertIn('most in /backup/A/x (9)', result['notes'][0])
+        self.assertEqual(ledger['ended']['many']['older'], 9)
+        self.assertNotIn('passes', ledger)
+        self.assertNotIn('compared', ledger['ended'])
+        # The next look at the same finished run finds that answer instead of asking again: still no pass, and no fault.
+        _result, again = self.run_cycle(self.RUN, 1000, compared=self.found(1400, newer=400), ended=ledger['ended'])
+        self.assertEqual((again.get('passes'), again['receipts'], again['ended']['many']['older']), (None, {}, 9))
 
     def test_the_general_run_waits_when_idrive_does_not_say_how_much_room_is_left(self):
         # 31 Dec 2026, on a laptop: the client gave no answer as a batch ended; no figure counted as room enough, and the general

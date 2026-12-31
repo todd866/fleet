@@ -236,8 +236,8 @@ def count_source_files(cfg):
 
 def compare_with_index(cfg, since):
     """Every file on the mounted scope against the client's own index (idrive-ingest/compare-index.py): its counts,
-    {'slow': True} when the drive could not be listed in COMPARE_FOR_S, {'many': True} when far too many files are not
-    held, {'fault': why} for any fault, or None without a script to run."""
+    {'slow': True} when the drive could not be listed in COMPARE_FOR_S, `many` with the counts so far when far too many
+    files from before the run are not held, {'fault': why} for any fault, or None without a script to run."""
     script = pathlib.Path(__file__).resolve().parent.parent / "idrive-ingest/compare-index.py"
     listed = listing(cfg, COMPARE_FOR_S)
     if not listed or not script.is_file():
@@ -249,7 +249,7 @@ def compare_with_index(cfg, since):
         found = json.loads(out) if rc == 0 else None
     except ValueError:
         found = None
-    if found in ({"slow": True}, {"many": True}):
+    if found == {"slow": True} or isinstance(found, dict) and found.get("many") is True:
         return found
     keys = ("files", "held", "newer", "gone", "older", "unlisted")
     if isinstance(found, dict) and all(type(found.get(k)) is int for k in keys):
@@ -1269,9 +1269,10 @@ def whole_pass(cfg, start, last, count, compared, slow, took, now):
     failed = considered - sent - present
     if failed != reported and not reported < failed <= (_count(last.get('failed_named')) or 0) or failed > considered * 0.01:
         return None
-    explained = compared is not None and not compared['older'] and not compared['unlisted']
-    # Files that came are explained by their dates. Many fewer than IDrive saw can also be a drive that dropped out.
-    if count is not None and (count < considered * 0.99 or not explained and count > considered * 1.01):
+    # Files that came since are known by their dates and are not the run's to send, however many; with a folder nobody could
+    # open, that is a guess. Many fewer than IDrive saw can also be a drive that dropped out.
+    there = None if count is None else count - (compared['newer'] if compared and not compared['unlisted'] else 0)
+    if count is not None and (count < considered * 0.99 or there > considered * 1.01):
         return None
     return {'completed_at': now, 'start': start, 'paths': paths, 'epoch': last['epoch'], 'files_on_disk': count,
             'considered': considered, 'difference': None if count is None else count - considered, 'failed': failed,
@@ -1451,7 +1452,9 @@ def cycle(cfg, dry=False):
             return None
         if found and found.get('many'):      # an answer, not a fault: a plain count must not stand in for it
             known['faults'] = 3
-            notes.append(f'{phase}: far too many files on it are not in IDrive after its run')
+            where = ', '.join(f'{folder} ({many})' for folder, many in (found.get('older_places') or [])[:5])
+            known['many'] = found        # which folders, for whoever has to find out why; no comparison to judge a run by
+            notes.append(f'{phase}: far too many files on it are not in IDrive after its run' + (f', most in {where}' if where else ''))
             return None
         if fault := (found or {}).get('fault'):
             notes.append(f"{phase}: the client's index could not be compared, so its files were only counted ({fault})")

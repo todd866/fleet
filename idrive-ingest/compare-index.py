@@ -9,8 +9,8 @@ file the log names as failed and never as sent is not held, whatever the index s
 container is looked up there. A file that is not held is `newer` when it was created or changed after SINCE, `gone` when
 it is seen to have left the disk meanwhile, `sent` when the run's own log says it was sent (the index keeps 0 for nearly
 every changed file it sends), and `older` otherwise: a file the run should have sent and did not. A listing
-that reaches its own time limit (124) answers {"slow": true}, more than TOO_MANY files not held {"many": true}. Folders
-it could not open (1, named on its stderr) are counted as `unlisted`: nobody knows what is in them. Every other fault is an error and no answer. The index is only read, and
+that reaches its own time limit (124) answers {"slow": true}. More than TOO_MANY `older` files answer {"many": true} with
+the counts up to there and the folders that lack most. Folders it could not open (1, named on its stderr) are counted as `unlisted`: nobody knows what is in them. Every other fault is an error and no answer. The index is only read, and
 nothing here writes to the backup set."""
 import collections
 import glob
@@ -22,7 +22,8 @@ import subprocess
 import sys
 
 EXAMPLES = 50
-TOO_MANY = 200_000      # files not held: that is no backup, whatever their dates
+TOO_MANY = 200_000      # files from before the run that are not held: that is no backup
+AT_ONCE = 50_000        # files whose dates are asked for in one go
 DATES_FOR_S = '1800'
 SENT_LINE = re.compile(rb'\[SUCCESS\] \[[^\]]*\] \[(/.*)\] \[[^\[\]]*\]\s*$')
 FAILED_LINE = re.compile(rb'\[FAILED\] \[(/.*?)\](?= Reason : |\s*$)')
@@ -92,23 +93,43 @@ def logged(folder, since):
 
 
 def compare(listing, held, changed, since, sent=frozenset(), failed=frozenset()):
-    files, missing = 0, []
+    files, missing, older = 0, [], []
+    tally, places = collections.Counter(), {'newer': collections.Counter(), 'older': collections.Counter()}
+
+    def date():
+        """Ask for the dates of the files in `missing` and sort them. The date comes before any verdict: in a run of two
+        days other jobs can add more files than TOO_MANY, and those are no fault of the run."""
+        when, left = changed(missing) if missing else ({}, set())
+        for path in missing:
+            kind = ('gone' if path in left else 'newer' if when.get(path, 0) >= since      # no date and not gone: unexplained
+                    else 'sent' if path in sent else 'older')
+            tally[kind] += 1
+            if kind in places:
+                places[kind][b'/'.join(path.split(b'/')[:-1][:7])] += 1
+            if kind == 'older':
+                older.append(path)
+        missing.clear()
+
+    def found():
+        folders = collections.Counter(p.rsplit(b'/', 1)[0] for p in older)
+        most = lambda counts, n: [[os.fsdecode(folder), many] for folder, many in counts.most_common(n)]
+        return {'files': files, 'held': files - sum(tally.values()), **{k: tally[k] for k in ('newer', 'gone', 'sent', 'older')},
+                'older_files': [os.fsdecode(p) for p in sorted(older)[:EXAMPLES]], 'older_folders': most(folders, 20),
+                'newer_places': most(places['newer'], 20), 'older_places': most(places['older'], 20)}
+
     for path in listing:
         files += 1
         folder, name = path.rsplit(b'/', 1)
         if path in failed or name not in held(folder + b'/'):
             missing.append(path)
-            if len(missing) > TOO_MANY:
-                raise TooMany
-    when, gone = changed(missing) if missing else ({}, set())
-    older = {p for p in missing if p not in gone and when.get(p, 0) < since}      # no date and not gone: unexplained
-    newer = len(missing) - len(gone) - len(older)
-    went = older & sent
-    older = sorted(older - went)
-    folders = collections.Counter(p.rsplit(b'/', 1)[0] for p in older)
-    return {'files': files, 'held': files - len(missing), 'newer': newer, 'gone': len(gone), 'sent': len(went), 'older': len(older),
-            'older_files': [os.fsdecode(p) for p in older[:EXAMPLES]],
-            'older_folders': [[os.fsdecode(folder), n] for folder, n in folders.most_common(20)]}
+            if len(missing) >= AT_ONCE:
+                date()
+                if tally['older'] > TOO_MANY:
+                    raise TooMany(found())
+    date()
+    if tally['older'] > TOO_MANY:
+        raise TooMany(found())
+    return found()
 
 
 def main(container, since, listing):
@@ -144,8 +165,8 @@ def main(container, since, listing):
             subprocess.run(['docker', 'exec', container, 'pkill', '-f', '^find /backup'], stderr=subprocess.DEVNULL)
             if not isinstance(why, TooMany):
                 raise
-            result = {'many': True}
-    if result == {'many': True}:
+            result = dict(why.args[0], many=True)
+    if result and result.get('many'):
         pass
     elif find.returncode == 124:
         result = {'slow': True}

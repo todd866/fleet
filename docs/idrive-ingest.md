@@ -204,7 +204,8 @@ client's own index and says why any is not held: newer than the run, gone, sent 
 run's log (the index keeps nearly every changed file as not held), or older (missed). A
 drive that is in use changes during a run of many hours, so its totals never match exactly; such a
 run is recorded under `passes`, which lets the queue move on. It is not a receipt and never allows
-a delete.
+a delete. Files that came since the run began do not count against it, however many. With more than
+200,000 files missed there is no pass, and the note names the folders that lack most.
 
 A completed, zero-failure batch receives its own path-bound receipt in `cycle.json` and
 `status.json`; it does not qualify as a complete backup of all drives. A freshly verified
