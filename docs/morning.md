@@ -21,6 +21,17 @@ Each Mac pushes its own readings. The digest does not SSH, and it does not ask a
 
 `fleet morning` (the digest) reads every snapshot in that folder and replaces this Mac's file with a live reading taken in the same run. A host with no file yet is absent, not a failure. `--snapshot path.json` still loads one digest document and skips collection; the tests use it.
 
+A laptop other people use may hold the share receive-only, so that nothing changed on it reaches the other Macs. Its own snapshot then stays on it. One Mac that can reach it over ssh names it in `morning.toml`, and its hourly `collect --local` asks for that snapshot after writing its own (`fleet/morning/fetch.py`):
+
+```toml
+[fetch]
+hosts = ["shared"]
+```
+
+The answer is not kept as sent. A new document is built from a fixed list of that Mac's own numbers and flags and words from fixed sets, each checked, so the laptop can speak only for itself: no security, placement, project or job-queue section, and no text of its own, which an agent reading the digest might take for an instruction. A job or data set is named only when the asking Mac's own registry or `placement.toml` has the name. Of its disks only the internal one counts. A listed field of the wrong kind is left out and named in a `host:NAME:unfit` warning. The digest itself still opens no connection.
+
+On the laptop itself, put its own report files (`/fleet-snapshots/shared.json` and the like) on that folder's `.stignore`. Otherwise its sync row stays red for changes it is not allowed to send, and each fetched copy comes back to it as a conflict file.
+
 A snapshot older than 3 h is one host row, value `stale`, datum `since HH:MM` (or `since 6 Nov` on an earlier day). That row is info: symbol `?`, the digest stays ok, and no work item is filed. The laptop is asleep, and its last disk and backup rows are still shown. After 48 h the same row is a warn (`~`). `last_ok` in the summary is that snapshot's `collected_at`.
 
 An explicit `ok: false` host (an old `--snapshot` fixture, or a reading that never arrived) is still `away`, and its disk and backup rows are omitted.
@@ -45,7 +56,7 @@ The local probe reads known state files and, for Syncthing only, localhost REST.
 | Coverage | `<drives_project>/coverage.json` (`drives_project` in `site.json`) | Older than 24 h is a warn. |
 | Syncthing | REST on `127.0.0.1:8384`, key from `config.xml` | Errors or receive-only local changes are a fail. Folders with `needBytes` are a warn. No config file means that Mac is not running Syncthing; it is skipped. |
 | Glancebar updates | `~/.local/state/glancebar-update/status.json` per Mac | `state: ok` with `behind` 0 is current. `behind` > 0 is a warn. A missing file is a warn. Fields: `state`, `behind`, `installed`, `origin` (or `release` / `latest` / `version`). |
-| launchd | mac-registry, `launchctl print`, wrapper records and host boot time | Unloaded jobs and failed exits are failures. Exit 75 means deferred. Daily slots allow `overdue_h` grace. Evaluate through the snapshot time. A loaded interval job with zero starts is pending until its first interval after boot. A quiet log alone cannot overturn a successful launchd run. |
+| launchd | mac-registry, `launchctl print`, wrapper records and host boot time | Unloaded jobs and failed exits are failures. Exit 75 means deferred. Daily slots allow `overdue_h` grace. Evaluate through the snapshot time. A loaded interval job with zero starts is pending until its first interval after boot. A pass from a snapshot over 48 h old is `unknown` (info), not a pass. A quiet log alone cannot overturn a successful launchd run. |
 | Thermal and slots | `~/.local/state/machine-analytics/<date>.jsonl`, `~/.local/state/heavy-slot/jobs.jsonl` | The compute row reports failed jobs, deferrals and long waits as warnings. Queue time sums time spent by all jobs over 24 hours. The live waiter count is separate. Only heat readings affect the thermal row. Chip at or above that Mac's own heavy-slot cool target (`~/.local/state/heavy-slot/cool`, sent in its snapshot as `cool_c`), or `thermal` other than `nominal`, counts toward hot hours. `thermal.hot_c` is the line only for a Mac that sends no target; with neither, only thermal pressure counts (`hot_hours_warn` / `hot_hours_fail`). Gaps longer than `gap_s` are not treated as hot the whole way. |
 | AI capacity | `ai-capacity --json` on the hub | `services.<engine>.pools[]` with `remainingPct`, optional `jobsLeft`, `reset`, `asOf`. At or under `near_empty_pct` or `near_empty_jobs`, with the reset still ahead, is a warn; 0 is a fail. A reset that has already passed, or a reading older than `stale_h`, is `stale` or `unread`, not a live percentage. A missing `ai-capacity` binary is skipped. |
 | Agents | `~/.local/state/cowork/board.json` if present, else `taskhub json` | Stale claims are a warn. Conflicts are a fail. A presence id that is not a 64-hex cowork session, and is not an ended session, is an unregistered session (warn). |

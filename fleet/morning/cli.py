@@ -165,6 +165,10 @@ def _collect(argv, gather=None, run=None):
         # Say why: a silent exit 2 left the hub's snapshot stale unnoticed (15 Nov 2026).
         print(f"fleet morning collect: {type(exc).__name__}: {exc}", file=sys.stderr)
         return 2
+    # Last, so that a Mac that does not answer never delays this Mac's own snapshot.
+    from .fetch import fetch
+    for line in fetch(base, config, now):
+        print(f"fleet morning collect: fetch {line}", file=sys.stderr)
     return 0
 
 

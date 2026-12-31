@@ -63,10 +63,15 @@ class CurrentEvidence(unittest.TestCase):
         bad = dict(good, label="com.example.bad", exit=1)
         findings = rows({"hosts": {"desk": host(collected_at=seen, jobs=[good, late, bad])}})
         self.assertEqual(findings["host:desk"].status, "warn")
-        self.assertEqual(findings["job:desk:nightly"].status, "pass")
+        # Not a failure, and not a pass either: nobody has looked for two weeks.
+        self.assertEqual((findings["job:desk:nightly"].status, findings["job:desk:nightly"].value), ("info", "unknown"))
         self.assertEqual(findings["job:desk:late"].status, "fail")
         self.assertEqual(findings["job:desk:bad"].value, "exit 1")
         self.assertIn("last observed", findings["job:desk:bad"].detail)
+        # A laptop asleep since yesterday keeps its last result.
+        seen = NOW_S - 20 * HOUR
+        asleep = rows({"hosts": {"desk": host(collected_at=seen, jobs=[dict(good, last_epoch=seen - 3 * HOUR)])}})
+        self.assertEqual(asleep["job:desk:nightly"].status, "pass")
 
     def test_interval_after_reboot_is_pending_until_due_but_real_failures_survive(self):
         first = dict(label="com.example.first", loaded=True, runs=0, exit=0, when="every 1h")

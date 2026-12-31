@@ -41,7 +41,8 @@ class Finding:
 def evaluate(snapshot, config, now):
     now = int(now)
     tz = _zone(config.get("tz"))
-    rows = []
+    hosts, rows = _well_formed(snapshot.get("hosts") or {})
+    snapshot = {**snapshot, "hosts": hosts}
     rows.extend(_hosts(snapshot.get("hosts") or {}, now, tz))
     rows.extend(_disks_fleet(snapshot.get("hosts") or {}, config, now, tz, snapshot.get("disk_targets") or {}))
     registry = snapshot.get("registry_jobs")
@@ -49,17 +50,11 @@ def evaluate(snapshot, config, now):
     for name, host in (snapshot.get("hosts") or {}).items():
         if not host.get("ok"):
             continue
-        rows.extend(_backups(name, host, config, now))
-        rows.extend(_sync(name, host))
-        rows.extend(_updates(name, host))
-        rows.extend(_diskmap_access(name, host.get("diskmap_access")))
-        rows.extend(_agent_bin(name, host, now))
-        rows.extend(_jobs(name, host, config, now, tz, registry, prefixes))
-        rows.extend(_queue(name, host, now, tz))
-        rows.extend(_compute_queue(name, host, config, now))
-        rows.extend(_thermal(name, host, config, now))
-        rows.extend(_mail(name, host, config, now))
-        rows.extend(_vpn_gateway(name, host.get("vpn_gateway")))
+        try:
+            rows.extend(_host_rows(name, host, config, now, tz, registry, prefixes))
+        except (TypeError, ValueError, KeyError, AttributeError, OverflowError) as exc:
+            # One Mac's malformed reading must not cost the report every other Mac's rows.
+            rows.append(_unreadable(name, type(exc).__name__))
     rows.extend(_colab(snapshot.get("colab"), config, now))
     rows.extend(_capacity(snapshot.get("capacity"), config, now, tz))
     rows.extend(_ai_usage(snapshot.get("ai_usage"), now))
@@ -84,6 +79,49 @@ def evaluate(snapshot, config, now):
     rows.extend(_unregistered_jobs(snapshot.get("hosts") or {}, registry))
     rows.sort(key=lambda row: (ORDER.index(row.area) if row.area in ORDER else 99, row.name, row.key))
     return rows
+
+
+def _unreadable(name, why):
+    return _row(f"host:{name}:reading", "fail", "host", name, "unreadable", why,
+                f"{name}'s reading could not be judged ({why}); some or all of its rows are missing")
+
+
+def _well_formed(hosts):
+    """The hosts with their lists as lists of records, and a row for each Mac that sent something else. Several
+    parts of the report walk every Mac's lists, and one bad list must not cost it the others. A fetched snapshot
+    names the fields left out of it (`unfit`, fleet/morning/fetch.py): rows without them may look too good."""
+    good, rows = {}, []
+    for name, host in hosts.items():
+        if isinstance(host, dict):
+            bad = [key for key in ("disks", "jobs", "samples", "heavy", "mail") if host.get(key) is not None
+                   and not (isinstance(host[key], list) and all(isinstance(item, dict) for item in host[key]))]
+            if bad:
+                rows.append(_unreadable(name, "not a list of records: " + ", ".join(bad)))
+                host = {key: value for key, value in host.items() if key not in bad}
+            unfit = host.get("unfit")
+            if isinstance(unfit, list) and unfit:
+                rows.append(_row(f"host:{name}:unfit", "warn", "host", name, "part unread", f"{len(unfit)} fields",
+                                 f"{name} sent fields of an unexpected kind; they were left out, so its other rows may "
+                                 "look better than they are: " + ", ".join(str(x)[:60] for x in unfit[:12])))
+        good[name] = host
+    return good, rows
+
+
+def _host_rows(name, host, config, now, tz, registry, prefixes):
+    """The rows one Mac's own reading gives."""
+    return [
+        *_backups(name, host, config, now),
+        *_sync(name, host),
+        *_updates(name, host),
+        *_diskmap_access(name, host.get("diskmap_access")),
+        *_agent_bin(name, host, now),
+        *_jobs(name, host, config, now, tz, registry, prefixes),
+        *_queue(name, host, now, tz),
+        *_compute_queue(name, host, config, now),
+        *_thermal(name, host, config, now),
+        *_mail(name, host, config, now),
+        *_vpn_gateway(name, host.get("vpn_gateway")),
+    ]
 
 
 def _hosts(hosts, now, tz):
@@ -511,6 +549,9 @@ def _jobs(name, host, config, now, tz, registry=None, prefixes=("com.example.",)
         detail = f"{label}; when {when or '—'}; exit {exit_code}; loaded {bool(loaded)}"
         if now - observed > SNAPSHOT_INFO_S:
             detail += f"; last observed {_hours((now - observed) / 3600)} ago"
+        if status == "pass" and now - observed > SNAPSHOT_WARN_S:
+            # Passing then says nothing about now. The host's own row warns.
+            status, value, datum = "info", "unknown", "no reading for " + _hours((now - observed) / 3600)
         rows.append(_row(f"job:{name}:{short}", status, "job", f"{name} {short}", value, datum, detail))
     return rows
 
@@ -870,10 +911,11 @@ def _agents(board, now):
 
 
 def _reported_jobs(hosts):
-    """Labels that already have a job row of their own."""
+    """Labels that already have a job row of their own. A fetched snapshot brings no projects, so a failing
+    job in a project is never its own, and its label must not excuse another Mac's."""
     found = set()
     for host in hosts.values():
-        if not isinstance(host, dict) or not host.get("ok"):
+        if not isinstance(host, dict) or not host.get("ok") or host.get("fetched"):
             continue
         for job in host.get("jobs") or []:
             if isinstance(job, dict) and job.get("label"):
@@ -2339,7 +2381,10 @@ def _short_label(label, prefixes=("com.example.",)):
 def _since(stamp, now, tz):
     if not stamp:
         return "no contact"
-    moment = datetime.fromtimestamp(int(stamp), tz)
+    try:
+        moment = datetime.fromtimestamp(int(stamp), tz)
+    except (TypeError, ValueError, OverflowError, OSError):
+        return "unreadable time"
     current = datetime.fromtimestamp(now, tz)
     if moment.date() == current.date():
         return f"since {moment:%H:%M}"
