@@ -1198,7 +1198,7 @@ class WholePass(unittest.TestCase):
     """30 Dec 2026: a run over a whole drive or home lasts a day or more, and files come and go meanwhile, so its count
     can never be exact. It earned nothing and was scanned again, three times, while the next in the queue had no turn at all."""
 
-    def run_cycle(self, last, count, *, after=30 * 3600, whole=True, requests=None, batches=True, storage=None, phase_name='home', problems=(), compared=None, leave=0, ended=None, masked=(), began=(), change=lambda data: None):
+    def run_cycle(self, last, count, *, after=30 * 3600, whole=True, requests=None, batches=True, storage=None, phase_name='home', problems=(), compared=None, leave=0, ended=None, masked=(), began=(), accept=(), change=lambda data: None):
         import tempfile, json
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp); (root / 'data/part').mkdir(parents=True); (root / 'other').mkdir(); state = root / 'state'; state.mkdir()
@@ -1206,7 +1206,7 @@ class WholePass(unittest.TestCase):
             for name in began:
                 (root / 'data' / name).mkdir(parents=True)
             base = cfg(sources=[{'name': 'A', 'path': str(root / 'data'), 'mask': [{'path': m, 'why': 'x'} for m in masked]}, {'name': 'B', 'path': str(root / 'other')}],
-                       scope_verified_requests=True, bulk_leaves_free=leave,
+                       scope_verified_requests=True, bulk_leaves_free=leave, accept_failed=list(accept),
                        priority_batches=[{'name': 'home', 'paths': [path]}] if batches else [])
             phase = M.priority_config(base, {'paths': [path]}); sources = M.plan(phase); spec = M.spec_hash(phase, sources)
             start = {'at': 100000, 'spec': spec, 'sources': [sources[0]['name']],
@@ -1310,6 +1310,39 @@ class WholePass(unittest.TestCase):
         for why, more in (('the log names too few', {'failed_named': 5}), ('no names at all', {}), ('more than 1 in 100', {'present': 680, 'failed_named': 40}),
                           ('fewer than the summary says', {'present': 699, 'failed_named': 40})):
             self.assertNotIn('passes', self.run_cycle(dict(run, **more), 1003)[1], why)
+
+    ODD = {'status': 'Failure', 'considered': 1000, 'backed_up': 300, 'present': 699, 'failed': -158, 'failed_named': 1,
+           'failures': [{'path': '/backup/A/Icon\r', 'reason': ''}]}
+
+    def test_a_failed_count_below_zero_leaves_the_verdict_to_the_index(self):
+        """1 Jan 2027, this Mac's home: "Files failed to backup : -158" and status Failure, with one file refused by the other
+        totals. Files of its batches had gone before their turn. In a home in use that can come back with every run."""
+        icon = dict(self.found(1401, newer=400, older=1), older_files=['/backup/A/Icon\r'])
+        _result, ledger = self.run_cycle(self.ODD, 0, compared=icon, accept=['/Icon\r$'])
+        home = ledger['passes']['home']
+        self.assertEqual((home['failed'], home['compared']['older'], home['compared']['accepted'], ledger['receipts']), (1, 0, 1, {}))
+        # The run it was written for had also passed over 165 files without a word: that one has to be repeated.
+        for why, found in (('a missed file', dict(icon, older=2, older_files=['/backup/A/Icon\r', '/backup/A/b'])),
+                           ('more missed than named', dict(icon, older=166)), ('a folder nobody could list', dict(icon, unlisted=1)), ('no answer', None)):
+            self.assertNotIn('passes', self.run_cycle(self.ODD, 1000, compared=found, accept=['/Icon\r$'])[1], why)
+        self.assertNotIn('passes', self.run_cycle(self.ODD, 0, compared=icon)[1], 'a refused file that nobody accepted')
+        for why, more in (('a failure with a real count', {'failed': 1}), ('more than 1 in 100', {'present': 600, 'failed_named': 100}), ('the log names none', {'failed_named': 0})):
+            self.assertNotIn('passes', self.run_cycle(dict(self.ODD, **more), 0, compared=icon, accept=['/Icon\r$'])[1], why)
+
+    def test_a_short_run_that_left_nothing_out_is_a_pass(self):
+        """The second run over a home sends little and can end within two hours. Its count is never exact, so without this it
+        was repeated twice more and then set aside for a day, although the index said that nothing was missing."""
+        icon = dict(self.found(1401, newer=400, older=1), older_files=['/backup/A/Icon\r'])
+        for run, found in ((self.RUN, self.found(1400, newer=400)), (dict(self.ODD, status='Success*', failed=1), icon), (self.ODD, icon)):
+            _result, ledger = self.run_cycle(run, 0, after=3600, compared=found, accept=['/Icon\r$'])
+            self.assertEqual((list(ledger['passes']), ledger['receipts']), (['home'], {}))
+        for found in (self.found(1405, newer=400, older=5), self.found(1400, newer=400, unlisted=1), None):
+            self.assertNotIn('passes', self.run_cycle(self.RUN, 1003, after=3600, compared=found)[1])
+
+    def test_a_count_below_zero_is_read_as_one(self):
+        text = '[FAILED] [/backup/A/Icon]\nFiles considered for backup : 10\nFiles failed to backup : -158\n'
+        row = M.parse_runs(['1798734563_Failure_Manual'], lambda name: text)[0]
+        self.assertEqual((row['failed'], row['failed_named']), (-158, 1))
 
     def test_files_the_log_says_were_sent_do_not_make_a_receipt(self):
         found = dict(self.found(1000, older=4), older=0, sent=4)

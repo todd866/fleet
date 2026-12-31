@@ -86,7 +86,7 @@ COUNTS = {
     "considered": r"Files considered for backup\s*:\s*(\d+)",
     "backed_up": r"Files backed up now\s*:\s*(\d+)",
     "present": r"Files already present in your account\s*:\s*(\d+)",
-    "failed": r"Files failed to backup\s*:\s*(\d+)",
+    "failed": r"Files failed to backup\s*:\s*(-?\d+)",      # -158 on 1 Jan 2027: files of its batches had gone
 }
 
 
@@ -550,7 +550,7 @@ def parse_runs(listing, read_log):
         size = re.search(r"Size of backed up files:\s*([^\]]+)\]", text)
         if size:
             row["size"] = size.group(1).strip()
-        if row["status"].endswith("*"):
+        if row["status"].endswith("*") or (row.get("failed") or 0) < 0:
             named = [{"path": f.group(1), "reason": (f.group(2) or "").strip()} for f in FAILED_FILE.finditer(text)]
             row["failures"] = named[:200]
             row["failed_named"] = len({f["path"] for f in named})
@@ -1383,6 +1383,19 @@ def whole_sources(cfg, paths):
     return bool(paths) and {expand(p).rstrip('/') for p in paths} <= roots
 
 
+NOTHING_MISSED = {'newer': 0, 'older': 0, 'unlisted': 0}
+
+
+def left_nothing_out(compared):
+    """True when the index was asked and holds every file from before the run, but for those the config accepts."""
+    return bool(compared) and compared['older'] == compared['unlisted'] == 0
+
+
+def acceptable(cfg, last):
+    """The files this run's log names as failed that the config accepts, whatever the client called the run."""
+    return [f for f in last.get('failures') or [] if any(re.search(p, f['path']) for p in cfg.get('accept_failed') or [])]
+
+
 def whole_pass(cfg, start, last, count, compared, slow, took, now):
     """A finished run over whole sources that cannot have an exact count, or None. Files come and go during a run of
     many hours, and scanning it again does not help. This record moves the queue on and nothing else: it has its own
@@ -1393,10 +1406,15 @@ def whole_pass(cfg, start, last, count, compared, slow, took, now):
     find it elsewhere.
     The client's summary can leave out files that its own log lists as FAILED (31 Dec 2026, 3.2 million files: 72 in the
     summary, 166 by its other totals). The other totals then count, as long as the log names at least that many files.
-    `failed` is the client's own sum, not what IDrive lacks: that is for `compared` to say."""
+    `failed` is the client's own sum, not what IDrive lacks: that is for `compared` to say.
+    Two kinds of run are a pass only when `compared` finds nothing left out: a short one (the second run over a home sends
+    little, and its count is never exact), and one called Failure for a failed count below zero, which says nothing."""
     paths = [r['path'] for r in (start.get('source_paths') or {}).values()]
     considered, sent, present, reported = (_count(last.get(k)) for k in ('considered', 'backed_up', 'present', 'failed'))
-    if (count is None and not slow or not whole_sources(cfg, paths) or took < LONG_RUN_S or last.get('status') not in ('Success', 'Success*')
+    impossible = last.get('status') == 'Failure' and (reported or 0) < 0
+    if (took < LONG_RUN_S or impossible) and not left_nothing_out(compared):
+        return None
+    if (count is None and not slow or not whole_sources(cfg, paths) or last.get('status') not in ('Success', 'Success*') and not impossible
             or not considered or None in (sent, present, reported)):
         return None
     failed = considered - sent - present
@@ -1616,14 +1634,14 @@ def cycle(cfg, dry=False):
         if fault := (found or {}).get('fault'):
             notes.append(f"{phase}: the client's index could not be compared, so its files were only counted ({fault})")
         elif found:
-            compared = without_accepted(found, success.get('accepted_failures'))
+            compared = without_accepted(found, success.get('accepted_failures') or acceptable(cfg, last))
         n = compared['files'] if compared else count_source_files(phase_cfg)
         if n is None:
             known['faults'] = int(known.get('faults') or 0) + 1
         elif n != last.get('considered') or compared and (compared['older'] or compared['unlisted']):
             known.update(files=n, compared=compared)
         return n
-    def full_pass(count, slow=False):
+    def full_pass(count, slow=False, compared=None):
         took = int((ledger.get('ended') or {}).get('seen') or 0) - int(start.get('at') or now)
         return None if observed.get('problems') or phase == 'bulk' else whole_pass(cfg, start, last, count, compared, slow, took, now)
     if judged:
@@ -1646,13 +1664,13 @@ def cycle(cfg, dry=False):
             ledger.setdefault('receipts', {})[phase] = {
                 'completed_at': now, 'start': start, 'success': success, 'coverage': audit,
                 'paths': [r['path'] for r in start['source_paths'].values()]}
-        elif passed := full_pass(count, slow):
+        elif passed := full_pass(count, slow, compared):
             pass
         else:
             cycle_problems.append('completed scope file-count verification failed; no completion receipt')
-    elif ended and full_pass(_count(last.get('considered'))):     # a run some files failed in: count only if it could pass
+    elif ended and full_pass(_count(last.get('considered')), compared=NOTHING_MISSED):     # a run some files failed in: count only if it could pass
         count = files()
-        passed = full_pass(count, slow)
+        passed = full_pass(count, slow, compared)
     if passed:
         ledger.setdefault('passes', {})[phase] = passed
     if shut := (compared or {}).get('unlisted'):
