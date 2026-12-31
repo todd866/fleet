@@ -25,7 +25,7 @@ def load():
 
 M = load()
 # No test asks this Mac's own VM. A cycle under test sees a server that shows everything; ServerShows tests the rest.
-ASK_SERVER, M.ask_server = M.ask_server, lambda cfg, since, untils, folders: {
+ASK_SERVER, M.ask_server = M.ask_server, lambda cfg, since, untils, folders, refused: {
     "windows": [{"sent": 1, "asked": 1, "shown": 1}] * len(untils), "listed": {f: [1 << 40, 1 << 50] for f in folders}, "indexed": {}}
 
 
@@ -1270,6 +1270,8 @@ class ServerShows(unittest.TestCase):
             db.execute('insert into ibfolder values (?, ?)', (n, f"'{folder}'"))
             db.executemany('insert into ibfile values (?, ?, ?)', [(n, f"'{i}'", size) for i, size in enumerate(sizes)])
         self.assertEqual([self.S.indexed(db, f) for f in ('/backup/D/a', '/backup/D', '/backup/none')], [[3, 18], [6, 1119], [0, 0]])
+        refused = ['/backup/D/a/é/0', '/backup/D/a b/0', '/backup/D/a/9']                    # in it, beside it, and not in the index at all
+        self.assertEqual(self.S.indexed(db, '/backup/D/a', refused), [2, 11])
 
     def test_every_question_without_an_answer_is_asked_once_more(self):
         chosen = {b'/backup/H/%d' % i: (1798736635, None, '9 bytes') for i in range(4)}
@@ -1287,9 +1289,10 @@ class ServerShows(unittest.TestCase):
         for done, want in (((0, good, ''), {'listed': {}}), ((1, '', 'Traceback\nValueError: 0 answers for this device'), {'fault': 'ValueError: 0 answers for this device'}),
                            ((0, 'x', ''), {'fault': 'x'}), ((0, '{"windows": [{}], "listed": {}}', ''), {'fault': '{"windows": [{}], "listed": {}}'}), ((255, '', ''), {'fault': 'ended with 255'})):
             with mock.patch.object(M, 'run', return_value=done) as ran:
-                found = ASK_SERVER(cfg(), 100, [200, 300], ['/backup/a b'])
+                found = ASK_SERVER(cfg(), 100, [200, 300], ['/backup/a b'], ['/backup/a b/c'])
             self.assertEqual({k: found.get(k) for k in want}, want)
-            self.assertEqual(ran.call_args[0][1][-4:], [M.NAME, '100', '200,300', '/backup/a b'])
+            self.assertEqual(ran.call_args[0][1][-2], M.NAME)
+            self.assertEqual(__import__('json').loads(ran.call_args[0][1][-1]), {'since': 100, 'untils': [200, 300], 'folders': ['/backup/a b'], 'refused': ['/backup/a b/c']})
 
     @staticmethod
     def scope(at, backed_up=5, present=5, **more):
@@ -1297,8 +1300,8 @@ class ServerShows(unittest.TestCase):
 
     def shown(self, ledger, answer=None, now=5000):
         asked, notes, problems = [], [], []
-        def ask(_cfg, since, untils, folders):
-            asked.append((since, untils, folders)); return answer
+        def ask(_cfg, since, untils, folders, refused):
+            asked.append((since, untils, folders) + ((refused,) if refused else ())); return answer
         with mock.patch.object(M, 'ask_server', ask):
             out = M.shown_by_server({}, ledger, now, notes, problems)
         return {kind: sorted(rows) for kind, rows in out.items()}, asked, notes, problems
@@ -1336,6 +1339,29 @@ class ServerShows(unittest.TestCase):
         self.assertEqual(self.shown(ledger, self.said(0, sent=0, _2000=[10, 5000]), now=19000)[0]['receipts'], ['a'])
         other = {'receipts': {'a': self.scope(2000)}}                                                                     # not that run's files: no bytes from it
         self.assertEqual(self.shown(other, self.said(9, indexed={'_2000': [7, 5000]}, _2000=[10, 1]))[0]['receipts'], ['a'])
+        refused = {'receipts': {'a': self.scope(2000)}}                                                                   # IDrive does not take one file, and the config accepts it
+        refused['receipts']['a']['success']['accepted_failures'] = [{'path': '/backup/D/2000/long', 'reason': 'file name too long'}]
+        self.assertEqual(self.shown(refused, self.said(9, indexed={'_2000': [10, 5000]}, _2000=[10, 4000]))[:2],
+                         ({'receipts': [], 'passes': []}, [(0, [2000], ['/backup/D/2000'], ['/backup/D/2000/long'])]))
+
+    def test_a_size_that_nobody_noted_proves_nothing(self):
+        """The index knows a run's files until the next one starts, which is minutes later: the pause between two questions
+        is not kept for a run that has just ended, and without a size its receipt does not count."""
+        end = M.SIZES_FROM + 100
+        ledger = {'server': {'seen': end - 1, 'ask_after': end + 900}, 'receipts': {'a': self.scope(end)}}
+        whole = {f'_{end}': [10, 5000]}
+        out, asked, notes, _problems = self.shown(ledger, {'fault': 'timed out'}, now=end + 5)
+        self.assertEqual((out['receipts'], len(asked)), ([], 1))
+        out, asked, notes, _problems = self.shown(ledger, self.said(9, indexed=whole, **{f'_{end}': [0, 0]}), now=end + 10)      # asked again at once
+        self.assertEqual((out['receipts'], len(asked), ledger['receipts']['a']['bytes']), ([], 1, 5000))
+        self.assertEqual(self.shown(ledger, now=end + 15)[1], [])                                                         # noted: now the pause holds
+        self.assertEqual(self.shown(ledger, self.said(0, sent=0, **{f'_{end}': [10, 5000]}), now=end + 2000)[0]['receipts'], ['a'])
+        late = {'receipts': {'a': self.scope(end)}}
+        for now in (end + 5, end + 5000):
+            out, asked, notes, _problems = self.shown(late, self.said(9, indexed={f'_{end}': [3, 7]}, **{f'_{end}': [10, 5000]}), now=now)
+            self.assertEqual((out['receipts'], len(asked)), ([], 1))
+            self.assertIn('was not noted while the index knew it, request it again', notes[0])
+        self.assertEqual(self.shown(late, now=end + 5005)[1], [])
 
     def test_what_the_server_does_not_have_is_a_problem_a_day_after_it_said_so(self):
         day = 24 * 3600

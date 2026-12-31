@@ -277,7 +277,9 @@ asks the server, read-only and with the client's own login:
   stood for a video of 448 MB of which the server had the name and 0 bytes, in a run of 513,033 files. One question
   of two seconds, exact for a folder of any size. This list can be hours behind: on 1 Jan 2027 it lacked 790,000
   files, while files asked for by path came back identical. The receipt waits, with a note, since originals may be
-  deleted on it.
+  deleted on it. The index knows a run's files until the next one starts, so it is asked at once after a run. A
+  receipt whose size was not noted then does not count, and the note says to request the scope again. Files that
+  IDrive refuses and `accept_failed` names are left out of both sides.
 
 Until then the scope stays in `cycle.json`, where the queue sees that it is done, and out of `status.json`: no
 receipt, no pass, nothing `held`. The server is asked again every 20 minutes. Read `status.json`, never

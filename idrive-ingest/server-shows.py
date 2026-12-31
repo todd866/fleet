@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Runs inside the backup VM after a run has ended: does IDrive's server hold what the client says it has sent?
 
-  python3 - CONTAINER SINCE UNTIL[,UNTIL ...] [FOLDER ...] < server-shows.py      prints one JSON line
+  python3 - CONTAINER '{"since": S, "untils": [U, ...], "folders": [F, ...], "refused": [P, ...]}' < server-shows.py
 
 The client writes SUCCESS in its log and "held" in its index as soon as the upload was taken, so both can say that all is
 well when it is not. The server itself is asked, in two ways:
@@ -12,9 +12,10 @@ well when it is not. The server itself is asked, in two ways:
                   448 MB of which the server has the name and 0 bytes.
   about FOLDERs   how many files it lists below each, and their bytes. Exact, one quick question for a folder of any size,
                   but the list can be hours behind: on 1 Jan 2027 it lacked 790,000 files that the server gave back when
-                  asked by path. Beside it what the client's index says of the folder, which it knows until the next scope starts.
+                  asked by path. Beside it what the client's index says of the folder, which it knows until the next scope starts;
+                  without the REFUSED, files that IDrive does not take and that are in the index all the same.
 
-Read-only: the client's own program asks with its own login, and neither is printed. The answer:
+Read-only: the client's own program asks with its own login, and neither is printed. The answer, one JSON line:
   windows     for each UNTIL:
       sent        files the logs list as sent in that time
       asked, shown, unanswered       of the sample; no answer is never read as "not there"
@@ -109,11 +110,19 @@ def listed(said):
     return [int(count[1]), int(size[1])] if count and size else [0, 0] if NONE.search(said) else None
 
 
-def indexed(db, folder):
-    """The files and bytes below a folder in the client's index. It writes names in quotes, folders with a slash at the end."""
+def indexed(db, folder, refused=()):
+    """The files and bytes below a folder in the client's index, without the refused files. The index writes names in quotes,
+    folders with a slash at the end."""
     below = os.fsencode(f"'{folder}/")
-    return list(db.execute('select count(*), coalesce(sum(f.FILE_SIZE), 0) from ibfolder d join ibfile f on f.DIRID = d.DIRID '
-                           'where d.NAME >= cast(? as text) and d.NAME < cast(? as text)', (below, below[:-1] + b'0')).fetchone())
+    files, size = db.execute('select count(*), coalesce(sum(f.FILE_SIZE), 0) from ibfolder d join ibfile f on f.DIRID = d.DIRID '
+                             'where d.NAME >= cast(? as text) and d.NAME < cast(? as text)', (below, below[:-1] + b'0')).fetchone()
+    for path in {os.fsencode(p) for p in refused if p.startswith(folder + '/')}:
+        place, name = path.rsplit(b'/', 1)
+        for quoted, bytes_ in db.execute('select f.NAME, f.FILE_SIZE from ibfolder d join ibfile f on f.DIRID = d.DIRID '
+                                         'where d.NAME = cast(? as text)', (b"'" + place + b"/'",)):
+            if bytes(quoted)[1:-1] == name:
+                files, size = files - 1, size - bytes_
+    return [files, size]
 
 
 def questions(counts, samples, chosen, folders, ask):
@@ -131,13 +140,15 @@ def questions(counts, samples, chosen, folders, ask):
     return {'windows': [window(count, sample) for count, sample in zip(counts, samples)], 'listed': dict(zip(folders, many))}
 
 
-def main(container, since, untils, *folders):
+def main(container, wanted):
+    wanted = json.loads(wanted)
+    since, untils, folders = wanted['since'], sorted(wanted['untils']), wanted['folders']
     base = subprocess.run(['docker', 'volume', 'inspect', 'idrive-config', '--format', '{{.Mountpoint}}'],
                           capture_output=True, text=True, check=True).stdout.strip()
     found = glob.glob(glob.escape(base) + '/user_profile/root/*@*/Backup/DefaultBackupSet')
     if len(found) != 1:
         raise ValueError(f'{len(found)} backup sets found')
-    since, untils, user = int(since), sorted(map(int, untils.split(','))), found[0].split('/')[-3]
+    user = found[0].split('/')[-3]
     logs = logs_since(found[0], 0)
     sent = pick(lambda: sent_files([log for log in logs if os.stat(log[1]).st_mtime >= since], since), untils, SAMPLE)
 
@@ -163,7 +174,8 @@ def main(container, since, untils, *folders):
     said = questions(*sent, folders, lambda path: client('--properties', f'--device-id=5c0b{device}4b5z',
                                                          os.fsencode(f'{user}@{server}::home') + path))
     db = sqlite3.connect(f'file:{found[0]}/cdp.ibenc_2.0?mode=ro', uri=True, timeout=60)
-    print(json.dumps(dict(said, indexed={folder: indexed(db, folder) for folder in folders})))
+    db.text_factory = bytes
+    print(json.dumps(dict(said, indexed={folder: indexed(db, folder, wanted['refused']) for folder in folders})))
 
 
 if __name__ == '__main__':

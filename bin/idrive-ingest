@@ -300,13 +300,13 @@ def compare_with_index(cfg, since):
     return {"fault": ((err or out).strip().splitlines() or [f"ended with {rc}"])[-1][:300]}
 
 
-def ask_server(cfg, since, untils, folders):
+def ask_server(cfg, since, untils, folders, refused):
     """What IDrive's own server says of the files the client sent up to each of these times, and how many files and bytes it
     lists in these folders (idrive-ingest/server-shows.py); or {'fault': why}."""
     script = pathlib.Path(__file__).resolve().parent.parent / "idrive-ingest/server-shows.py"
     with script.open("rb") as source:
         rc, out, err = run(cfg, ["limactl", "shell", "--workdir", "/", cfg["vm"], "--", "python3", "-B", "-", NAME,
-                                 str(int(since)), ",".join(str(int(t)) for t in untils), *folders], timeout=1800, stdin=source)
+                                 json.dumps({"since": since, "untils": untils, "folders": folders, "refused": refused})], timeout=1800, stdin=source)
     try:
         found = json.loads(out) if rc == 0 else None
     except ValueError:
@@ -317,6 +317,7 @@ def ask_server(cfg, since, untils, folders):
 
 
 ASK_AGAIN_S, SERVER_LATE_S = 1200, 24 * 3600
+SIZES_FROM = 1798752800     # 31 Dec 2026 21:33Z: runs that ended before this check was there have no size to compare with
 
 
 def shown_by_server(cfg, ledger, now, notes, problems):
@@ -326,7 +327,8 @@ def shown_by_server(cfg, ledger, now, notes, problems):
     Every scope: a sample of what was sent up to its end. `seen` is the time up to which the server has all it was asked for.
     A receipt, on which originals may be deleted: also at least as many files in the server's own list of its folders as
     the run says it holds, and as many bytes as the client's index had for them (asked for while the index still knows
-    exactly that run's files). That list can be hours behind, and the receipt waits for it.
+    exactly that run's files, so at once after the run). That list can be hours behind, and the receipt waits for it. A
+    receipt whose size was not noted proves nothing: its scope has to run again.
     A server that cannot be asked (a VM that runs in one window a day) says nothing: a note. One that lacks a file: a
     problem, a day after it first said so."""
     known = ledger.setdefault('server', {})
@@ -337,9 +339,12 @@ def shown_by_server(cfg, ledger, now, notes, problems):
     folders = lambda r: ['/backup/' + name for name in ((r.get('start') or {}).get('source_paths') or {})]
     unlisted = {name: r for name, r in receipts.items() if not r.get('listed')}
     late = [r for r in [*receipts.values(), *passes.values()] if at(r) > seen]
-    if (late or unlisted) and now >= int(known.get('ask_after') or 0):
+    no_size = lambda r: at(r) >= SIZES_FROM and 'bytes' not in r
+    fresh = any(no_size(r) and not r.get('asked') for r in unlisted.values())
+    if fresh or (late or unlisted) and now >= int(known.get('ask_after') or 0):
         untils = sorted({at(r) for r in late}) or [seen]
-        found = ask_server(cfg, seen, untils, sorted({f for r in unlisted.values() for f in folders(r)}))
+        found = ask_server(cfg, seen, untils, sorted({f for r in unlisted.values() for f in folders(r)}),
+                           sorted({f['path'] for r in unlisted.values() for f in (r.get('success') or {}).get('accepted_failures') or []}))
         known['said'] = {'fault': found['fault']} if found.get('fault') else {}
         for until, w in zip(untils, found.get('windows') or []):
             if w['asked'] != w['shown'] or not w['asked'] and (w['sent'] or any(of(r, 'backed_up') for r in late if at(r) == until)):
@@ -350,10 +355,11 @@ def shown_by_server(cfg, ledger, now, notes, problems):
             known['lists'] = {}
             for name, r in list(unlisted.items()):
                 there, index = ([found[of_whom].get(f) for f in folders(r)] for of_whom in ('listed', 'indexed'))
-                if 'bytes' not in r and None not in index and sum(files for files, _bytes in index) == of(r, 'present', 'backed_up', 'failed'):
+                if 'bytes' not in r and None not in index and sum(files for files, _bytes in index) == of(r, 'present', 'backed_up'):
                     r['bytes'] = sum(size for _files, size in index)
+                r['asked'] = True
                 known['lists'][name] = there = [sum(n) for n in zip(*there)] if there and None not in there else None
-                if there and there[0] >= of(r, 'present', 'backed_up') > 0 and there[1] >= r.get('bytes', 0):
+                if there and there[0] >= of(r, 'present', 'backed_up') > 0 and not no_size(r) and there[1] >= r.get('bytes', 0):
                     r['listed'] = there[0]
                     del unlisted[name], known['lists'][name]
         known['ask_after'] = now + ASK_AGAIN_S
@@ -373,7 +379,8 @@ def shown_by_server(cfg, ledger, now, notes, problems):
         name, r = next(iter(waiting.items()))
         there = (known.get('lists') or {}).get(name)
         notes.append(f"{len(waiting)} receipt{'s' * (len(waiting) > 1)} wait until IDrive's server lists all their files: {(folders(r) or [name])[0][len('/backup/'):]} "
-                     + (f"{there[0]:,} of {of(r, 'present', 'backed_up'):,}" + (f", {there[1]:,} of {r['bytes']:,} bytes" if r.get('bytes') else '') if there else 'no answer'))
+                     + (f"{there[0]:,} of {of(r, 'present', 'backed_up'):,}" + (f", {there[1]:,} of {r['bytes']:,} bytes" if r.get('bytes') else '') if there else 'no answer')
+                     + ('; its size was not noted while the index knew it, request it again' if no_size(r) and r.get('asked') else ''))
     return {'receipts': {name: r for name, r in receipts.items() if at(r) <= seen and name not in unlisted},
             'passes': {name: r for name, r in passes.items() if at(r) <= seen}}
 
