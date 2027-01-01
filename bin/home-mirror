@@ -29,6 +29,9 @@ makes the cloud download it. Deleted or changed files are moved to `<dest>-versi
 the hub, not lost. On the hub the copy runs under `disk-slot`, so it never shares a disk with
 another heavy job. State: ~/.local/state/home-mirror/.
 
+Before a copy, at most once a day, the links of this home go on a list (bin/links-ledger, where it is installed): this copy
+keeps them, the cloud backups of the hub do not.
+
 Two passes, each with its own space check and its own record in status.json. The personal pass
 goes first: the `class = "personal-unique"` data sets in ~/.config/fleet/placement.toml whose
 paths exist under this home, one data set at a time in the file's order (a data set's optional
@@ -1262,6 +1265,27 @@ def hub_trigger(host, run=subprocess.run, out=sys.stdout):
     return done.returncode
 
 
+def list_links(cfg, run=subprocess.run, now=None):
+    """Once a day this Mac's links go on a list that the hub keeps too: this copy has its links, the clouds the hub sends it
+    to do not (bin/links-ledger). A list that fails is tried again by the next run and never stops the copy."""
+    tool, stamp = pathlib.Path(__file__).resolve().with_name("links-ledger"), STATE / "links-listed"
+    try:
+        fresh = (now or time.time()) - stamp.stat().st_mtime < 20 * 3600
+    except FileNotFoundError:
+        fresh = False
+    if fresh or not tool.exists() or not on_ac() or not may_run(cfg):
+        return
+    to_hub = [] if cfg["hub"] == "localhost" else ["--hub", cfg["hub"]]
+    try:
+        done = run([str(tool), "write", *to_hub], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=1800)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        print(f"home-mirror: the links were not listed: {exc}", file=sys.stderr)
+        return
+    print(f"home-mirror: {done.stdout.strip()}", file=sys.stderr)
+    if done.returncode == 0:
+        stamp.touch()
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(prog="home-mirror", description=__doc__.splitlines()[0])
     sub = parser.add_subparsers(dest="cmd", required=True)
@@ -1294,6 +1318,8 @@ def main(argv=None):
     except BlockingIOError:
         print("home-mirror: another pass is running")
         return 0
+    if not args.dry_run:
+        list_links(cfg)
     status = run_once(cfg, force=args.force, dry=args.dry_run, full=not args.personal)
     if not args.dry_run:
         write_status(status)
