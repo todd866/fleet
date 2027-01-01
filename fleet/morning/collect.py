@@ -38,7 +38,6 @@ def collect(config, *, here, now, state=None, run=None, home=None, gather=None, 
     merged = merge_snapshots(read_snapshots(folder), live)
     merged["placement"] = _placement(home, merged.get("hosts") or {}, here)
     merged["cloud"] = _cloud(home, merged.get("hosts") or {}, here)
-    merged["coverage"] = _coverage(home, {})
     merged["capacity"] = _capacity(home, config, now, run)
     colab = _colab(merged.get("hosts") or {}, home, config, now, run)
     if colab is not None:
@@ -1233,16 +1232,6 @@ def _upstream(home):
         return statuses(home) or None
     except Exception:  # a bad upstream.toml is not a reason to lose the digest
         return [{"name": "config", "state": {"error": "upstream.toml unreadable", "new": []}}]
-
-
-def _coverage(home, probed):
-    local = _read_json(site.drives_project(home) / "coverage.json")
-    if isinstance(local, dict):
-        return local
-    for raw in probed.values():
-        if isinstance(raw.get("coverage"), dict):
-            return raw["coverage"]
-    return None
 
 
 def _disks_from_summary(summary):

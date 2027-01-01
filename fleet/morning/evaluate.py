@@ -69,7 +69,6 @@ def evaluate(snapshot, config, now):
                  for h in (snapshot.get("hosts") or {}).values() if isinstance(h, dict))
     rows.extend(_placement(snapshot.get("placement"), rows, now, copies_mapped=mapped))
     rows.extend(_cloud(snapshot.get("cloud"), now))
-    rows.extend(_coverage(snapshot.get("coverage"), now))
     rows.extend(_agentkit(snapshot.get("agentkit")))
     rows.extend(_security_evidence(snapshot.get("security_evidence"), now))
     rows.extend(_security_review(snapshot.get("security_review"), now))
@@ -1506,19 +1505,6 @@ def _gap_labels(viols):
         if specific and host and host not in hosts:
             hosts.append(host)
     return ", ".join(f"{label} on {','.join(hosts)}" if hosts else label for label, hosts in labels.items())
-
-
-def _coverage(coverage, now):
-    if not coverage:
-        return []
-    generated = coverage.get("generated_epoch") or coverage.get("generated") or 0
-    try:
-        generated = int(generated)
-    except (TypeError, ValueError):
-        generated = 0
-    if generated and now - generated <= 24 * 3600:
-        return [_row("coverage:evidence", "pass", "place", "coverage", "fresh", _hours((now - generated) / 3600), "coverage.json is under a day old")]
-    return [_row("coverage:evidence", "warn", "place", "coverage", "stale", "over 24 h", "coverage.json missing or older than a day")]
 
 
 def _security_evidence(doc, now):

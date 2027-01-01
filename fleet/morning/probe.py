@@ -95,7 +95,6 @@ def _gather():
         "unclaimed": _json(HOME / ".local/state/placement/unclaimed.json"),
         "cloud": _json(HOME / ".local/state/placement/cloud.json"),
         "gdrive_backup": _gdrive_backup(),
-        "coverage": _json(_drives_project() / "coverage.json"),
         "idrive_epoch": idrive.get("last_epoch"),
         "idrive": idrive,
         # The IDrive Linux client's daily backup, where this Mac hosts it (idrive-ingest-tick).
