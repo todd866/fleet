@@ -1946,12 +1946,23 @@ def copy_ledger(cfg):
 FOLLOW_EVERY_S, CHECK_EVERY_S = 30, 1800
 
 
+def version():
+    """Which copy of this program is on the disk."""
+    file = os.stat(os.path.realpath(__file__))
+    return file.st_ino, file.st_mtime_ns
+
+
+STARTED_AS = version()
+
+
 def follow(cfg, status, until):
     """Stay with the run that is going. True when a new check is due here: the run ended with a result to judge, or half
     an hour has passed (a stalled run and the speed of the line are looked at by a check). False when this job is over.
     One check starts one run, and most requests are over in a minute or two, so with a check every half hour the client
     did nothing for most of an evening (31 Dec 2026: 20 short scopes ahead of a home that had no copy yet). launchd
     counts the half hour from the END of the job, so staying for less than a run takes only moves the next check.
+    An update of this program also ends it, so that launchd starts the new one: on 2 Jan 2027 a job that had begun before
+    an update kept to the old rules, and could have for hours.
     Without a run, or with a problem to show, the job ends as before and the problem stays in the status. Nor is the
     general run followed: a request interrupts it, and somebody may start a check for one."""
     if not status.get('running') or status.get('problems') or (status.get('cycle') or {}).get('phase') == 'bulk':
@@ -1962,6 +1973,11 @@ def follow(cfg, status, until):
     due = time.time() + CHECK_EVERY_S
     while time.time() + FOLLOW_EVERY_S < until:
         time.sleep(FOLLOW_EVERY_S)
+        try:
+            if version() != STARTED_AS:
+                return False
+        except OSError:                  # being replaced at this moment
+            continue
         try:
             # The client writes its result after the process has gone; judged without it, the run would have no receipt.
             if backup_age(cfg) is not None:

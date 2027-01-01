@@ -913,6 +913,11 @@ class FollowRuns(unittest.TestCase):
         checks, _s = self.play([20, None], [600], [self.status(), self.status(running=False, last=600)], follow_runs_h=4)
         self.assertEqual(checks, 2)
 
+    def test_an_update_of_the_program_ends_the_job(self):
+        with mock.patch.object(M, 'version', side_effect=[M.STARTED_AS, OSError(), M.STARTED_AS, (1, 2)]):
+            self.assertEqual(self.play([20], [500], [self.status()] * 9, follow_runs_h=4), (1, 4 * M.FOLLOW_EVERY_S))
+        self.assertEqual(M.version(), M.STARTED_AS)
+
     def test_it_waits_until_the_client_has_written_the_result(self):
         """The process is gone some seconds before its log is there; the older run's log must not stand in for it."""
         checks, seconds = self.play([None], [500, None, 600], [self.status(), self.status(running=False)], follow_runs_h=4)
