@@ -94,7 +94,7 @@ verified; never copy session cookies into a cron job. Failed/offline/login-requi
 captures must keep the previous captured_at unchanged.
 
 The configured publisher also syncs daily aggregates and a consistent SQLite backup
-`history.snapshot.sqlite3` via the existing mac-sync share when the database changes.
+`history.snapshot.sqlite3` via the existing mac-sync share, the backup once a day when the database has changed.
 Never sync/open that backup as the active writable ledger; restore to private state first.
 This protects retained request IDs across laptop loss without syncing a live SQLite file.
 

@@ -41,6 +41,36 @@ def test_digest_freshness_uses_capture_not_regeneration(tmp_path):
     assert (tmp_path/'.local/state/mac-sync/fleet-ai-usage/summary.json').exists()
 
 
+def test_shared_history_is_copied_once_a_day(tmp_path):
+    import os,sqlite3,time
+    (tmp_path/'.local/state/mac-sync').mkdir(parents=True)
+    (tmp_path/'.config/fleet').mkdir(parents=True)
+    (tmp_path/'.config/fleet/ai-usage.json').write_text('{"publish_shared":true}')
+    copy=tmp_path/'.local/state/mac-sync/fleet-ai-usage/history.snapshot.sqlite3'
+    def days():
+        db=sqlite3.connect(copy)
+        try: return db.execute('select count(*) from daily').fetchone()[0]
+        finally: db.close()
+    def add(day,captured):
+        d=doc(captured=captured);d['daily'][0]['date']=day;ingest(tmp_path,d)
+    ingest(tmp_path,doc())
+    assert days() == 1                                  # the first one at once
+    add('2026-11-16',1794900100)
+    assert days() == 1                                  # an hour later the history has grown, the copy waits
+    assert len(json.loads((copy.parent/'daily.json').read_text())['daily']) == 2
+    old=time.time()-24*3600
+    os.utime(copy,(old,old));refresh(tmp_path)
+    assert days() == 2
+    os.utime(copy,(old,old));refresh(tmp_path)
+    assert copy.stat().st_mtime == pytest.approx(old)   # nothing new: not copied again
+    add('2026-11-13',1794900200)
+    assert days() == 3
+    ahead=time.time()+9e6                               # a clock that was wrong once does not stop it for good
+    os.utime(copy,(ahead,ahead));add('2026-11-12',1794900300)
+    assert days() == 4
+    assert [p.name for p in copy.parent.iterdir() if p.name.startswith('history.')] == [copy.name]
+
+
 def test_partial_export_does_not_erase_history(tmp_path):
     ingest(tmp_path,doc())
     d=doc(captured=1794900100);d['daily'][0]['date']='2026-11-16';ingest(tmp_path,d)

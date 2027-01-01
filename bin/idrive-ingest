@@ -1581,11 +1581,14 @@ def choose_scope(cfg, ledger, now, stuck=frozenset()):
         exact = {expand(b['paths'][0]).rstrip('/') for b in batches if len(b['paths']) == 1}
         # Oldest verification first, except that `request_order` (path prefixes) goes ahead of it:
         # a folder with no other copy (19 Nov 2026: a laptop's only backup) before ones still held elsewhere.
+        # One whose run ended without a receipt is tried again after those that have not had their turn: 136,000 files
+        # on a slow disk took some 20 hours a run, and three runs in a row would have held the rest for days (1 Jan 2027).
         order = [expand(p).rstrip('/') for p in cfg.get('request_order', [])]
         def rank(item):
             path, stamp = item
             hits = [i for i, p in enumerate(order) if path == p or path.startswith(p + '/')]
-            return (hits[0] if hits else len(order), int(stamp))
+            failed = len((ledger.get('attempts') or {}).get(scope_name(path)) or [])
+            return (hits[0] if hits else len(order), failed, int(stamp))
         asked = [(path, stamp) for path, stamp in sorted(cfg.get('_priority_requests', {}).items(), key=rank)
                  if path not in exact and any(path == root or path.startswith(root + '/') for root in roots)]
     def last_start(name, record):
@@ -1788,8 +1791,8 @@ def cycle(cfg, dry=False):
         most = '; '.join(f'{n} in {folder}' for folder, n in compared.get('older_folders', [])[:3])
         notes.append(f"{phase}: IDrive does not hold {missed} files that were there before its run" + (f' (most: {most})' if most else ''))
     # A priority run that ended without a receipt (failed, cancelled, or files IDrive would not take)
-    # is retried, not skipped: its scope stays first in the order. After GIVE_UP_AFTER such runs it is
-    # set aside for a day with a problem that names what failed, so it cannot block the queue.
+    # is retried, not skipped: a batch at its place, a requested folder behind those not tried yet. After
+    # GIVE_UP_AFTER such runs it is set aside for a day with a problem that names what failed, so it cannot block the queue.
     # A stalled run leaves no log but counts too: the drive may answer again while one file on it does not. One that
     # never got past `df` opened no file, so it says nothing about the scope: only its drive waits.
     attempts = ledger.setdefault('attempts', {})

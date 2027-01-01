@@ -468,6 +468,20 @@ class RequestOrder(unittest.TestCase):
         _name, scoped = M.cycle_choice(c, {'receipts': {}}, 1000)
         self.assertEqual(scoped['sources'][0]['path'], str(self.ROOT / 'lap2-backup/IGT'))
 
+    def test_a_folder_whose_run_failed_goes_behind_those_not_tried_yet(self):
+        def scope(name):
+            return 'verified-offload-' + M.hashlib.sha256(str(self.ROOT / name).encode()).hexdigest()[:16]
+        c = self.base(); c['_priority_requests'] = self.requests()
+        ledger = {'receipts': {}, 'attempts': {scope('laptop-backup'): [300]}}
+        order = []
+        for at in range(1000, 1006):        # every run ends without a receipt: each has its turn before any has a second
+            name, scoped = M.cycle_choice(c, ledger, at)
+            order.append(scoped['sources'][0]['path'].split('/vault/')[1])
+            ledger['attempts'].setdefault(name, []).append(at)
+        self.assertEqual(order, ['hub-data', 'lap2-backup/IGT', 'laptop-backup', 'hub-data', 'lap2-backup/IGT', 'laptop-backup'])
+        c['request_order'] = [str(self.ROOT / 'laptop-backup')]     # asked for by name: first, failed or not
+        self.assertEqual(M.cycle_choice(c, ledger, 2000)[0], scope('laptop-backup'))
+
     def test_scope_set_aside_lets_the_next_one_run_until_requested_again(self):
         c = self.base(request_order=[str(self.ROOT / 'lap2-backup')]); c['_priority_requests'] = self.requests()
         lap2_id = 'verified-offload-' + M.hashlib.sha256(str(self.ROOT / 'lap2-backup/IGT').encode()).hexdigest()[:16]
@@ -856,8 +870,12 @@ class FollowRuns(unittest.TestCase):
         """main(['tick']) on a clock of its own. `ages`: what backup_age answers in turn (the last answer repeats);
         `results`: the newest entry of the client's list at each look; `statuses`: what each check returns. -> (checks,
         seconds)."""
-        import contextlib, io, json, tempfile
+        import contextlib, io, json, tempfile, time, types
         clock = [1000.0]
+        # The tool's own clock only: with Python's `sleep` replaced, a wait inside subprocess moved this clock too, and
+        # on a busy Mac the checks seemed to take seconds longer (1 Jan 2027).
+        own = types.SimpleNamespace(**{**vars(time), 'time': lambda: clock[0],
+                                       'sleep': lambda s: clock.__setitem__(0, clock[0] + s)})
         def turn(values):
             values = list(values)
             def answer(*_a, **_k):
@@ -874,8 +892,7 @@ class FollowRuns(unittest.TestCase):
                                      runs=turn([[e if isinstance(e, dict) else {'epoch': e, 'status': 'Success'}] if e else None
                                                 for e in results])), \
                     mock.patch.object(M, 'cycle', side_effect=list(statuses)) as checks, \
-                    mock.patch.object(M.time, 'time', side_effect=lambda: clock[0]), \
-                    mock.patch.object(M.time, 'sleep', side_effect=lambda s: clock.__setitem__(0, clock[0] + s)), \
+                    mock.patch.object(M, 'time', own), \
                     contextlib.redirect_stdout(io.StringIO()):
                 M.main(['tick'])
         return checks.call_count, clock[0] - 1000
@@ -2112,7 +2129,10 @@ class TickSecurity(unittest.TestCase):
                 with mock.patch.object(M.subprocess, "run", side_effect=lambda *a, **k: fakes.pop(0)(*a, **k)) as docker:
                     why = M.save_login({})
                 self.assertEqual((docker.call_count, why[-len(says):] if says else why), (tries, says))
-                self.assertEqual(path.read_bytes(), good)
+                if not says:        # made anew: the same content, under the second it was made in
+                    self.assertEqual(gzip.decompress(path.read_bytes()), archive)
+                    good = path.read_bytes()
+                self.assertEqual(path.read_bytes(), good)       # a failed one leaves the last good copy as it was
                 self.assertEqual([p.name for p in Path(tmp).iterdir()], ["login-backup.tar"])
             for rc, out in [(1, archive), (0, b""), (0, b"invalid"), (0, bytes(10240)),
                             (0, archive[:8192]), (0, archive[:512 + len(data)])]:

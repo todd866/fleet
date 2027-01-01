@@ -15,6 +15,9 @@ SOURCES = {'codex-account': ('Codex', 'account'), 'cursor-account': ('Cursor', '
            'custom-local': ('Other models', 'local'), 'codex-local': ('Codex', 'local')}
 
 
+SNAPSHOT_EVERY_S = 24 * 3600 - 1800     # the shared copy of the history: once a day, whichever hourly run comes first
+
+
 def state_dir(home):
     return Path(home) / '.local/state/fleet/ai-usage'
 
@@ -137,13 +140,15 @@ def refresh(home, now=None):
         folder=shared / 'fleet-ai-usage'
         atomic(folder / 'summary.json', summary)
         atomic(folder / 'daily.json', {'schema':1,'daily':daily})
-        # Sync a consistent backup, never the live SQLite database.
+        # Sync a consistent backup, never the live SQLite database. Nothing reads it, it is there for a lost laptop, and
+        # every Mac that receives it keeps the last 20: made each hour, it was 1.3 GB a day on each of them, and again in
+        # every backup of their homes (1 Jan 2027).
         database=state_dir(home)/'history.sqlite3'
         backup=folder/'history.snapshot.sqlite3'
         stamp=state_dir(home)/'backup-mtime'
         previous=stamp.read_text() if stamp.exists() else ''
         current=str(database.stat().st_mtime_ns)
-        if not backup.exists() or previous!=current:
+        if not backup.exists() or previous!=current and not 0<=time.time()-backup.stat().st_mtime<SNAPSHOT_EVERY_S:
             with tempfile.NamedTemporaryFile(dir=folder,prefix='history.',delete=False) as handle:
                 temp=Path(handle.name)
             try:

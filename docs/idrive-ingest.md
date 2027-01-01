@@ -314,7 +314,8 @@ the one whose last run began longest ago goes first, whether or not that run cou
 
 Verified requests run oldest first. `request_order` (a list of host path prefixes) puts matching
 requests ahead of that, for example a folder that is the only copy of a machine before folders still
-held elsewhere. A priority run that ends without a receipt keeps its place and is retried; after three
+held elsewhere. A priority run that ends without a receipt is retried: a configured batch or a folder
+in `request_order` at its place, any other requested folder after those not tried yet. After three
 such runs the scope is set aside for 24 hours with a problem naming the failed files, so it cannot
 block the queue. A new verification request brings it back at once.
 
