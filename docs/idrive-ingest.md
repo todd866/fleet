@@ -300,6 +300,10 @@ asks the server, read-only and with the client's own login:
   deleted on it. The index knows a run's files until the next one starts, so it is asked at once after a run. A
   receipt whose size was not noted then does not count, and the note says to request the scope again. Files that
   IDrive refuses and `accept_failed` names are left out of both sides.
+- instead of that list, for a folder of up to 1,000 files without masks: each file on the drive now, by its path. All
+  must be there with the same size and time, and the folder must still have the run's files and bytes. On 2 Jan 2027
+  the list was 25 hours behind. A folder that fails this is asked for this way again after six hours, and the list
+  counts as before.
 
 Until then the scope stays in `cycle.json`, where the queue sees that it is done, and out of `status.json`: no
 receipt, no pass, nothing `held`. The server is asked again every 20 minutes. Read `status.json`, never

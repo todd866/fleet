@@ -26,7 +26,7 @@ def load():
 
 M = load()
 # No test asks this Mac's own VM. A cycle under test sees a server that shows everything; ServerShows tests the rest.
-ASK_SERVER, M.ask_server = M.ask_server, lambda cfg, since, untils, folders, refused, places: {
+ASK_SERVER, M.ask_server = M.ask_server, lambda cfg, since, untils, folders, refused, places, each: {
     "windows": [{"sent": 1, "asked": 1, "shown": 1}] * len(untils), "listed": {f: [1 << 40, 1 << 50] for f in folders}, "indexed": {}}
 
 
@@ -1332,6 +1332,48 @@ class ServerShows(unittest.TestCase):
             M.shown_by_server(cfg(), ledger, 5000, [], [])
         self.assertEqual(asked.call_args[0][5], {'/backup/D/srv/a': '/srv/a'})
 
+    def test_a_small_folder_is_whole_when_the_server_has_each_of_its_files(self):
+        import os, tempfile
+        with tempfile.TemporaryDirectory() as tmp:
+            when = 1795936421.3; sizes = {'a/é.txt': 5, 'b [1].mp4': 7, 'c': 0}
+            for name, size in sizes.items():
+                path = Path(tmp) / name; path.parent.mkdir(exist_ok=True); path.write_bytes(b'x' * size); os.utime(path, (when, when))
+            (Path(tmp) / 'link').symlink_to('c')
+            there = {f'/backup/D/{name}'.encode(): [self.FILE.format('2026/12/31 17:03:55', size)] * 9 for name, size in sizes.items()}
+            ask = lambda path: there[path].pop(0)
+            self.assertEqual(self.S.whole('/backup/D', tmp + '/', 3, None, ask), [3, 12])
+            video = '/backup/D/b [1].mp4'.encode()
+            there[video] = [''] + there[video]                                                    # one question without an answer
+            self.assertEqual(self.S.whole('/backup/D', tmp, 3, 12, ask), [3, 12])
+            for wrong in ('', self.NONE, self.FILE.format('2026/12/31 17:03:55', 0), self.FILE.format('2026/12/31 17:03:55', 7).replace(':41', ':42')):
+                there[video] = [wrong] * 9
+                self.assertIsNone(self.S.whole('/backup/D', tmp, 3, 12, ask))
+            self.assertIsNone(self.S.whole('/backup/D', tmp + '/gone', 3, 12, ask))
+            for count, size in ((2, 12), (4, None), (3, 11)):                                     # no longer what the run had: no question at all
+                self.assertIsNone(self.S.whole('/backup/D', tmp, count, size, None))
+
+    def test_a_small_receipt_the_list_keeps_waiting_is_asked_for_file_by_file(self):
+        def scope(at, files=10, masks=(), **more):
+            r = self.scope(at, 0, files, asked=True, bytes=100, **more)
+            r['start'] = {'source_paths': {f'D/{at}': {'path': f'/srv/{at}', 'masks': list(masks)}}}
+            return r
+        ledger = {'server': {'seen': 2500}, 'receipts': {
+            'small': scope(2000), 'grown': scope(2001), 'masked': scope(2002, masks=['x']), 'large': scope(2003, M.BY_NAME + 1), 'next': scope(2004, M.BY_NAME - 25),
+            'refused': scope(2005), 'unseen': scope(2600), 'short': scope(2007), 'no size': scope(2008)}}
+        del ledger['receipts']['no size']['bytes']
+        ledger['receipts']['refused']['success']['accepted_failures'] = [{'path': '/backup/D/2005/long', 'reason': 'too long'}]
+        answer = dict(self.said(9), whole={'/backup/D/2000': [10, 100], '/backup/D/2001': None, '/backup/D/2007': [10, 99]})
+        with mock.patch.object(M, 'ask_server', return_value=answer) as asked, mock.patch.object(M, 'SIZES_FROM', 2008):
+            out = M.shown_by_server(cfg(), ledger, 90000, [], [])
+            self.assertEqual(asked.call_args[0][6], {f'/backup/D/{n}': [f'/srv/{n}', 10, 100] for n in (2000, 2001, 2007)})   # no room for 'next'
+            self.assertEqual((sorted(out['receipts']), ledger['receipts']['small']['listed']), (['small'], 10))
+            M.shown_by_server(cfg(), ledger, 90000 + 2 * M.ASK_AGAIN_S, [], [])
+            self.assertEqual(sorted(asked.call_args[0][6]), ['/backup/D/2004', '/backup/D/2600'])     # the others rest; 'unseen' was seen just now
+            asked.return_value = {'fault': 'timeout'}
+            M.shown_by_server(cfg(), ledger, 90000 + M.BY_NAME_AGAIN_S, [], [])
+            self.assertEqual(sorted(asked.call_args[0][6]), ['/backup/D/2001', '/backup/D/2007'])
+            self.assertEqual(len(ledger['receipts']), 9)
+
     def test_what_the_index_says_of_a_folder(self):
         import sqlite3
         db = sqlite3.connect(':memory:'); db.text_factory = bytes
@@ -1359,11 +1401,11 @@ class ServerShows(unittest.TestCase):
         for done, want in (((0, good, ''), {'listed': {}}), ((1, '', 'Traceback\nValueError: 0 answers for this device'), {'fault': 'ValueError: 0 answers for this device'}),
                            ((0, 'x', ''), {'fault': 'x'}), ((0, '{"windows": [{}], "listed": {}}', ''), {'fault': '{"windows": [{}], "listed": {}}'}), ((255, '', ''), {'fault': 'ended with 255'})):
             with mock.patch.object(M, 'run', return_value=done) as ran:
-                found = ASK_SERVER(cfg(), 100, [200, 300], ['/backup/a b'], ['/backup/a b/c'], {'/backup/a b': '/srv/a b'})
+                found = ASK_SERVER(cfg(), 100, [200, 300], ['/backup/a b'], ['/backup/a b/c'], {'/backup/a b': '/srv/a b'}, {'/backup/c': ['/srv/c', 5, 50]})
             self.assertEqual({k: found.get(k) for k in want}, want)
             self.assertEqual(ran.call_args[0][1][-2], M.NAME)
             self.assertEqual(__import__('json').loads(ran.call_args[0][1][-1]), {'since': 100, 'untils': [200, 300], 'folders': ['/backup/a b'], 'refused': ['/backup/a b/c'],
-                                                                                 'places': {'/backup/a b': '/srv/a b'}})
+                                                                                 'places': {'/backup/a b': '/srv/a b'}, 'each': {'/backup/c': ['/srv/c', 5, 50]}})
 
     @staticmethod
     def scope(at, backed_up=5, present=5, **more):
@@ -1371,7 +1413,7 @@ class ServerShows(unittest.TestCase):
 
     def shown(self, ledger, answer=None, now=5000):
         asked, notes, problems = [], [], []
-        def ask(_cfg, since, untils, folders, refused, _places):
+        def ask(_cfg, since, untils, folders, refused, _places, _each):
             asked.append((since, untils, folders) + ((refused,) if refused else ())); return answer
         with mock.patch.object(M, 'ask_server', ask):
             out = M.shown_by_server({}, ledger, now, notes, problems)

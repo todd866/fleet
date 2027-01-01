@@ -2,10 +2,11 @@
 """Runs inside the backup VM after a run has ended: does IDrive's server hold what the client says it has sent?
 
   python3 - CONTAINER '{"since": S, "untils": [U, ...], "folders": [F, ...], "refused": [P, ...],
-                                "places": {"/backup/NAME": "/its/folder/here", ...}}' < server-shows.py
+                                "places": {"/backup/NAME": "/its/folder/here", ...},
+                                "each": {"/backup/NAME": ["/its/folder/here", FILES, BYTES or null], ...}}' < server-shows.py
 
 The client writes SUCCESS in its log and "held" in its index as soon as the upload was taken, so both can say that all is
-well when it is not. The server itself is asked, in two ways:
+well when it is not. The server itself is asked, in three ways:
   about files     of those the logs list as sent after SINCE and up to UNTIL, a few spread evenly over them, the last among
                   them, and the largest; the same between each UNTIL and the next, so that a small run has its own. The server says the size of the file it stores and when it first stored it, or that it has none. The
                   size must be that in the log, and a file sent as new must have come during that run, or be the file that is
@@ -16,6 +17,9 @@ well when it is not. The server itself is asked, in two ways:
                   but the list can be hours behind: on 1 Jan 2027 it lacked 790,000 files that the server gave back when
                   asked by path. Beside it what the client's index says of the folder, which it knows until the next scope starts;
                   without the REFUSED, files that IDrive does not take and that are in the index all the same.
+  about EACH      file of a small folder, by its path: does the server have all that is there now, to the byte and the second?
+                  For a folder that the list has not reached; on 2 Jan 2027 it was 25 hours behind. Not asked when the
+                  folder no longer has the FILES and BYTES of the run.
 
 Read-only: the client's own program asks with its own login, and neither is printed. The answer, one JSON line:
   windows     for each UNTIL:
@@ -23,7 +27,9 @@ Read-only: the client's own program asks with its own login, and neither is prin
       asked, shown, unanswered       of the sample; no answer is never read as "not there"
       absent      up to 5 files that the server does not have as they were sent
   listed      {FOLDER: [files, bytes]}, None without an answer
-  indexed     {FOLDER: [files, bytes]}"""
+  indexed     {FOLDER: [files, bytes]}
+  whole       {FOLDER of EACH: [files, bytes]}, None when it changed since or the server lacks a file, has another version
+              of it or did not answer"""
 import bisect
 import calendar
 import concurrent.futures
@@ -33,12 +39,14 @@ import json
 import os
 import re
 import sqlite3
+import stat
 import subprocess
 import sys
 import time
 
 SAMPLE = 12             # of each kind
 AT_ONCE = 3             # questions at a time: the server answers slowly while a run starts
+EACH_AT_ONCE = 8        # of a small folder's files
 ANSWER_S = 60
 CLIENT = '/opt/IDriveForLinux/idriveIt'
 SLACK_S = 120           # the client names a log some seconds after the start, and its clock is not the server's
@@ -95,17 +103,22 @@ def pick(files, untils, many):
     return counts[:-1], samples[:-1], chosen
 
 
-def same_here(said, path, places):
-    """Is what the server has the file that is on its drive now, to the byte and the second? A video of which the server
-    had the name and 0 bytes was sent again on 1 Jan 2027; it came whole and kept the date of the first try."""
+def same(said, here):
+    """Does the server have this file, to the byte and the second?"""
     size, changed = re.search(r'<item size="(\d+) bytes"', said), re.search(r'<item mod_time="([^"]+)"', said)
+    return bool(size and changed) and (here.st_size, int(here.st_mtime)) == (
+        int(size[1]), calendar.timegm(time.strptime(changed[1], '%Y/%m/%d %H:%M:%S')))
+
+
+def same_here(said, path, places):
+    """Is what the server has the file that is on its drive now? A video of which the server had the name and 0 bytes was
+    sent again on 1 Jan 2027; it came whole and kept the date of the first try."""
     for name, folder in places.items():
-        if changed and path.startswith(os.fsencode(name) + b'/'):
+        if path.startswith(os.fsencode(name) + b'/'):
             try:
-                here = os.stat(os.fsencode(folder) + path[len(os.fsencode(name)):])
+                return same(said, os.stat(os.fsencode(folder) + path[len(os.fsencode(name)):]))
             except OSError:
                 return False
-            return (here.st_size, int(here.st_mtime)) == (int(size[1]), calendar.timegm(time.strptime(changed[1], '%Y/%m/%d %H:%M:%S')))
     return False
 
 
@@ -119,6 +132,31 @@ def stored(said, how, path=b'', places={}):
     return (abs(int(size[1]) / UNITS[unit] - float(number)) < 0.0051                     # the log writes two decimals
             and (began is None or calendar.timegm(time.strptime(first[1], '%Y/%m/%d %H:%M:%S')) >= began - SLACK_S
                  or same_here(said, path, places)))
+
+
+def whole(folder, here, count, size, ask):
+    """The files and bytes in a folder on its drive, when they are as many as the run had and the server has every one of them
+    as it is there; else None. Stricter than the list, which may count files of an earlier run."""
+    root, files = os.fsencode(here.rstrip('/')), {}
+    def unreadable(err):
+        raise err
+    try:
+        for where, _folders, names in os.walk(root, onerror=unreadable):
+            for path in (os.path.join(where, name) for name in names):
+                file = os.lstat(path)
+                if stat.S_ISREG(file.st_mode):
+                    files[os.fsencode(folder) + path[len(root):]] = file
+    except OSError:
+        return None
+    found = [len(files), sum(file.st_size for file in files.values())]
+    if found != [count, found[1] if size is None else size]:
+        return None
+    pool = concurrent.futures.ThreadPoolExecutor(EACH_AT_ONCE)
+    try:
+        there = pool.map(lambda path: any(same(ask(path), files[path]) for _try in range(2)), files)
+        return found if all(there) else None
+    finally:
+        pool.shutdown(cancel_futures=True)
 
 
 def listed(said):
@@ -188,8 +226,9 @@ def main(container, wanted):
     with open(logs[-1][1], 'rb') as log:              # the client says in every log which of the account's devices it writes to
         place = one(r'Backup location: ([^\]\s]+)', log.read(20000).decode('utf-8', 'replace'), 'the backup location')
     device = one(rf'device_id="(\w+)" nick_name="{re.escape(place)}"', client('--list-device', f'{user}@{server}::home/'), 'this device')
-    said = questions(*sent, folders, lambda path: client('--properties', f'--device-id=5c0b{device}4b5z',
-                                                         os.fsencode(f'{user}@{server}::home') + path), wanted.get('places') or {})
+    ask = lambda path: client('--properties', f'--device-id=5c0b{device}4b5z', os.fsencode(f'{user}@{server}::home') + path)
+    said = questions(*sent, folders, ask, wanted.get('places') or {})
+    said['whole'] = {folder: whole(folder, *run, ask) for folder, run in (wanted.get('each') or {}).items()}
     db = sqlite3.connect(f'file:{found[0]}/cdp.ibenc_2.0?mode=ro', uri=True, timeout=60)
     db.text_factory = bytes
     print(json.dumps(dict(said, indexed={folder: indexed(db, folder, wanted['refused']) for folder in folders})))
