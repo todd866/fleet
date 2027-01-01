@@ -290,7 +290,7 @@ asks the server, read-only and with the client's own login:
   must have each with the size in the log, and a new file must have come during that run. Every receipt and every
   pass needs this. The answer is right within seconds of an upload. When the server lacks one, it is a problem a
   day after it first said so, and `proof.py` refuses everything. When it cannot be asked (the VM is off outside its
-  window), that is a note.
+  window), that is a note. Inside its window a VM that is off because nothing is due is started for the question.
 - how many files and bytes it lists in each folder of a receipt: at least as many files as the run says it holds,
   and as many bytes as the client's index has for them. A SUCCESS line in the log proves nothing: on 2 Dec 2026 it
   stood for a video of 448 MB of which the server had the name and 0 bytes, in a run of 513,033 files. One question

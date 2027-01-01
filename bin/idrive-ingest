@@ -317,11 +317,22 @@ def ask_server(cfg, since, untils, folders, refused):
     return {"fault": ((err or out).strip().splitlines() or [f"ended with {rc}"])[-1][:300]}
 
 
+def wake(cfg):
+    """Start a VM that is off, for a question. A queue at rest starts no run and so no VM: on 2 Jan 2027 a laptop's window
+    had been open for half an hour, nothing was due, and its finished receipts would have waited for good. Docker brings
+    the container back by itself. If either does not come, the question says why."""
+    run(cfg, ["limactl", "start", "--tty=false", cfg["vm"]], timeout=600)
+    for _ in range(24):
+        if container(cfg)[0]:
+            return
+        time.sleep(5)
+
+
 ASK_AGAIN_S, SERVER_LATE_S = 1200, 24 * 3600
 SIZES_FROM = 1798752800     # 31 Dec 2026 21:33Z: runs that ended before this check was there have no size to compare with
 
 
-def shown_by_server(cfg, ledger, now, notes, problems):
+def shown_by_server(cfg, ledger, now, notes, problems, asleep=False):
     """The receipts and passes that count for others. The client's log and index say "sent" as soon as an upload was taken,
     so the server is asked. Until it has answered, a finished scope stays in the ledger, where the queue sees that it is
     done, and nobody else hears of it: no proof, nothing `held`.
@@ -344,6 +355,8 @@ def shown_by_server(cfg, ledger, now, notes, problems):
     fresh = any(no_size(r) and not r.get('asked') for r in unlisted.values())
     if fresh or (late or unlisted) and now >= int(known.get('ask_after') or 0):
         untils = sorted({at(r) for r in late}) or [seen]
+        if asleep:
+            wake(cfg)
         found = ask_server(cfg, seen, untils, sorted({f for r in unlisted.values() for f in folders(r)}),
                            sorted({f['path'] for r in unlisted.values() for f in (r.get('success') or {}).get('accepted_failures') or []}))
         known['said'] = {'fault': found['fault']} if found.get('fault') else {}
@@ -1814,7 +1827,9 @@ def cycle(cfg, dry=False):
                                   f"set aside for {GIVE_UP_FOR_S // 3600} h")
             ledger.setdefault('gave_up', {})[phase] = now
             attempts.pop(phase, None)
-    shown = shown_by_server(cfg, ledger, now, notes, cycle_problems)
+    # A VM this tick has just stopped is left alone: it holds its files for some seconds more.
+    asleep = observed.get('host_vm') == 'down' and not dry and not stopped
+    shown = shown_by_server(cfg, ledger, now, notes, cycle_problems, asleep)
     apply_receipts(observed, shown)
     wanted, next_cfg = cycle_choice(cfg, ledger, now)
     if observed.get('running'):

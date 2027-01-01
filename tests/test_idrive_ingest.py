@@ -7,6 +7,7 @@ failed run read as a success.
 """
 import importlib.machinery
 import importlib.util
+import types
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -682,9 +683,14 @@ class StuckDrive(unittest.TestCase):
         now = 10000 + M.STALLED_FOR_S
         ledger = {**self.stalled(10000), 'receipts': {'own': {'completed_at': now, 'start': {'at': now}, 'paths': ['/srv/own']}}}
         seen = {**self.RUNNING, 'host_vm': 'Running', 'actions': ['would start backup']}
-        status, _saved, ticks, _r = self.cycle_once(ledger, now, [seen], self.STUCK)
-        self.assertEqual(len(ticks), 1)
+        with mock.patch.object(M, 'wake') as woken:       # it was stopped a moment ago and holds its files still
+            status, _saved, ticks, _r = self.cycle_once(ledger, now, [seen], self.STUCK)
+        self.assertEqual((len(ticks), woken.call_count), (1, 0))
         self.assertEqual((status['host_vm'], status['running'], status['progress']), ('down', False, None))
+        off = {**self.RUNNING, 'running': False, 'host_vm': 'down', 'problems': [], 'actions': []}
+        with mock.patch.object(M, 'wake') as woken:       # one that was off before this tick is started for the question
+            self.cycle_once(ledger, now, [off, {'container': True, 'running': True}], '')
+        self.assertEqual(woken.call_count, 1)
         self.assertFalse(any(a.startswith('would') for a in status['actions']), status['actions'])
 
     HUNG = '27700 cron\n27700 idrive\n27698 df\n27698 grep\n'   # the client's first act, `df`, unanswered for hours
@@ -871,7 +877,7 @@ class FollowRuns(unittest.TestCase):
         """main(['tick']) on a clock of its own. `ages`: what backup_age answers in turn (the last answer repeats);
         `results`: the newest entry of the client's list at each look; `statuses`: what each check returns. -> (checks,
         seconds)."""
-        import contextlib, io, json, tempfile, time, types
+        import contextlib, io, json, tempfile, time
         clock = [1000.0]
         # The tool's own clock only: with Python's `sleep` replaced, a wait inside subprocess moved this clock too, and
         # on a busy Mac the checks seemed to take seconds longer (1 Jan 2027).
@@ -1424,6 +1430,26 @@ class ServerShows(unittest.TestCase):
             self.assertEqual((out['receipts'], len(notes), problems), ([], 1, []))
             self.assertIn('could not be asked', notes[0])
         self.assertEqual(self.shown(ledger, self.said(9, _2000=10), now=now + 1200)[0]['receipts'], ['a'])
+
+    def test_a_vm_that_is_off_is_started_for_a_question_that_is_due(self):
+        """2 Jan 2027: nothing was due on the laptop, so its VM stayed off in its window and six receipts waited for good."""
+        said = self.said(9, _2000=10)
+        for ledger, now, asleep, want in (({'receipts': {'a': self.scope(2000)}}, 5000, True, ['wake', 'ask']),
+                                          ({'receipts': {'a': self.scope(2000)}}, 5000, False, ['ask']),
+                                          ({'receipts': {'a': self.scope(2000)}, 'server': {'ask_after': 6000}}, 5000, True, []),
+                                          ({'receipts': {'a': self.scope(2000, listed=10)}, 'server': {'seen': 2000}}, 5000, True, [])):
+            did = []
+            with mock.patch.object(M, 'wake', lambda _cfg: did.append('wake')), \
+                    mock.patch.object(M, 'ask_server', lambda *_a: did.append('ask') or said):
+                M.shown_by_server(cfg(), ledger, now, [], [], asleep)
+            self.assertEqual(did, want)
+
+    def test_waking_waits_for_the_container_and_gives_up_in_the_end(self):
+        for up, looked in (([False, None, True], 3), ([False] * 99, 24)):
+            with mock.patch.object(M, 'run', return_value=(0, '', '')) as ran, mock.patch.object(M, 'time', types.SimpleNamespace(sleep=lambda _s: None)), \
+                    mock.patch.object(M, 'container', side_effect=[(u, None) for u in up]) as container:
+                M.wake(cfg())
+            self.assertEqual((ran.call_args[0][1], container.call_count), (['limactl', 'start', '--tty=false', 'v'], looked))
 
     def test_a_cycle_keeps_a_scope_to_itself_until_the_server_has_it(self):
         run_cycle = WholePass().run_cycle
