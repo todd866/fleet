@@ -287,8 +287,9 @@ as soon as an upload was taken, and the index drops a scope when the next one st
 asks the server, read-only and with the client's own login:
 
 - about twelve of the files each run sent, spread over it, the last among them, and the twelve largest: the server
-  must have each with the size in the log, and a new file must have come during that run. Every receipt and every
-  pass needs this. The answer is right within seconds of an upload. When the server lacks one, it is a problem a
+  must have each with the size in the log, and a new file must have come during that run, or be the file that is on
+  the drive now, to the byte and the second (a name that was there before keeps the date it was first stored). Every
+  receipt and every pass needs this. The answer is right within seconds of an upload. When the server lacks one, it is a problem a
   day after it first said so, and `proof.py` refuses everything. When it cannot be asked (the VM is off outside its
   window), that is a note. Inside its window a VM that is off because nothing is due is started for the question.
 - how many files and bytes it lists in each folder of a receipt: at least as many files as the run says it holds,

@@ -26,7 +26,7 @@ def load():
 
 M = load()
 # No test asks this Mac's own VM. A cycle under test sees a server that shows everything; ServerShows tests the rest.
-ASK_SERVER, M.ask_server = M.ask_server, lambda cfg, since, untils, folders, refused: {
+ASK_SERVER, M.ask_server = M.ask_server, lambda cfg, since, untils, folders, refused, places: {
     "windows": [{"sent": 1, "asked": 1, "shown": 1}] * len(untils), "listed": {f: [1 << 40, 1 << 50] for f in folders}, "indexed": {}}
 
 
@@ -1305,6 +1305,33 @@ class ServerShows(unittest.TestCase):
         self.assertEqual([self.S.listed(t) for t in ('<item files_count="25837"/>\n<item size="86862383390 bytes"/>', self.NONE, '', 'timeout')],
                          [[25837, 86862383390], [0, 0], None, None])
 
+    def test_a_name_that_was_there_before_counts_when_it_is_the_file_on_the_drive(self):
+        """1 Jan 2027: the server had a video's name and 0 bytes. Sent again it was whole, with the date of the first try, and
+        everything sent after it waited for an answer that could not come."""
+        import os, tempfile
+        sent = (1798796612, 1798796273, '26.78 KB')
+        with tempfile.TemporaryDirectory() as tmp:
+            video = Path(tmp) / "a b/é.mp4"; video.parent.mkdir(); video.write_bytes(b'x' * 27426)
+            when = 1795936421.7                                                                   # 29 Nov 2026 07:13:41Z, as FILE says
+            places = {'/backup/H': '/nowhere', '/backup/Hx': tmp}
+            says = lambda size, path='/backup/Hx/a b/é.mp4': self.S.stored(self.FILE.format('2026/12/02 17:04:24', size), sent, path.encode(), places)
+            os.utime(video, (when, when))
+            self.assertIs(says(27426), True)
+            self.assertEqual([says(0), says(27427), says(27426, '/backup/Hx/gone'), says(27426, '/backup/H/a b/é.mp4'), says(27426, '/backup/other')], [False] * 5)
+            os.utime(video, (when + 5, when + 5))                                                 # changed since: the server may have the one before
+            self.assertIs(says(27426), False)
+            ask = lambda _path: self.FILE.format('2026/12/02 17:04:24', 27426)
+            os.utime(video, (when, when)); path = '/backup/Hx/a b/é.mp4'.encode()
+            self.assertEqual([self.S.questions([1], [[path]], {path: sent}, [], ask, p)['windows'][0]['shown'] for p in (places, {})], [1, 0])
+
+    def test_the_server_is_told_where_the_folders_of_the_late_scopes_are(self):
+        ledger = {'receipts': {'a': self.scope(2000), 'b': self.scope(900)}, 'server': {'seen': 1000}}
+        for r, path in zip(ledger['receipts'].values(), ('/srv/a', '/srv/b')):
+            r['start'] = {'source_paths': {'D' + path: {'path': path, 'masks': []}}}
+        with mock.patch.object(M, 'ask_server', return_value=self.said(9)) as asked:
+            M.shown_by_server(cfg(), ledger, 5000, [], [])
+        self.assertEqual(asked.call_args[0][5], {'/backup/D/srv/a': '/srv/a'})
+
     def test_what_the_index_says_of_a_folder(self):
         import sqlite3
         db = sqlite3.connect(':memory:'); db.text_factory = bytes
@@ -1332,10 +1359,11 @@ class ServerShows(unittest.TestCase):
         for done, want in (((0, good, ''), {'listed': {}}), ((1, '', 'Traceback\nValueError: 0 answers for this device'), {'fault': 'ValueError: 0 answers for this device'}),
                            ((0, 'x', ''), {'fault': 'x'}), ((0, '{"windows": [{}], "listed": {}}', ''), {'fault': '{"windows": [{}], "listed": {}}'}), ((255, '', ''), {'fault': 'ended with 255'})):
             with mock.patch.object(M, 'run', return_value=done) as ran:
-                found = ASK_SERVER(cfg(), 100, [200, 300], ['/backup/a b'], ['/backup/a b/c'])
+                found = ASK_SERVER(cfg(), 100, [200, 300], ['/backup/a b'], ['/backup/a b/c'], {'/backup/a b': '/srv/a b'})
             self.assertEqual({k: found.get(k) for k in want}, want)
             self.assertEqual(ran.call_args[0][1][-2], M.NAME)
-            self.assertEqual(__import__('json').loads(ran.call_args[0][1][-1]), {'since': 100, 'untils': [200, 300], 'folders': ['/backup/a b'], 'refused': ['/backup/a b/c']})
+            self.assertEqual(__import__('json').loads(ran.call_args[0][1][-1]), {'since': 100, 'untils': [200, 300], 'folders': ['/backup/a b'], 'refused': ['/backup/a b/c'],
+                                                                                 'places': {'/backup/a b': '/srv/a b'}})
 
     @staticmethod
     def scope(at, backed_up=5, present=5, **more):
@@ -1343,7 +1371,7 @@ class ServerShows(unittest.TestCase):
 
     def shown(self, ledger, answer=None, now=5000):
         asked, notes, problems = [], [], []
-        def ask(_cfg, since, untils, folders, refused):
+        def ask(_cfg, since, untils, folders, refused, _places):
             asked.append((since, untils, folders) + ((refused,) if refused else ())); return answer
         with mock.patch.object(M, 'ask_server', ask):
             out = M.shown_by_server({}, ledger, now, notes, problems)

@@ -1,13 +1,15 @@
 #!/usr/bin/env python3
 """Runs inside the backup VM after a run has ended: does IDrive's server hold what the client says it has sent?
 
-  python3 - CONTAINER '{"since": S, "untils": [U, ...], "folders": [F, ...], "refused": [P, ...]}' < server-shows.py
+  python3 - CONTAINER '{"since": S, "untils": [U, ...], "folders": [F, ...], "refused": [P, ...],
+                                "places": {"/backup/NAME": "/its/folder/here", ...}}' < server-shows.py
 
 The client writes SUCCESS in its log and "held" in its index as soon as the upload was taken, so both can say that all is
 well when it is not. The server itself is asked, in two ways:
   about files     of those the logs list as sent after SINCE and up to UNTIL, a few spread evenly over them, the last among
                   them, and the largest; the same between each UNTIL and the next, so that a small run has its own. The server says the size of the file it stores and when it first stored it, or that it has none. The
-                  size must be that in the log, and a file sent as new must have come during that run. This is right
+                  size must be that in the log, and a file sent as new must have come during that run, or be the file that is
+                  on the drive now, byte count and time: a name that was there before keeps its first date. This is right
                   within seconds of an upload. A SUCCESS line proves nothing: on 2 Dec 2026 it stood for a video of
                   448 MB of which the server has the name and 0 bytes.
   about FOLDERs   how many files it lists below each, and their bytes. Exact, one quick question for a folder of any size,
@@ -93,7 +95,21 @@ def pick(files, untils, many):
     return counts[:-1], samples[:-1], chosen
 
 
-def stored(said, how):
+def same_here(said, path, places):
+    """Is what the server has the file that is on its drive now, to the byte and the second? A video of which the server
+    had the name and 0 bytes was sent again on 1 Jan 2027; it came whole and kept the date of the first try."""
+    size, changed = re.search(r'<item size="(\d+) bytes"', said), re.search(r'<item mod_time="([^"]+)"', said)
+    for name, folder in places.items():
+        if changed and path.startswith(os.fsencode(name) + b'/'):
+            try:
+                here = os.stat(os.fsencode(folder) + path[len(os.fsencode(name)):])
+            except OSError:
+                return False
+            return (here.st_size, int(here.st_mtime)) == (int(size[1]), calendar.timegm(time.strptime(changed[1], '%Y/%m/%d %H:%M:%S')))
+    return False
+
+
+def stored(said, how, path=b'', places={}):
     """Does the server have the file as it was sent? None when it is no answer."""
     size, first = re.search(r'<item size="(\d+) bytes"', said), re.search(r'<item create_time="([^"]+)"', said)
     if not size or not first:
@@ -101,7 +117,8 @@ def stored(said, how):
     _when, began, written = how
     number, unit = written.split()
     return (abs(int(size[1]) / UNITS[unit] - float(number)) < 0.0051                     # the log writes two decimals
-            and (began is None or calendar.timegm(time.strptime(first[1], '%Y/%m/%d %H:%M:%S')) >= began - SLACK_S))
+            and (began is None or calendar.timegm(time.strptime(first[1], '%Y/%m/%d %H:%M:%S')) >= began - SLACK_S
+                 or same_here(said, path, places)))
 
 
 def listed(said):
@@ -125,13 +142,13 @@ def indexed(db, folder, refused=()):
     return [files, size]
 
 
-def questions(counts, samples, chosen, folders, ask):
+def questions(counts, samples, chosen, folders, ask, places={}):
     """Every question, asked again once when it had no answer."""
     def twice(path, read):
         said = read(ask(path))
         return read(ask(path)) if said is None else said
     with concurrent.futures.ThreadPoolExecutor(AT_ONCE) as pool:
-        there = dict(zip(chosen, pool.map(lambda path: twice(path, lambda said: stored(said, chosen[path])), chosen)))
+        there = dict(zip(chosen, pool.map(lambda path: twice(path, lambda said: stored(said, chosen[path], path, places)), chosen)))
         many = list(pool.map(lambda folder: twice(os.fsencode(folder), listed), folders))
     def window(count, sample):
         seen = [there[path] for path in sample]
@@ -172,7 +189,7 @@ def main(container, wanted):
         place = one(r'Backup location: ([^\]\s]+)', log.read(20000).decode('utf-8', 'replace'), 'the backup location')
     device = one(rf'device_id="(\w+)" nick_name="{re.escape(place)}"', client('--list-device', f'{user}@{server}::home/'), 'this device')
     said = questions(*sent, folders, lambda path: client('--properties', f'--device-id=5c0b{device}4b5z',
-                                                         os.fsencode(f'{user}@{server}::home') + path))
+                                                         os.fsencode(f'{user}@{server}::home') + path), wanted.get('places') or {})
     db = sqlite3.connect(f'file:{found[0]}/cdp.ibenc_2.0?mode=ro', uri=True, timeout=60)
     db.text_factory = bytes
     print(json.dumps(dict(said, indexed={folder: indexed(db, folder, wanted['refused']) for folder in folders})))

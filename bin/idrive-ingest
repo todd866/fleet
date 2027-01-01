@@ -301,13 +301,13 @@ def compare_with_index(cfg, since):
     return {"fault": ((err or out).strip().splitlines() or [f"ended with {rc}"])[-1][:300]}
 
 
-def ask_server(cfg, since, untils, folders, refused):
+def ask_server(cfg, since, untils, folders, refused, places):
     """What IDrive's own server says of the files the client sent up to each of these times, and how many files and bytes it
-    lists in these folders (idrive-ingest/server-shows.py); or {'fault': why}."""
+    lists in these folders (idrive-ingest/server-shows.py); or {'fault': why}. PLACES: where the sent folders are here."""
     script = pathlib.Path(__file__).resolve().parent.parent / "idrive-ingest/server-shows.py"
     with script.open("rb") as source:
         rc, out, err = run(cfg, ["limactl", "shell", "--workdir", "/", cfg["vm"], "--", "python3", "-B", "-", NAME,
-                                 json.dumps({"since": since, "untils": untils, "folders": folders, "refused": refused})], timeout=1800, stdin=source)
+                                 json.dumps({"since": since, "untils": untils, "folders": folders, "refused": refused, "places": places})], timeout=1800, stdin=source)
     try:
         found = json.loads(out) if rc == 0 else None
     except ValueError:
@@ -358,7 +358,8 @@ def shown_by_server(cfg, ledger, now, notes, problems, asleep=False):
         if asleep:
             wake(cfg)
         found = ask_server(cfg, seen, untils, sorted({f for r in unlisted.values() for f in folders(r)}),
-                           sorted({f['path'] for r in unlisted.values() for f in (r.get('success') or {}).get('accepted_failures') or []}))
+                           sorted({f['path'] for r in unlisted.values() for f in (r.get('success') or {}).get('accepted_failures') or []}),
+                           {'/backup/' + name: s['path'] for r in late for name, s in ((r.get('start') or {}).get('source_paths') or {}).items() if s.get('path')})
         known['said'] = {'fault': found['fault']} if found.get('fault') else {}
         for until, w in zip(untils, found.get('windows') or []):
             if w['asked'] != w['shown'] or not w['asked'] and (w['sent'] or any(of(r, 'backed_up') for r in late if at(r) == until)):
