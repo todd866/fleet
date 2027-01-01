@@ -2515,7 +2515,7 @@ def _offload_queue(name, status, now):
     ready = float(status.get("ready_bytes") or 0) / 1e9
     waiting = float(status.get("waiting_bytes") or 0) / 1e9
     blocked = [r for r in candidates if r.get("state") not in
-               ("waiting-idrive", "ready-for-review", "trashed", "verification-deferred")]
+               ("waiting-idrive", "ready-for-review", "trashed", "verification-deferred", "verifying")]
     stale = age > 3 * 3600 or age < -120
     level = "warn" if candidates or stale else "pass"
     detail = "; ".join(str(r.get("source", r.get("name", ""))) + ": " + str(r.get("state")) for r in candidates)
