@@ -554,7 +554,10 @@ def container_args(cfg, sources, problems=None):
     A source with `folders` has each of those mounted by itself, under the same names in the cloud; files that lie
     loose beside them are not mounted.
     """
+    # Patience with the lookup of IDrive's server name: the client makes one for every batch and gives up the 1,000 files
+    # of a batch when it fails. 200 s without an answer, not 40, before it does (four batches on 1 Jan 2027, on a busy hub).
     args = ["docker", "run", "-d", "--name", NAME, "--hostname", NAME, "--restart", "unless-stopped",
+            "--dns-option", "timeout:10", "--dns-option", "attempts:5",
             "-v", f"idrive-config:{CLIENT}/idriveIt", "-v", "idrive-cron:/var/spool/cron/crontabs"]
     usable = []
     for src in sources:

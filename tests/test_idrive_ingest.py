@@ -148,6 +148,7 @@ class Container(unittest.TestCase):
         sources = [{"name": "Media Mirror", "path": "/V/Media Mirror", "masks": ["Old.sparsebundle"],
                     "waiting": None, "missing": False}]
         args, spec = M.container_args(cfg(), sources)
+        self.assertEqual([args[i + 1] for i, a in enumerate(args) if a == "--dns-option"], ["timeout:10", "attempts:5"])
         self.assertIn("type=bind,src=/V/Media Mirror,dst=/backup/Media Mirror,readonly", args)
         self.assertNotIn("/V/Media Mirror:/backup/Media Mirror:ro", args)
         self.assertIn("type=tmpfs,destination=/backup/Media Mirror/Old.sparsebundle,tmpfs-size=1m", args)

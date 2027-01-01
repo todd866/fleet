@@ -67,6 +67,12 @@ the 30 allowed, whatever else the line was doing. BBR does not take loss for a f
 sends with cubic, so the VM needs its own way out (`vzNAT`, interface `lima0`). The `bandwidth` limit is set on whichever
 interface has the route out. To see it: `ip route get 1.1.1.1`, then `ss -tin` must name `bbr` for the connection to the server.
 
+The client looks its server's name up for every batch, and a lookup that fails costs that batch (1,000 files, "failed" in the
+count although most are on the server already), so the run gets no receipt. The container is therefore told to keep asking for
+about 200 s (`--dns-option`). Failures come in spells when the hub is overloaded, as on 24 Nov 2026 and 1 Jan 2027: count them
+with `grep -ac getaddrinfo` in the client's `.trace/traceLog.txt`, and look for "Clock change detected" in the VM's
+`journalctl -u systemd-resolved`: many of those mean the VM was starved of processor time.
+
 The limits of all uploads together may be more than the line carries. `bw-governor check` (every 5 minutes) lowers them all
 in proportion when a ping gets slow and raises them again in small steps; a tick sets the VM's limit by the same level.
 
