@@ -1255,13 +1255,18 @@ def _unclaimed_cloud(name, entry, folders, claims):
 
 def _cloud_claimed(name, entry, path, claims):
     ids = {name}
-    stem = str(entry.get("remote") or "").split(":", 1)[0].strip()
+    stem, _, bucket = str(entry.get("remote") or "").partition(":")
+    stem, bucket = stem.strip(), bucket.strip().strip("/")
     if stem:
         ids.add(stem)
     for claim in claims:
         remote, claim_path, whole = _parse_claim(claim, ids)
         if remote and remote not in ids:
-            continue
+            # A data set may name the provider and the bucket ("r2:BUCKET/path") where the inventory has the bucket's own remote.
+            if not bucket or not (claim_path + "/").startswith(bucket + "/"):
+                continue
+            claim_path = claim_path[len(bucket):].strip("/")
+            whole = not claim_path
         if whole or _path_covers(path, claim_path):
             return True
     return False
