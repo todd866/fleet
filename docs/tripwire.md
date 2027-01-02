@@ -163,6 +163,8 @@ cannot leave a real change without an investigator. `"hold": false` disables hol
 The cost is honest: the first time a program listens on the network, or a job is installed
 outside the registry, it stops for the few minutes the agent takes. Listeners are remembered
 once seen, and a job listed in the registry before it is installed is not raised at all.
+A change to an installed job is always raised, listed or not: a job you deploy again is off until the
+verdict or the timeout, then comes back by itself. Leave it alone meanwhile.
 
 `tripwire status` lists wires, incidents and holds. `tripwire accept` takes the current state
 as the baseline after a change the owner made himself, including an edit to tripwire's config
