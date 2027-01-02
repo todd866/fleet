@@ -229,7 +229,7 @@ fn refresh_events(roots: &Roots, cfg: &DiskConfig, mounted: &[Mounted]) {
         }
         fold_events(vol, &db_path, &cfg.churn_trees);
         if engine::queue_len(&db_path).unwrap_or(0) == 0 {
-            let _ = snapshot_if_due(&db_path, cfg.history_min_bytes);
+            let _ = snapshot_if_due(&db_path, cfg.history_min_bytes, true);
         }
     }
 }
@@ -543,12 +543,15 @@ pub fn walk_worker(roots: &Roots) -> Result<(), String> {
                 if logged.elapsed() >= log_every && queued > 0 {
                     eprintln!("diskmap: worker {}: {queued} queued", vol.name);
                     logged = Instant::now();
+                    if let Some(_lock) = wait_walk_lock(&lock_path, LOCK_WAIT)? {
+                        let _ = snapshot_if_due(&db_path, cfg.history_min_bytes, false);
+                    }
                 }
                 if queued == 0 {
                     // Held rescans are released by the tick's fold, which
                     // starts a worker again when they reach the queue.
                     if let Some(_lock) = wait_walk_lock(&lock_path, LOCK_WAIT)? {
-                        let _ = snapshot_if_due(&db_path, cfg.history_min_bytes);
+                        let _ = snapshot_if_due(&db_path, cfg.history_min_bytes, true);
                     }
                     continue;
                 }
@@ -837,14 +840,25 @@ fn remember_fs(db_path: &Path, id: u64, uuid: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn snapshot_if_due(db_path: &Path, min_bytes: i64) -> Result<(), String> {
+/// The day's totals go on record once. `settled`: nothing waits to be rescanned. On a Mac where many agents work that may not
+/// happen for days (28 Dec 2026 to 2 Jan 2027: between 60,000 and 130,000 folders waiting all the time, of 1.2 million, and no
+/// record), so a day after the last record the map is taken as it stands, once the first walk has been through.
+fn snapshot_if_due(db_path: &Path, min_bytes: i64, settled: bool) -> Result<(), String> {
     let db = store::open(db_path)?;
-    let day = logic::local_day(unix_now());
+    let now = unix_now();
+    let day = logic::local_day(now);
     if store::meta_get(&db, "history_day")?.as_deref() == Some(day.as_str()) {
         return Ok(());
     }
+    if !settled {
+        let last = store::meta_get(&db, "history_at")?.and_then(|s| s.parse::<i64>().ok()).unwrap_or(0);
+        if store::meta_get(&db, "baseline")?.as_deref() != Some("1") || now - last < 86_400 {
+            return Ok(());
+        }
+    }
     store::snapshot_history(&db, &day, min_bytes)?;
     store::meta_set(&db, "history_day", &day)?;
+    store::meta_set(&db, "history_at", &now.to_string())?;
     Ok(())
 }
 
@@ -1499,6 +1513,32 @@ mod tests {
         let logs = super::SKIP_LOGS.with(|logs| logs.borrow().clone());
         assert_eq!(logs, vec!["diskmap: walker holds the database; skipping writes".to_string()]);
         drop(lock);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_day_goes_on_record_even_if_the_queue_never_empties() {
+        let dir = std::env::temp_dir().join(format!("diskmap-day-{}-{}", std::process::id(), unix_now()));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("v.db");
+        let days = |p: &Path| store::history_all(&store::open(p).unwrap()).unwrap().len();
+        let set = |k: &str, v: &str| store::meta_set(&store::open(&path).unwrap(), k, v).unwrap();
+        {
+            let db = store::open(&path).unwrap();
+            db.exec("INSERT INTO dirs(path, parent, own_bytes, total_bytes, files, newest_mtime, scanned_at) VALUES('a', '', 5, 500, 1, 0, 0)").unwrap();
+        }
+        snapshot_if_due(&path, 100, false).unwrap();
+        assert_eq!(days(&path), 0, "the first walk is not through: a part of a map is no record");
+        set("baseline", "1");
+        set("history_day", "2026-12-28");
+        set("history_at", &(unix_now() - 3600).to_string());
+        snapshot_if_due(&path, 100, false).unwrap();
+        assert_eq!(days(&path), 0, "the last record is an hour old: the queue may still empty today");
+        set("history_at", &(unix_now() - 90_000).to_string());
+        snapshot_if_due(&path, 100, false).unwrap();
+        assert_eq!(days(&path), 1);
+        snapshot_if_due(&path, 100, true).unwrap();
+        assert_eq!(days(&path), 1, "once a day");
         let _ = fs::remove_dir_all(&dir);
     }
 
