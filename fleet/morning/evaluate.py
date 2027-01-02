@@ -805,7 +805,8 @@ def _mail(name, host, config, now):
     if "mail" not in host or host.get("mail") is None:
         return []
     limit = float((config.get("agents") or {}).get("unread_mail_h", 12))
-    old = []
+    days = float((config.get("agents") or {}).get("unread_mail_days", 3))
+    old, to = [], {}
     for note in host.get("mail") or []:
         if note.get("read"):
             continue
@@ -813,14 +814,18 @@ def _mail(name, host, config, now):
         if at is None:
             continue
         age = (now - int(at)) / 3600
-        if age >= limit:
+        if limit <= age <= days * 24:      # older mail has had its chance; counted for ever, the row would only grow
             old.append(age)
+            project = note.get("project") or "this Mac"
+            to[project] = to.get(project, 0) + 1
     if not old:
         return [_row(f"agent:mail:{name}", "pass", "agent", f"{name} mail", "0", f"under {_num(limit)} h", "no unread mail past the limit")]
     oldest = max(old)
     return [_row(
         f"agent:mail:{name}", "warn", "agent", f"{name} mail", str(len(old)),
-        f"oldest {_hours(oldest)}", f"{len(old)} unread older than {_num(limit)} h",
+        f"oldest {_hours(oldest)}",
+        f"{len(old)} of the last {_num(days)} days that no session has read after {_num(limit)} h, to "
+        + ", ".join(f"{p} {n}" for p, n in sorted(to.items(), key=lambda kv: (-kv[1], kv[0]))[:5]),
     )]
 
 

@@ -870,6 +870,64 @@ fn a_huge_transcript_is_read_from_the_tail_within_50ms() {
 }
 
 #[test]
+fn the_prompt_of_a_long_turn_is_found_far_back() {
+    let dir = tmpdir("long-turn");
+    let path = dir.join("long.jsonl");
+    {
+        let mut f = std::io::BufWriter::new(fs::File::create(&path).unwrap());
+        let prompt = "{\"type\":\"user\",\"promptSource\":\"system\",\"message\":{\"role\":\"user\",\"content\":\"standing-request-marker\"}}\n";
+        f.write_all(prompt.as_bytes()).unwrap();
+        let output = format!(
+            "{{\"type\":\"user\",\"message\":{{\"role\":\"user\",\"content\":[{{\"type\":\"tool_result\",\"content\":\"{}\"}}]}}}}\n",
+            "x".repeat(4000)
+        );
+        let mut n = 0;
+        while n < 20 * 1024 * 1024 {
+            f.write_all(output.as_bytes()).unwrap();
+            n += output.len();
+        }
+        // The end of a background job is a marked turn too, but says nothing about why.
+        let note = "{\"type\":\"user\",\"promptSource\":\"system\",\"message\":{\"role\":\"user\",\"content\":\"<task-notification>done</task-notification>\"}}\n";
+        f.write_all(note.as_bytes()).unwrap();
+        f.flush().unwrap();
+    }
+    let _env = TaskEnv::cleared();
+    let v = sensitive_bash("git push origin main", Some(&path));
+    assert_eq!(v["task_src"], "wakeup");
+    assert!(v["task"].as_str().unwrap().contains("standing-request-marker"), "{}", v["task"]);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_transcript_made_to_be_slow_cannot_hold_the_hook() {
+    // A hook that outlives its provider's limit counts as no answer, so the search must end by itself.
+    let dir = tmpdir("slow-transcript");
+    let path = dir.join("slow.jsonl");
+    let prompt = |text: &str| {
+        format!("{{\"type\":\"user\",\"promptSource\":\"typed\",\"message\":{{\"role\":\"user\",\"content\":\"{text}\"}}}}\n")
+    };
+    let secrets = |mib: usize| "key=Abc123 ".repeat(mib * 1024 * 1024 / 11);
+    // Nothing but harness blocks: each row is parsed, stripped and passed over.
+    let blocks = prompt(&"<system-reminder>a <b <c</system-reminder>".repeat(200)).repeat(40 * 1024 * 1024 / 8500);
+    let _env = TaskEnv::cleared();
+    let _ = sensitive_bash("git push origin main", None);
+    for (content, src, task) in [
+        (prompt("before") + &blocks, "", ""),                                    // in time or not, it ends
+        (blocks.clone() + &prompt(&("long-but-real ".to_string() + &secrets(6))), "owner", "long-but-real"),
+        (prompt("before") + &prompt(&secrets(20)), "unknown", "unknown"),        // not "before": that was not the reason
+    ] {
+        fs::write(&path, content).unwrap();
+        let started = std::time::Instant::now();
+        let v = sensitive_bash("git push origin main", Some(&path));
+        let took = started.elapsed();
+        assert!(took < std::time::Duration::from_secs(4), "{task}: {took:?}");
+        assert!(src.is_empty() || v["task_src"] == src, "{}", v["task_src"]);
+        assert!(v["task"].as_str().unwrap().starts_with(task), "{}", v["task"]);
+    }
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn a_scheduled_wakeup_is_not_recorded_as_the_owner() {
     let _env = TaskEnv::cleared();
     let v = sensitive_bash(

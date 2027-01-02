@@ -54,7 +54,7 @@ DEFAULTS = {
         "colab_stale_h": 6,
         "colab_low_cu": 600,
     },
-    "agents": {"stale_claim_h": 6, "unread_mail_h": 12},
+    "agents": {"stale_claim_h": 6, "unread_mail_h": 12, "unread_mail_days": 3},
     "projects": {"heavy_runtime_s": 60, "active_host": "primary", "check_max_age_h": 30},
     "surface_probes": {"logs": [], "window_h": 24, "ip_warn": 20, "ip_fail": 100, "total_warn": 50, "total_fail": 300},
     # Empty paths use the archive check's defaults: check.json under the evidence root,

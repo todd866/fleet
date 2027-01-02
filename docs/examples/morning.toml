@@ -75,6 +75,7 @@ colab_low_cu = 600
 [agents]
 stale_claim_h = 6
 unread_mail_h = 12
+unread_mail_days = 3
 
 [projects]
 heavy_runtime_s = 60

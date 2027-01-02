@@ -30,6 +30,7 @@ use std::io::{Read, Seek, SeekFrom, Write};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Component, Path, PathBuf};
 use std::sync::OnceLock;
+use std::time::{Duration, Instant};
 
 pub const MAX_LEDGER_BYTES: u64 = 256 * 1024 * 1024;
 pub const MAX_CMD: usize = 2048;
@@ -38,6 +39,14 @@ const TASK_CHARS: usize = 300;
 /// A transcript larger than this is read from the end only, so a hook stays under 50 ms.
 /// Enough for a long autonomous stretch of tool output since the last owner turn (one was 660 KB).
 const TRANSCRIPT_TAIL_BYTES: u64 = 8 * 1024 * 1024;
+/// The last step. A session that works on alone for hours puts its prompt further back than 8 MiB: 640 sensitive calls
+/// of two such turns were on record as "unknown" (1 Jan 2027, prompts 8.5 and 9.0 MiB back).
+const TRANSCRIPT_LONG_TURN_BYTES: u64 = 64 * 1024 * 1024;
+/// The whole search for the reason ends by then, with or without one. The answer is out already, but a hook that
+/// is still running at its provider's limit counts as no answer, and a refusal would let the call through.
+const TASK_SEARCH: Duration = Duration::from_millis(800);
+/// How much of a prompt is redacted and hashed; only its first [`TASK_CHARS`] are kept.
+const TASK_TEXT_BYTES: usize = 64 * 1024;
 
 /// Where the ledger goes in a state folder.
 pub fn ledger_path(state_dir: &Path) -> PathBuf {
@@ -233,7 +242,8 @@ fn parent_transcript(path: &Path) -> PathBuf {
 fn transcript_task(value: &Value) -> Option<(String, Option<String>)> {
     let raw = value.get("transcript_path").and_then(|p| p.as_str()).filter(|s| !s.is_empty())?;
     let path = parent_transcript(Path::new(raw));
-    if let Some(found) = scan_tail(&path, None) {
+    let until = Instant::now() + TASK_SEARCH;
+    if let Some(found) = scan_tail(&path, None, until) {
         return Some(found);
     }
     // A resumed or continued Claude session keeps writing to another file in the same folder
@@ -241,18 +251,18 @@ fn transcript_task(value: &Value) -> Option<(String, Option<String>)> {
     // the hook's session id, so read the newest file and keep only this session's rows.
     let session = value.get("session_id").and_then(|s| s.as_str()).filter(|s| !s.is_empty())?;
     let newest = newest_sibling(&path)?;
-    scan_tail(&newest, Some(session))
+    scan_tail(&newest, Some(session), until)
 }
 
-/// Read a growing tail (256 KiB, 2 MiB, then the cap) so the usual case stays small.
-fn scan_tail(path: &Path, session: Option<&str>) -> Option<(String, Option<String>)> {
+/// Read a growing tail (256 KiB, 2 MiB, 8 MiB, then the cap) so the usual case stays small.
+fn scan_tail(path: &Path, session: Option<&str>, until: Instant) -> Option<(String, Option<String>)> {
     let size = fs::metadata(path).ok()?.len();
-    for cap in [256 * 1024, 2 * 1024 * 1024, TRANSCRIPT_TAIL_BYTES] {
+    for cap in [256 * 1024, 2 * 1024 * 1024, TRANSCRIPT_TAIL_BYTES, TRANSCRIPT_LONG_TURN_BYTES] {
         let (dropped_partial, bytes) = read_tail(path, cap)?;
-        if let Some(found) = last_user_text(&bytes, dropped_partial, session) {
+        if let Some(found) = last_user_text(&bytes, dropped_partial, session, until) {
             return Some(found);
         }
-        if size <= cap {
+        if size <= cap || Instant::now() >= until {
             break;
         }
     }
@@ -280,7 +290,7 @@ fn newest_sibling(path: &Path) -> Option<PathBuf> {
     best.map(|(_, p)| p)
 }
 
-fn last_user_text(bytes: &[u8], drop_first: bool, session: Option<&str>) -> Option<(String, Option<String>)> {
+fn last_user_text(bytes: &[u8], drop_first: bool, session: Option<&str>, until: Instant) -> Option<(String, Option<String>)> {
     let text = String::from_utf8_lossy(bytes);
     let mut lines: Vec<&str> = text.lines().collect();
     if drop_first && !lines.is_empty() {
@@ -288,7 +298,17 @@ fn last_user_text(bytes: &[u8], drop_first: bool, session: Option<&str>) -> Opti
     }
     let marked_transcript = text.contains("\"promptSource\"");
     for line in lines.into_iter().rev() {
-        // Cheap filter before parsing: most of an 8 MiB tail is tool output.
+        if Instant::now() >= until {
+            return None;
+        }
+        // Too long to parse in time. If it is a prompt, an older one is not the reason either.
+        if line.len() as u64 > TRANSCRIPT_TAIL_BYTES {
+            if line.contains("\"promptSource\"") {
+                return None;
+            }
+            continue;
+        }
+        // Cheap filter before parsing: most of a long tail is tool output.
         if !line.contains("\"user\"") {
             continue;
         }
@@ -316,6 +336,7 @@ fn last_user_text(bytes: &[u8], drop_first: bool, session: Option<&str>) -> Opti
         let Some(raw) = text_of_content(content) else { continue };
         let cleaned = strip_blocks(&raw);
         let cleaned = cleaned.trim();
+        let cleaned = &cleaned[..cleaned.floor_char_boundary(TASK_TEXT_BYTES)];
         if cleaned.is_empty() {
             continue;
         }

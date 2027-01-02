@@ -11,6 +11,7 @@ import os
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from datetime import datetime, timezone
 from pathlib import Path
@@ -1599,6 +1600,32 @@ class ProbeJobsResilience(unittest.TestCase):
             "runs": 16,
         }])}}
         self.assertEqual(by_key(evaluate(snap, config(), NOW_S))["job:primary:agy-control-api"].status, "pass")
+
+    def test_unread_mail_is_what_no_session_has_read(self):
+        from fleet.morning import probe
+        from unittest import mock
+
+        now = int(time.time())
+        ages = {"marked-old-way": 20, "marked-by-session": 20, "has-receipt": 20, "fresh": 1, "nobody-1": 20, "nobody-2": 70,
+                "elsewhere": 30, "old-news": 100, "ancient": 24 * 30}
+        with tempfile.TemporaryDirectory() as tmp:
+            box = Path(tmp) / ".local/state/agent-mail"
+            box.mkdir(parents=True)
+            (box / "inbox.jsonl").write_text("".join(json.dumps({
+                "id": name, "at": time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(now - h * 3600)),
+                "project": "papers" if name == "elsewhere" else "workshop", "text": "private words"}) + "\n" for name, h in ages.items()))
+            (box / "read.txt").write_text("marked-old-way\n")
+            (box / "read-0e2d34eb.txt").write_text("marked-by-session\n")
+            (box / "receipts.jsonl").write_text(json.dumps({"id": "has-receipt", "reader": "x"}) + "\n")
+            with mock.patch.object(probe, "HOME", Path(tmp)):
+                notes = probe._mail()
+        self.assertEqual(sorted(n["id"] for n in notes), ["elsewhere", "fresh", "nobody-1", "nobody-2", "old-news"])
+        self.assertNotIn("private words", json.dumps(notes))
+        row = by_key(evaluate({"hosts": {"primary": host(mail=notes)}}, config(), now))["agent:mail:primary"]
+        self.assertEqual((row.status, row.value), ("warn", "3"))
+        self.assertIn("to workshop 2, papers 1", row.detail)
+        quiet = evaluate({"hosts": {"primary": host(mail=[n for n in notes if n["id"] in ("fresh", "old-news")])}}, config(), now)
+        self.assertEqual(by_key(quiet)["agent:mail:primary"].status, "pass")
 
     def test_compute_queue_probe_and_evaluation(self):
         from fleet.morning import probe

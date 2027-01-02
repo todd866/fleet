@@ -882,22 +882,22 @@ def _mail():
     inbox = HOME / ".local/state/agent-mail/inbox.jsonl"
     if not inbox.is_file():
         return None
-    read_ids = set()
-    for name in ("read.txt",):
-        path = inbox.parent / name
+    # Read by any session: each has its own read-SESSION.txt, and receipts.jsonl says who. read.txt alone is the old mark.
+    read_ids = {str(row.get("id")) for row in _jsonl(inbox.parent / "receipts.jsonl", 40000)}
+    for path in inbox.parent.glob("read*.txt"):
         try:
-            read_ids.update(line.strip() for line in path.read_text().splitlines() if line.strip())
+            read_ids.update(path.read_text(errors="replace").split())
         except OSError:
             pass
     notes = []
-    for row in _jsonl(inbox, 2000):
+    for row in _jsonl(inbox, 8000):
         ident = row.get("id")
-        if ident and ident in read_ids:
+        if ident and str(ident) in read_ids:
             continue
         at = _mail_time(row.get("at"))
-        if at is None:
+        if at is None or at < time.time() - 7 * 86400:
             continue
-        notes.append({"at": at, "read": False, "id": ident})
+        notes.append({"at": at, "read": False, "id": ident, "project": str(row.get("project") or "")[:60]})
     return notes
 
 
