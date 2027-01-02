@@ -298,12 +298,14 @@ asks the server, read-only and with the client's own login:
   of two seconds, exact for a folder of any size. This list can be days behind: on 1 Jan 2027 it lacked 790,000
   files, while files asked for by path came back identical. It also keeps what was deleted here since an earlier run,
   so more files than the run had prove nothing either: until 2 Jan 2027 they did, and five receipts had counted that
-  way. The index knows a run's files until the next one starts, so it is asked at once after a run. A
+  way. Nor does it show that a file was changed without a change of size: when one of a receipt's files was ever sent
+  twice, by the client's own logs, the list is no proof and the comparison below decides. The index knows a run's files until the next one starts, so it is asked at once after a run. A
   receipt whose size was not noted then does not count, and the note says to request the scope again. Files that
   IDrive refuses and `accept_failed` names are left out of both sides.
 - instead of that list, for a scope without masks: what is on the drive now, folder by folder. A folder of which the server
-  lists just the files and bytes on the drive is done; any other is opened. Its own files must be in its list with the
-  same size and time, or there when asked for by path, and its subfolders are compared in the same way. The scope must
+  lists just the files and bytes on the drive is done, unless a file in it was ever sent twice; any other is opened. Its own files must be in its list with the
+  same size and time, or there when asked for by path, and its subfolders are compared in the same way. A list that cannot be read in full
+  is no answer, as it is what says that a file is in the server's bin. The scope must
   still have as many files as the run; when it does not, a note says to request it again. Its bytes are compared with the
   drive and not with the run's: the client's index has some files with 0 bytes. This takes ten minutes of each
   question, the smallest scope first, and the next one goes on where the last stopped (`turns` in the receipt), as long as

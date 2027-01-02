@@ -1357,8 +1357,26 @@ class ServerShows(unittest.TestCase):
         self.assertEqual(self.S.names_in(whole), {'b & é.txt'.encode(): (7, 1798736635, False), b'old': (9, 1798736635, True)})
         for part in ('', self.NONE, whole.split('\nsent ')[0], rows):                      # cut off, or no list at all
             self.assertIsNone(self.S.names_in(part))
+        self.assertIn(b'a > b', self.S.names_in(whole.replace('"old"', '"a > b"')))
+        self.assertIn(b'\xff', self.S.names_in(whole.replace('"old"', '"\udcff"')))
+        for odd in ('fname="a" b"', 'name="old"'):                                         # a row that is not understood could be the one that says "in the bin"
+            self.assertIsNone(self.S.names_in(whole.replace('fname="old"', odd)), odd)
+        for a, b in (('size="9"', 'size="-"'), ('in_trash="1" ', ''), ('mod_time="2026/12/31 17:03:55"', 'mod_time="-"')):
+            self.assertIsNone(self.S.names_in(whole.replace(a, b)), a)
 
-    def turn(self, root, *, count=65, mark=0, done=0, until=600, sources=None, refused=(), clock=lambda: 0):
+    def test_files_that_were_sent_more_than_once(self):
+        import tempfile
+        row = '[Thu Dec 31 17:00:00 2026] [SUCCESS] [{}] [/backup/{}] [1 KB]\n'.format
+        with tempfile.TemporaryDirectory() as tmp:
+            one, two = Path(tmp) / '1', Path(tmp) / '2'
+            one.write_text(row('FULL', 'D/a/once') + row('FULL', 'D/a/twice') + row('INCREMENTAL', 'D/b/changed') + row('FULL', 'D b/x') + row('FULL', 'E/x') + 'other\n')
+            two.write_text(row('FULL', 'D/a/twice') + row('INCREMENTAL', 'D/b/changed') + row('FULL', 'D b/x') + row('FULL', 'E/x'))
+            again = self.S.sent_again([(1, str(one)), (2, str(two))], ['/backup/D/', '/backup/F'])
+            self.assertEqual(again, [b'/backup/D/a/twice', b'/backup/D/b/changed'])
+            self.assertEqual([self.S.among(again, f) for f in (b'/backup/D', b'/backup/D/a', b'/backup/D/c', b'/backup/D b', b'/backup/D/a/twic')], [2, 1, 0, 0, 0])
+            self.assertEqual(self.S.sent_again([(1, '/not/there')], []), [])
+
+    def turn(self, root, *, count=65, mark=0, done=0, until=600, sources=None, refused=(), clock=lambda: 0, again=()):
         """One question about what is below `root`. The server has every file as it is there, but for self.said (the answer to a
         question by path) and self.lists (what its list of a folder shows). self.asked: the folders and files asked about."""
         import os
@@ -1371,8 +1389,8 @@ class ServerShows(unittest.TestCase):
                 below = [p for d, _s, fs in os.walk(here) for f in fs if not os.path.islink(p := os.path.join(d, f))]
                 return f'<item files_count="{len(below)}"/>\n<item size="{sum(map(os.path.getsize, below))} bytes"/>\n'
             return self.FILE.format('2026/12/31 17:03:55', 3).replace('2026/11/29 07:13:41', '2026/12/31 17:03:55')
-        return self.S.in_turns(sources or [['/backup/D', root + '/']], count, mark, done, ask, lambda path: self.lists.get(path.decode()[len('/backup/D'):].lstrip('/')),
-                               until, refused, clock)
+        return self.S.in_turns(sources or [['/backup/D', root + '/']], count, mark, done, ask, lambda path: self.lists.get(path.decode()[len('/backup/D'):].lstrip('/'), {}),
+                               until, refused, clock, again)
 
     WHEN = 1798736635
 
@@ -1400,7 +1418,13 @@ class ServerShows(unittest.TestCase):
             self.lists['a'][b'03'] = (3, 5, False); self.assertEqual(self.turn(tmp)['done'], 65); self.assertIn('a/03', self.asked)       # a stale row
             self.lists['a'][b'03'] = (3, self.WHEN, True); got = self.turn(tmp); self.assertEqual((got['done'], got['lacks']), (4, '/backup/D/a/03'))      # in the bin there
             self.lists = {'c': {b'x': (3, self.WHEN, True)}}; self.assertEqual(self.turn(tmp)['lacks'], '/backup/D/c/x')             # also in a folder of one file
-            self.lists.clear(); good = self.FILE.format('2026/12/31 17:03:55', 3).replace('2026/11/29 07:13:41', '2026/12/31 17:03:55')
+            self.lists = {'c': None}; got = self.turn(tmp); self.assertEqual((got['done'], got['lacks']), (62, None))                   # no answer is not "nothing in the bin"
+            # A file that was sent twice: the totals are right, and the server has the older one of the same size.
+            self.lists.clear(); self.assertEqual(self.turn(tmp)['done'], 65); self.assertNotIn('b/sub/07', self.asked)
+            self.said['b/sub/07'] = self.FILE.format('2026/12/31 17:03:55', 3); self.assertEqual(self.turn(tmp)['done'], 65)
+            got = self.turn(tmp, again=[b'/backup/D/b/sub/07']); self.assertEqual(got['lacks'], '/backup/D/b/sub/07'); self.assertNotIn('e/f/', self.asked)
+            del self.said['b/sub/07']; self.assertEqual(self.turn(tmp, again=[b'/backup/D/b/sub/07'])['done'], 65)
+            good = self.FILE.format('2026/12/31 17:03:55', 3).replace('2026/11/29 07:13:41', '2026/12/31 17:03:55')
             for wrong in (self.NONE, good.replace('mod_time="2026/12/31 17:03:55', 'mod_time="2026/12/31 17:03:56'), good.replace('"3 bytes"', '"0 bytes"')):
                 self.said['a/05'] = wrong; got = self.turn(tmp); self.assertEqual((got['done'], got['lacks']), (6, '/backup/D/a/05'))
             self.said['a/05'] = ''; got = self.turn(tmp); self.assertEqual((got['done'], got['lacks']), (6, None))                     # no answer is not "lacks"
@@ -1430,6 +1454,11 @@ class ServerShows(unittest.TestCase):
             self.said.update({name: '' for name in ('', 'a', 'b')}); os.utime(Path(tmp) / 'd', (self.WHEN, self.WHEN))
             self.assertEqual(self.turn(tmp, clock=lambda: 9999 if self.asked else 0)['done'], 1)     # a slow server: at least one step
             self.assertEqual(self.turn(tmp, clock=lambda: clock(30)), {'slow': True}); self.assertEqual(self.asked, [])
+
+    def test_the_list_is_no_proof_for_a_file_that_was_sent_twice(self):
+        for again, done in (({'/backup/D/2000': 0}, ['new']), ({'/backup/D/2000': 1}, []), ({}, [])):
+            ledger = {'server': {'seen': 1000}, 'receipts': {'new': self.scope(2000)}}
+            self.assertEqual(self.shown(ledger, dict(self.said(9, _2000=10), again=again))[0]['receipts'], done)
 
     def test_a_receipt_the_list_keeps_waiting_is_compared_with_the_drive(self):
         def scope(at, files=10, masks=(), **more):
@@ -1512,7 +1541,7 @@ class ServerShows(unittest.TestCase):
         """What the server says; _2000=9 is a list of 9 files of 10 bytes in the folder of the scope that ended at 2000."""
         return {'windows': [{'sent': sent, 'asked': min(sent, 9), 'shown': n, 'unanswered': 0, 'absent': ['/backup/H/f'][:sent - n]} for n in shown],
                 'listed': {f'/backup/D/{k[1:]}': n if isinstance(n, list) else n if n is None else [n, 10 * n] for k, n in counts.items()},
-                'indexed': {f'/backup/D/{k[1:]}': n for k, n in (indexed or {}).items()}}
+                'indexed': {f'/backup/D/{k[1:]}': n for k, n in (indexed or {}).items()}, 'again': {f'/backup/D/{k[1:]}': 0 for k in counts}}
 
     def test_a_receipt_waits_for_the_count_and_a_pass_for_the_sample(self):
         ledger = {'server': {'seen': 1000}, 'receipts': {'old': self.scope(900, listed=10), 'new': self.scope(2000)}, 'passes': {'home': self.scope(3000)}}

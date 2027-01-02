@@ -33,6 +33,8 @@ Read-only: the client's own program asks with its own login, and neither is prin
       absent      up to 5 files that the server does not have as they were sent
   listed      {FOLDER: [files, bytes]}, None without an answer
   indexed     {FOLDER: [files, bytes]}
+  again       {FOLDER: how many of its files were ever sent twice}: of these the server may have the older one, which neither
+              the files nor the bytes of LISTED show when the size is the same
   turns       {SCOPE: {"mark": M, "done": how many of its files the server has, in order, "of": [files, bytes], "lacks": the
               file that ended it or None}}, None for one that is not what the run had, {"slow": true} for one whose drive
               took more than READ_S to read; none for which there was no time"""
@@ -180,20 +182,43 @@ def on_drive(sources, refused=(), late=lambda: False):
 
 def names_in(said):
     """{name: (size, second of change, is it in the server's bin)} of the files a folder's list shows; None when the answer
-    is not complete."""
+    is not complete or has a row that is not understood: that could be the one which says that a file is in the bin."""
     if 'receiving file list' not in said or not re.search(r'^sent \d+ bytes  received', said, re.M):
         return None
-    found = {}
-    for item in re.findall(r'<item restype="F" [^>]*>', said):
+    found, items = {}, re.findall(r'<item restype="F"((?: \w+="[^"]*")*) ?/?>', said)
+    if len(items) != said.count('<item restype="F"'):
+        return None
+    for item in items:
         has = dict(re.findall(r' (\w+)="([^"]*)"', item))
-        if {'size', 'mod_time', 'fname', 'in_trash'} <= set(has) and has['size'].isdigit():
+        try:
             found[os.fsencode(html.unescape(has['fname']))] = (
                 int(has['size']), calendar.timegm(time.strptime(has['mod_time'], '%Y/%m/%d %H:%M:%S')), has['in_trash'] != '0')
+        except (KeyError, ValueError):
+            return None
     return found
 
 
-def in_turns(sources, count, mark, done, ask, names, until, refused=(), clock=time.monotonic):
-    """One scope of TURNS, see above. `done` counts only files that the server was seen to have."""
+def sent_again(logs, folders):
+    """The files below these folders that the client sent more than once or as a change, sorted. The server could still have
+    an older version of them, and a folder's totals do not show that when the size is the same."""
+    below, once, again = tuple(os.fsencode(folder.rstrip('/')) + b'/' for folder in folders), set(), set()
+    for _began, log in logs if below else ():
+        with open(log, 'rb') as lines:
+            for line in lines:
+                if (hit := SENT.match(line)) and hit[3].startswith(below):
+                    if hit[2] != b'FULL' or hash(hit[3]) in once:
+                        again.add(hit[3])
+                    once.add(hash(hit[3]))
+    return sorted(again)
+
+
+def among(paths, folder):
+    """How many of these sorted paths are below this folder."""
+    return bisect.bisect_left(paths, folder + b'0') - bisect.bisect_left(paths, folder + b'/')
+
+
+def in_turns(sources, count, mark, done, ask, names, until, refused=(), clock=time.monotonic, again=()):
+    """One scope of TURNS, see above. `done` counts only files that the server was seen to have. AGAIN: see sent_again."""
     last = clock() + READ_S
     try:
         found = on_drive(sources, refused, lambda: clock() > last)
@@ -216,13 +241,17 @@ def in_turns(sources, count, mark, done, ask, names, until, refused=(), clock=ti
 
     def look(folder):
         first, own, end, bytes_, _below = folders[folder]
-        if end - first > FEW and listed(ask(folder)) == [end - first, bytes_]:
+        if end - first > FEW and not among(again, folder) and listed(ask(folder)) == [end - first, bytes_]:
             return True, {}
-        return False, (names(folder) or {}) if own > first else {}      # only a list says what is in the bin there
+        rows = {} if own == first else names(folder)                   # only a list says what is in the bin there
+        return False, names(folder) if rows is None else rows
 
     def held(file):
         path, *is_ = file
-        row, said = seen[os.path.dirname(path)][1].get(os.path.basename(path)), ''
+        rows, said = seen[os.path.dirname(path)][1], ''
+        if rows is None:
+            return None
+        row = rows.get(os.path.basename(path))
         if row and row[2]:
             return False                                               # thrown away there
         if row and list(row[:2]) == is_:
@@ -307,13 +336,13 @@ def main(container, wanted):
     logs = logs_since(found[0], 0)
     sent = pick(lambda: sent_files([log for log in logs if os.stat(log[1]).st_mtime >= since], since), untils, SAMPLE)
 
-    def client(*command):
+    def client(*command, errors='replace'):
         """What the client's own program answers. Its login is used by path, inside the container."""
         try:
             return subprocess.run(['docker', 'exec', container, 'timeout', str(ANSWER_S), f'{CLIENT}/idevsutil_dedup',
                                    f'--password-file={CLIENT}/user_profile/root/{user}/.userInfo/IDPWD', '--encode',
                                    f'--timeout={ANSWER_S}', '--xml-output', *command],
-                                  stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=ANSWER_S + 10).stdout.decode('utf-8', 'replace')
+                                  stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=ANSWER_S + 10).stdout.decode('utf-8', errors)
         except subprocess.TimeoutExpired:
             return ''
 
@@ -328,11 +357,13 @@ def main(container, wanted):
     device = one(rf'device_id="(\w+)" nick_name="{re.escape(place)}"', client('--list-device', f'{user}@{server}::home/'), 'this device')
     ask = lambda path: client('--properties', f'--device-id=5c0b{device}4b5z', os.fsencode(f'{user}@{server}::home') + path)
     said = questions(*sent, folders, ask, wanted.get('places') or {})
-    names = lambda path: names_in(client('--auth-list', f'--device-id=5c0b{device}4b5z', os.fsencode(f'{user}@{server}::home') + path))
+    names = lambda path: names_in(client('--auth-list', f'--device-id=5c0b{device}4b5z', os.fsencode(f'{user}@{server}::home') + path, errors='surrogateescape'))
+    again = sent_again(logs, [*folders, *(name for run in (wanted.get('turns') or {}).values() for name, _here in run[0])])
+    said['again'] = {folder: among(again, os.fsencode(folder)) for folder in folders}
     until, said['turns'] = time.monotonic() + TURN_S, {}
     for scope, run in (wanted.get('turns') or {}).items():
         if time.monotonic() < until:
-            said['turns'][scope] = in_turns(*run, ask, names, until, wanted['refused'])
+            said['turns'][scope] = in_turns(*run, ask, names, until, wanted['refused'], again=again)
     db = sqlite3.connect(f'file:{found[0]}/cdp.ibenc_2.0?mode=ro', uri=True, timeout=60)
     db.text_factory = bytes
     print(json.dumps(dict(said, indexed={folder: indexed(db, folder, wanted['refused']) for folder in folders})))

@@ -415,7 +415,8 @@ def shown_by_server(cfg, ledger, now, notes, problems, asleep=False):
                     r['bytes'] = sum(size for _files, size in index)
                 r['asked'] = True
                 known['lists'][name] = there = [sum(n) for n in zip(*there)] if there and None not in there else None
-                if there and there[0] == files(r) > 0 and not no_size(r) and there[1] == r.get('bytes', there[1]):
+                if (there and there[0] == files(r) > 0 and not no_size(r) and there[1] == r.get('bytes', there[1])
+                        and not any(found.get('again', {}).get(f, 1) for f in folders(r))):       # of a file sent twice the server may have the older one
                     r['listed'] = there[0]
                     del unlisted[name], known['lists'][name]
             compare(cfg, {name: r for name, r in unlisted.items() if at(r) <= seen and not no_size(r)}, now, files, sources)
