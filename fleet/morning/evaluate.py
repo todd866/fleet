@@ -331,6 +331,8 @@ def _backups(name, host, config, now):
         rows.append(_free_space_guard(name, host["free_space_guard"], now))
     if isinstance(host.get("mac_setup"), dict):
         rows.append(_mac_setup(name, host["mac_setup"], now))
+    if isinstance(host.get("workarounds"), dict):
+        rows.append(_workarounds(name, host["workarounds"], now))
     if host.get("home_mirror") is not None:
         rows.extend(_home_mirror(name, host["home_mirror"], cfg, now))
     if host.get("box_mirror") is not None:
@@ -2632,6 +2634,21 @@ def _mac_setup(name, status, now):
         detail = ("the daily package pass has not run yet (its daily launchd job). " + detail) if pkg_at is None else (
             f"the daily package pass last ran {(now - int(pkg_at)) / 3600:.0f} h ago (its daily launchd job). " + detail)
     return _row(key, level, "kit", title, value, datum, detail)
+
+
+def _workarounds(name, status, now):
+    """One row per Mac: whether its fixes for gaps in macOS still hold (a daily check of each). One that is gone warns:
+    it was made for a fault that will come back. So does a check that has not run for two days, and one that is not
+    in the repository, which is not run at all."""
+    failed, waiting = ([str(x) for x in (status.get(k) or [])] for k in ("failed", "waiting"))
+    age, total = now - int(status.get("checked_at") or 0), int(status.get("total") or 0)
+    level, value, datum = ("warn", f"{len(failed)} gone", f"of {total}") if failed else ("pass", "hold", f"{total} checks")
+    detail = (f"fixes on {name} that no longer hold: " + "; ".join(x[:160] for x in failed[:5]) if failed else f"every fix checked on {name} holds")
+    if waiting:
+        level, detail = "warn", detail + f". Not run, only in the synced folder: {', '.join(x[:24] for x in waiting[:5])}"
+    if not -300 <= age <= 48 * 3600:
+        level, value, detail = "warn", "stale", f"last checked {age / 3600:.0f} h ago (its daily job). " + detail
+    return _row(f"kit:{name}:workarounds", level, "kit", f"{name} macOS fixes", value, datum, detail)
 
 
 def _ai_usage(summary, now):

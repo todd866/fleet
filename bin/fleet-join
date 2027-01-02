@@ -152,7 +152,8 @@ def main(argv=None):
             continue
         if step.get("for_each_job"):
             for label, plist in jobs_for(recipe, host):
-                one = step if plist else dict(step, apply=None, say="the repository has no plist for it on this Mac: its own project installs it")
+                one = step if plist else dict(step, apply=None, say="this repository has no plist for it here: its own project installs it, or "
+                            "take it from this Mac's home copy (Library/LaunchAgents)")
                 results.append(run_step(one, host, args.apply, args.timeout,
                                         {"label": label, "plist": plist or ""}, f"{step['name']}: {label}"))
         else:

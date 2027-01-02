@@ -480,7 +480,7 @@ def _host_snapshot(name, raw, registry_host, config, health, now, registered=Non
             idrive = int(latest["observed_mtime"])
     if "idrive" in raw or name in (backups.get("idrive_hosts") or []) or idrive is not None or _has_kind(health_host, "idrive"):
         row["idrive"] = raw.get("idrive") if "idrive" in raw else (None if idrive is None else {"last_epoch": idrive})
-    for key in ("idrive_ingest", "server_health", "lulu_audit", "data_map", "signatures", "home_mirror", "box_mirror", "ai_transcripts", "ai_transcripts_web", "offload_queue", "agent_bin", "free_space_guard", "mac_setup", "placement", "unclaimed", "cloud", "diskmap_access", "gdrive_backup", "vpn_gateway", "sign_ins", "tailscale"):
+    for key in ("idrive_ingest", "server_health", "lulu_audit", "data_map", "signatures", "home_mirror", "box_mirror", "ai_transcripts", "ai_transcripts_web", "offload_queue", "agent_bin", "free_space_guard", "mac_setup", "workarounds", "placement", "unclaimed", "cloud", "diskmap_access", "gdrive_backup", "vpn_gateway", "sign_ins", "tailscale"):
         if isinstance(raw.get(key), dict) and raw[key]:
             row[key] = raw[key]
     if isinstance(raw.get("placement_datasets"), list) and raw["placement_datasets"]:

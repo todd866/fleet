@@ -148,6 +148,7 @@ READING = {
                              state=one_of("ok", "below-target", "below-floor", "unconfigured")),
     "mac_setup": dict(checked_at=epoch, packages_checked_at=epoch, role=one_of("follower", "reference"),
                       drift=tally, refused=tally),
+    "workarounds": dict(checked_at=epoch, total=num, failed=tally, waiting=tally),
     "diskmap_access": dict(full_disk=flag, checked_at=epoch),
     "signatures": dict(ok=flag, bad=tally),
     "sign_ins": dict(claude=dict(signed_in=flag, checked=epoch, last_in=epoch)),

@@ -117,6 +117,8 @@ def _gather():
         "free_space_guard": _json(HOME / ".local/state/fleet/free-space-guard/status.json"),
         # mac-setup's last pass on this Mac: drift from the reference Mac's setup (bin/mac-setup).
         "mac_setup": _json(HOME / ".local/state/fleet/mac-setup/status.json"),
+        # Whether this Mac's fixes for gaps in macOS still hold (macos-workarounds-check, daily).
+        "workarounds": _json(HOME / ".local/state/macos-workarounds/status.json"),
         "icloud": _icloud(),
         # Agent-retired data held for 7 days, and the owner's Bin it must stay out of (bin/agent-bin).
         "agent_bin": _json(HOME / ".local/state/fleet/agent-bin/status.json"),

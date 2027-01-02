@@ -93,7 +93,11 @@ uploads).
 ([example](examples/join.json)) that installs what is missing, one step per job the registry gives
 that Mac, and names the steps only a person can do (a password, a sign-in) instead of attempting
 them. Run without `--apply` it changes nothing and lists drift, so the same recipe keeps the Macs
-already in the fleet honest. Step 3, restoring each data set from its master, and a tested
+already in the fleet honest. A job comes from this repository's `launchd/` and only where its
+`hosts.json` names the Mac; a job of another project is named, and its plist is in that Mac's home
+copy (`Library/LaunchAgents`), which the "settings" data set in `placement.toml` carries: list one,
+with `.config`, the shell's files and `Library/Preferences`, or they are only as safe as the last
+full pass. Step 3, restoring each data set from its master, and a tested
 restore from IDrive are the next pieces. From Google both kinds of copy come back with one command, on any
 Mac that has rclone, zstd and the drive password: `gdrive-backup restore SOURCE/PATH OUT` for a file or
 folder kept in the packs, `gdrive-backup get current/SOURCE/PATH OUT` for a file sent singly.
