@@ -2,7 +2,6 @@
  "_why": "Example fleet-join recipe: copy to ~/.config/fleet/join.json and edit. Order matters: each step assumes the ones above it.",
  "host_id": "auto",
  "registry": "~/.local/state/mac-sync/registry/jobs.tsv",
- "plists_dir": "~/.local/state/mac-sync/plists",
  "steps": [
   {
    "name": "homebrew",

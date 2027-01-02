@@ -816,7 +816,9 @@ def _mail(name, host, config, now):
         age = (now - int(at)) / 3600
         if limit <= age <= days * 24:      # older mail has had its chance; counted for ever, the row would only grow
             old.append(age)
-            project = note.get("project") or "this Mac"
+            project = note.get("project")
+            if not (isinstance(project, str) and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,39}", project)):
+                project = "another project"
             to[project] = to.get(project, 0) + 1
     if not old:
         return [_row(f"agent:mail:{name}", "pass", "agent", f"{name} mail", "0", f"under {_num(limit)} h", "no unread mail past the limit")]

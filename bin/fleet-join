@@ -24,8 +24,11 @@ Recipe:
       "say": "run `idrive-ingest login` and type the password yourself"}]}
 `{host}` in a command is this Mac's ID. A step with `"hosts": ["hub"]` runs only there. A
 `for_each_job` step runs once per launchd job that the registry (jobs.tsv: label, hosts, ...)
-gives this host, with `{label}` and `{plist}` (from `plists_dir`); a job whose description starts
-with RETIRED or PAUSED is skipped. An `owner` step is never
+gives this host, with `{label}` and `{plist}`; a job whose description starts with RETIRED or PAUSED is
+skipped. The registry is data that says what to look at. What may be installed is this checkout's say,
+as for mac-setup: LABEL@HOST.plist or LABEL.plist in its launchd/ folder (or `plists_dir`, which may not
+lie in the folder the Macs share), and only when the hosts.json beside it names this host or "all". Any
+other job is checked and reported, never applied. An `owner` step is never
 applied: it needs a person (a password, a two-factor code, a consent), so the engine says what
 to do and moves on. Exit 0 when every step passes, 1 otherwise.
 """
@@ -33,11 +36,15 @@ import argparse
 import json
 import os
 import pathlib
+import re
 import subprocess
 import sys
 
 HOME = pathlib.Path.home()
 RECIPE = HOME / ".config/fleet/join.json"
+SYNCED = HOME / ".local/state/mac-sync"      # every Mac of the fleet can write here
+# A label goes into a shell command, and the registry is a file that every Mac of the fleet can write.
+LABEL_OK = re.compile(r"[A-Za-z0-9][A-Za-z0-9._@-]*")
 
 
 def expand(text, host, extra=None):
@@ -63,10 +70,18 @@ def host_id(recipe):
 
 
 def jobs_for(recipe, host):
-    """(label, plist) for each registry job whose host list names this host or `all`."""
+    """(label, plist) for each registry job whose host list names this host or `all`. The plist is None when there is
+    none for this host, or when the hosts.json beside the plists does not allow it here."""
     registry = pathlib.Path(os.path.expanduser(recipe.get("registry", "~/.local/state/mac-sync/registry/jobs.tsv")))
-    plists = pathlib.Path(os.path.expanduser(recipe.get("plists_dir", "~/.local/state/mac-sync/plists")))
+    own = pathlib.Path(__file__).resolve().parents[1] / "launchd"
+    plists = pathlib.Path(os.path.expanduser(recipe.get("plists_dir") or str(own))).resolve()
     out = []
+    try:
+        allowed = json.loads((plists / "hosts.json").read_text())["jobs"]
+        if not isinstance(allowed, dict) or plists.is_relative_to(SYNCED.resolve()):
+            allowed = {}
+    except (OSError, ValueError, KeyError, TypeError):
+        allowed = {}                       # missing or unreadable: nothing is vouched for
     try:
         lines = registry.read_text().splitlines()
     except OSError:
@@ -81,8 +96,13 @@ def jobs_for(recipe, host):
         what = cols[2].strip() if len(cols) > 2 else ""
         if what.upper().startswith(("RETIRED", "PAUSED")):
             continue   # the registry says it should not run; nothing to install
-        if host in hosts or "all" in hosts:
-            out.append((cols[0].strip(), str(plists / f"{cols[0].strip()}.plist")))
+        label = cols[0].strip()
+        if (host in hosts or "all" in hosts) and LABEL_OK.fullmatch(label):
+            plist = next((p for p in (plists / f"{label}@{host}.plist", plists / f"{label}.plist") if p.exists()), None)
+            where = allowed.get(label)
+            if not isinstance(where, list) or not {host, "all"} & {h for h in where if isinstance(h, str)}:
+                plist = None
+            out.append((label, str(plist) if plist else None))
     return out
 
 
@@ -132,8 +152,9 @@ def main(argv=None):
             continue
         if step.get("for_each_job"):
             for label, plist in jobs_for(recipe, host):
-                results.append(run_step(step, host, args.apply, args.timeout,
-                                        {"label": label, "plist": plist}, f"{step['name']}: {label}"))
+                one = step if plist else dict(step, apply=None, say="the repository has no plist for it on this Mac: its own project installs it")
+                results.append(run_step(one, host, args.apply, args.timeout,
+                                        {"label": label, "plist": plist or ""}, f"{step['name']}: {label}"))
         else:
             results.append(run_step(step, host, args.apply, args.timeout))
     if args.json:

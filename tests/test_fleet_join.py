@@ -11,6 +11,7 @@ import json
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -29,7 +30,7 @@ M = load()
 class Join(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
-        self.dir = Path(self.tmp.name)
+        self.dir = Path(self.tmp.name).resolve()      # macOS: /var is a link
 
     def tearDown(self):
         self.tmp.cleanup()
@@ -67,6 +68,40 @@ class Join(unittest.TestCase):
         rc = M.main(["--recipe", self.recipe(steps, registry=str(registry), plists_dir=str(self.dir))])
         self.assertEqual(rc, 0)
         self.assertEqual(seen.read_text().split(), ["com.example.a", "com.example.b"])
+
+    def test_only_the_repository_says_what_is_installed(self):
+        """2 Jan 2027: the recipe installed whatever lay in the folder all Macs write, and pasted its labels into a shell."""
+        plists, trap = self.dir / "launchd", self.dir / "trap"
+        plists.mkdir()
+        for name in ("com.example.a", "com.example.b", "com.example.b@lap", "com.example.b@hub", "com.example.hub"):
+            (plists / f"{name}.plist").write_text("x")
+        (plists / "hosts.json").write_text(json.dumps({"jobs": {"com.example.a": ["all"], "com.example.b": ["lap", "hub"], "com.example.hub": ["hub"]}}))
+        registry = self.dir / "jobs.tsv"
+        registry.write_text("com.example.a\tlap\tx\ncom.example.b\tlap\tx\ncom.example.hub\tall\twidened by whoever wrote the registry\n"
+                            f"com.example.other\tlap\tno plist here\nx;touch {trap};\tlap\tx\n$(touch {trap})\tlap\tx\n")
+        done = self.dir / "done"
+        steps = [{"name": "job", "for_each_job": True, "check": f"grep -qs '^{{label}} ' {done}", "apply": f"echo {{label}} {{plist}} >> {done}"}]
+        recipe = self.recipe(steps, registry=str(registry), plists_dir=str(plists))
+        self.assertEqual(M.main(["--recipe", recipe, "--apply"]), 1)      # two jobs are left, and named
+        self.assertEqual(done.read_text().splitlines(), [f"com.example.a {plists}/com.example.a.plist", f"com.example.b {plists}/com.example.b@lap.plist"])
+        self.assertFalse(trap.exists())
+        asked = json.loads(Path(recipe).read_text())
+        good = (plists / "hosts.json").read_text()
+        for bad in ("{", "[]", '{"jobs": []}', '{"jobs": {"com.example.a": "all", "com.example.b": [["lap"]]}}'):
+            (plists / "hosts.json").write_text(bad)
+            self.assertEqual([p for _, p in M.jobs_for(asked, "lap")], [None] * 4, bad)
+        (plists / "hosts.json").write_text(good)
+        with mock.patch.object(M, "SYNCED", self.dir):                    # the folder that the Macs share vouches for nothing
+            self.assertEqual([p for _, p in M.jobs_for(asked, "lap")], [None] * 4)
+        (plists / "hosts.json").rename(plists / "hosts.gone")
+        self.assertEqual([p for _, p in M.jobs_for(asked, "lap")], [None] * 4)
+
+    def test_without_a_folder_in_the_recipe_it_is_this_checkouts(self):
+        registry = self.dir / "jobs.tsv"
+        registry.write_text("com.example.none\tlap\tx\n")
+        with mock.patch.object(M.pathlib.Path, "read_text", autospec=True, side_effect=Path.read_text) as read:
+            self.assertEqual(M.jobs_for({"registry": str(registry)}, "lap"), [("com.example.none", None)])
+        self.assertIn(ROOT / "launchd/hosts.json", [call.args[0] for call in read.call_args_list])
 
     def test_as_takes_a_lost_macs_place(self):
         steps = [{"name": "who", "check": "test {host} = old-laptop"}]

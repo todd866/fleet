@@ -889,6 +889,10 @@ def _mail():
             read_ids.update(path.read_text(errors="replace").split())
         except OSError:
             pass
+    try:
+        known = {p.name for p in (HOME / "Projects").iterdir()}
+    except OSError:
+        known = set()
     notes = []
     for row in _jsonl(inbox, 8000):
         ident = row.get("id")
@@ -897,7 +901,10 @@ def _mail():
         at = _mail_time(row.get("at"))
         if at is None or at < time.time() - 7 * 86400:
             continue
-        notes.append({"at": at, "read": False, "id": ident, "project": str(row.get("project") or "")[:60]})
+        # The sender chose that name, and agents read the report: only a folder that exists here is passed on.
+        project = row.get("project")
+        notes.append({"at": at, "read": False, "id": ident,
+                      "project": project if isinstance(project, str) and project in known else "another project"})
     return notes
 
 
