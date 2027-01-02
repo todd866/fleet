@@ -3,7 +3,7 @@
 
   python3 - CONTAINER '{"since": S, "untils": [U, ...], "folders": [F, ...], "refused": [P, ...],
                                 "places": {"/backup/NAME": "/its/folder/here", ...},
-                                "each": {"/backup/NAME": ["/its/folder/here", FILES, BYTES or null], ...}}' < server-shows.py
+                                "turns": {SCOPE: [[["/backup/NAME", "/its/folder/here"], ...], FILES, MARK, DONE], ...}}' < server-shows.py
 
 The client writes SUCCESS in its log and "held" in its index as soon as the upload was taken, so both can say that all is
 well when it is not. The server itself is asked, in three ways:
@@ -17,9 +17,14 @@ well when it is not. The server itself is asked, in three ways:
                   but the list can be hours behind: on 1 Jan 2027 it lacked 790,000 files that the server gave back when
                   asked by path. Beside it what the client's index says of the folder, which it knows until the next scope starts;
                   without the REFUSED, files that IDrive does not take and that are in the index all the same.
-  about EACH      file of a small folder, by its path: does the server have all that is there now, to the byte and the second?
-                  For a folder that the list has not reached; on 2 Jan 2027 it was 25 hours behind. Not asked when the
-                  folder no longer has the FILES and BYTES of the run.
+                  It also keeps what has gone from the drive since an earlier run: on 2 Jan 2027 a folder of 11.6 GB had 29.9 GB there.
+  about TURNS     finished scopes that the list does not show as they are on the drive, hours behind or with files of an
+                  earlier run: does the server have all that is there now? A folder of which it lists just the files and bytes
+                  on the drive is done; any other is opened: its own files by the names in its list, those not there as they
+                  are on the drive by path, and then its subfolders in the same way. TURN_S seconds for all scopes, one after the
+                  other; the next question goes on behind the DONE files, as long as the scope has the MARK it had then:
+                  names, sizes and times. Not asked when it no longer has as many FILES as the run had. The bytes of the run
+                  are no measure: the client's index has some files with 0 bytes, 400 KB of a folder of 24,164 files.
 
 Read-only: the client's own program asks with its own login, and neither is printed. The answer, one JSON line:
   windows     for each UNTIL:
@@ -28,25 +33,31 @@ Read-only: the client's own program asks with its own login, and neither is prin
       absent      up to 5 files that the server does not have as they were sent
   listed      {FOLDER: [files, bytes]}, None without an answer
   indexed     {FOLDER: [files, bytes]}
-  whole       {FOLDER of EACH: [files, bytes]}, None when it changed since or the server lacks a file, has another version
-              of it or did not answer"""
+  turns       {SCOPE: {"mark": M, "done": how many of its files the server has, in order, "of": [files, bytes], "lacks": the
+              file that ended it or None}}, None for one that is not what the run had, {"slow": true} for one whose drive
+              took more than READ_S to read; none for which there was no time"""
 import bisect
 import calendar
 import concurrent.futures
 import glob
+import hashlib
 import heapq
+import html
 import json
 import os
 import re
 import sqlite3
-import stat
 import subprocess
 import sys
 import time
 
 SAMPLE = 12             # of each kind
 AT_ONCE = 3             # questions at a time: the server answers slowly while a run starts
-EACH_AT_ONCE = 8        # of a small folder's files
+TURNS_AT_ONCE = 8       # the same for a finished scope
+TURN_S = 600            # for finished scopes in one question: the backup's own loop waits for the answer
+READ_S, LEAST_S = 600, 180      # to read one of them on its drive (2 Jan 2027: 25 minutes for 3,487 files, on a slow drive that another
+                                # job wrote to), and what it then has at least for its questions
+FEW = 3                 # files of a folder whose count says no more than its list
 ANSWER_S = 60
 CLIENT = '/opt/IDriveForLinux/idriveIt'
 SLACK_S = 120           # the client names a log some seconds after the start, and its clock is not the server's
@@ -103,10 +114,10 @@ def pick(files, untils, many):
     return counts[:-1], samples[:-1], chosen
 
 
-def same(said, here):
+def same(said, bytes_, when):
     """Does the server have this file, to the byte and the second?"""
     size, changed = re.search(r'<item size="(\d+) bytes"', said), re.search(r'<item mod_time="([^"]+)"', said)
-    return bool(size and changed) and (here.st_size, int(here.st_mtime)) == (
+    return bool(size and changed) and (bytes_, when) == (
         int(size[1]), calendar.timegm(time.strptime(changed[1], '%Y/%m/%d %H:%M:%S')))
 
 
@@ -116,7 +127,8 @@ def same_here(said, path, places):
     for name, folder in places.items():
         if path.startswith(os.fsencode(name) + b'/'):
             try:
-                return same(said, os.stat(os.fsencode(folder) + path[len(os.fsencode(name)):]))
+                here = os.stat(os.fsencode(folder) + path[len(os.fsencode(name)):])
+                return same(said, here.st_size, int(here.st_mtime))
             except OSError:
                 return False
     return False
@@ -134,27 +146,115 @@ def stored(said, how, path=b'', places={}):
                  or same_here(said, path, places)))
 
 
-def whole(folder, here, count, size, ask):
-    """The files and bytes in a folder on its drive, when they are as many as the run had and the server has every one of them
-    as it is there; else None. Stricter than the list, which may count files of an earlier run."""
-    root, files = os.fsencode(here.rstrip('/')), {}
-    def unreadable(err):
-        raise err
+def on_drive(sources, refused=(), late=lambda: False):
+    """The plain files of a scope, [(path as the client names it, size, second of change)], a folder's own before those of its
+    subfolders, and {folder: (the first of its files in that list, the end of its own, the end of them all, their bytes, its
+    subfolders)}. None when a part of it cannot be read; TimeoutError when it gets late."""
+    files, folders, refused = [], {}, {os.fsencode(p) for p in refused}
+    def take(name, here):
+        first, size, found = len(files), 0, []
+        with os.scandir(here) as entries:
+            for e in entries:
+                if late():
+                    raise TimeoutError
+                found.append((e.name, e.is_dir(follow_symlinks=False), e.stat(follow_symlinks=False) if e.is_file(follow_symlinks=False) else None))
+        entries = sorted(found)
+        for file, _is_folder, at in entries:
+            if at and name + b'/' + file not in refused:
+                files.append((name + b'/' + file, at.st_size, int(at.st_mtime)))
+                size += at.st_size
+        own, below = len(files), [(name + b'/' + sub, here + b'/' + sub) for sub, is_folder, _at in entries if is_folder]
+        del entries, found
+        size += sum(take(*sub) for sub in below)
+        folders[name] = (first, own, len(files), size, [sub for sub, _here in below if folders[sub][2] > folders[sub][0]])
+        return size
     try:
-        for where, _folders, names in os.walk(root, onerror=unreadable):
-            for path in (os.path.join(where, name) for name in names):
-                file = os.lstat(path)
-                if stat.S_ISREG(file.st_mode):
-                    files[os.fsencode(folder) + path[len(root):]] = file
+        for name, here in sources:
+            take(os.fsencode(name.rstrip('/')), os.fsencode(here.rstrip('/')))
+    except TimeoutError:
+        raise
     except OSError:
         return None
-    found = [len(files), sum(file.st_size for file in files.values())]
-    if found != [count, found[1] if size is None else size]:
+    return files, folders
+
+
+def names_in(said):
+    """{name: (size, second of change, is it in the server's bin)} of the files a folder's list shows; None when the answer
+    is not complete."""
+    if 'receiving file list' not in said or not re.search(r'^sent \d+ bytes  received', said, re.M):
         return None
-    pool = concurrent.futures.ThreadPoolExecutor(EACH_AT_ONCE)
+    found = {}
+    for item in re.findall(r'<item restype="F" [^>]*>', said):
+        has = dict(re.findall(r' (\w+)="([^"]*)"', item))
+        if {'size', 'mod_time', 'fname', 'in_trash'} <= set(has) and has['size'].isdigit():
+            found[os.fsencode(html.unescape(has['fname']))] = (
+                int(has['size']), calendar.timegm(time.strptime(has['mod_time'], '%Y/%m/%d %H:%M:%S')), has['in_trash'] != '0')
+    return found
+
+
+def in_turns(sources, count, mark, done, ask, names, until, refused=(), clock=time.monotonic):
+    """One scope of TURNS, see above. `done` counts only files that the server was seen to have."""
+    last = clock() + READ_S
     try:
-        there = pool.map(lambda path: any(same(ask(path), files[path]) for _try in range(2)), files)
-        return found if all(there) else None
+        found = on_drive(sources, refused, lambda: clock() > last)
+    except TimeoutError:
+        return {'slow': True}
+    if found is None:
+        return None
+    files, folders = found
+    roots = [os.fsencode(name.rstrip('/')) for name, _here in sources]
+    total = sum(folders[root][3] for root in roots)
+    if len(files) != count:
+        return None
+    now = hashlib.sha256()
+    for path, bytes_, changed in files:
+        now.update(b'%s\0%d %d\n' % (path, bytes_, changed))
+    now, until = now.hexdigest(), max(until, clock() + LEAST_S)
+    done = done if now == mark and 0 <= done <= count else 0
+    answer = lambda lacks=None: {'mark': now, 'done': done, 'of': [count, total], 'lacks': lacks and lacks.decode('utf-8', 'replace')}
+    seen = {}                                                          # folder: (is all of it there, what its list shows)
+
+    def look(folder):
+        first, own, end, bytes_, _below = folders[folder]
+        if end - first > FEW and listed(ask(folder)) == [end - first, bytes_]:
+            return True, {}
+        return False, (names(folder) or {}) if own > first else {}      # only a list says what is in the bin there
+
+    def held(file):
+        path, *is_ = file
+        row, said = seen[os.path.dirname(path)][1].get(os.path.basename(path)), ''
+        if row and row[2]:
+            return False                                               # thrown away there
+        if row and list(row[:2]) == is_:
+            return True
+        for _try in range(2):
+            if same(said := ask(path), *is_):
+                return True
+        return False if NONE.search(said) or '<item size=' in said else None
+
+    pool = concurrent.futures.ThreadPoolExecutor(TURNS_AT_ONCE)
+    try:
+        begun = done
+        while done < count and (done == begun or clock() < until):      # a slow server: each question gets further all the same
+            # The folders that the next file is in, from the outside: the first that starts with it is asked for in one go.
+            above = [os.path.dirname(files[done][0])]
+            while above[0] not in roots:
+                above.insert(0, os.path.dirname(above[0]))
+            starts = [folder for folder in above if folders[folder][0] == done and not (folder in seen and not seen[folder][0])] or above[-1:]
+            folder = starts[0]
+            if folder not in seen:
+                beside = [folder] if folder in roots or folders[folder][0] < done else [
+                    sub for sub in folders[os.path.dirname(folder)][4] if folders[sub][0] >= done and sub not in seen][:TURNS_AT_ONCE]
+                seen.update(zip(beside, pool.map(look, beside)))
+            elif seen[folder][0]:
+                done = folders[folder][2]
+            else:
+                some = files[done:min(folders[folder][1], done + 3 * TURNS_AT_ONCE)]
+                for file, there in zip(some, list(pool.map(held, some))):
+                    if not there:                                      # without an answer the next question starts here
+                        return answer(file[0] if there is False else None)
+                    done += 1
+        return answer()
     finally:
         pool.shutdown(cancel_futures=True)
 
@@ -228,7 +328,11 @@ def main(container, wanted):
     device = one(rf'device_id="(\w+)" nick_name="{re.escape(place)}"', client('--list-device', f'{user}@{server}::home/'), 'this device')
     ask = lambda path: client('--properties', f'--device-id=5c0b{device}4b5z', os.fsencode(f'{user}@{server}::home') + path)
     said = questions(*sent, folders, ask, wanted.get('places') or {})
-    said['whole'] = {folder: whole(folder, *run, ask) for folder, run in (wanted.get('each') or {}).items()}
+    names = lambda path: names_in(client('--auth-list', f'--device-id=5c0b{device}4b5z', os.fsencode(f'{user}@{server}::home') + path))
+    until, said['turns'] = time.monotonic() + TURN_S, {}
+    for scope, run in (wanted.get('turns') or {}).items():
+        if time.monotonic() < until:
+            said['turns'][scope] = in_turns(*run, ask, names, until, wanted['refused'])
     db = sqlite3.connect(f'file:{found[0]}/cdp.ibenc_2.0?mode=ro', uri=True, timeout=60)
     db.text_factory = bytes
     print(json.dumps(dict(said, indexed={folder: indexed(db, folder, wanted['refused']) for folder in folders})))

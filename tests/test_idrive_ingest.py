@@ -26,8 +26,18 @@ def load():
 
 M = load()
 # No test asks this Mac's own VM. A cycle under test sees a server that shows everything; ServerShows tests the rest.
-ASK_SERVER, M.ask_server = M.ask_server, lambda cfg, since, untils, folders, refused, places, each: {
-    "windows": [{"sent": 1, "asked": 1, "shown": 1}] * len(untils), "listed": {f: [1 << 40, 1 << 50] for f in folders}, "indexed": {}}
+ASK_SERVER, M.ask_server = M.ask_server, lambda cfg, since, untils, folders, refused, places, turns={}: {
+    "windows": [{"sent": 1, "asked": 1, "shown": 1}] * len(untils), "listed": {}, "indexed": {}}
+SHOWN_BY_SERVER = M.shown_by_server
+
+
+def shows_all(cfg, ledger, *rest):
+    for r in (ledger.get("receipts") or {}).values():
+        r["listed"] = sum(int((r.get("success") or {}).get(n) or 0) for n in ("present", "backed_up"))
+    return SHOWN_BY_SERVER(cfg, ledger, *rest)
+
+
+M.shown_by_server = shows_all
 
 
 def cfg(**extra):
@@ -1266,6 +1276,7 @@ class ServerShows(unittest.TestCase):
     NONE = 'ERROR /D01/backup/H/f, Reason: No such file or directory\n'
 
     def setUp(self):
+        real = mock.patch.object(M, 'shown_by_server', SHOWN_BY_SERVER); real.start(); self.addCleanup(real.stop)
         loader = importlib.machinery.SourceFileLoader('server_shows', str(ROOT / 'idrive-ingest/server-shows.py'))
         spec = importlib.util.spec_from_loader('server_shows', loader)
         self.S = importlib.util.module_from_spec(spec); loader.exec_module(self.S)
@@ -1337,47 +1348,117 @@ class ServerShows(unittest.TestCase):
             M.shown_by_server(cfg(), ledger, 5000, [], [])
         self.assertEqual(asked.call_args[0][5], {'/backup/D/srv/a': '/srv/a'})
 
-    def test_a_small_folder_is_whole_when_the_server_has_each_of_its_files(self):
+    LISTED = '<item restype="F" size="{}" file_ver="1" mod_time="{}" thumb="0" in_trash="{}" save_time="2027/01/01 10:00:00" fname="{}" split_backup="0"/>\n'
+
+    def test_what_a_folder_list_shows(self):
+        rows = (self.LISTED.format(7, '2026/12/31 17:03:55', 0, 'b &amp; é.txt') + self.LISTED.format(9, '2026/12/31 17:03:55', 1, 'old')
+                + '<item restype="D" size="0" mod_time="2026/11/20 10:01:37" save_time="2026/11/20 10:01:37" fname="sub" split_backup="0"/>\n')
+        whole = 'connection established\nreceiving file list ... \n' + rows + '\nsent 4 bytes  received 129 bytes  53.20 bytes/sec\n'
+        self.assertEqual(self.S.names_in(whole), {'b & é.txt'.encode(): (7, 1798736635, False), b'old': (9, 1798736635, True)})
+        for part in ('', self.NONE, whole.split('\nsent ')[0], rows):                      # cut off, or no list at all
+            self.assertIsNone(self.S.names_in(part))
+
+    def turn(self, root, *, count=65, mark=0, done=0, until=600, sources=None, refused=(), clock=lambda: 0):
+        """One question about what is below `root`. The server has every file as it is there, but for self.said (the answer to a
+        question by path) and self.lists (what its list of a folder shows). self.asked: the folders and files asked about."""
+        import os
+        self.asked = []
+        def ask(path):
+            name = path.decode()[len('/backup/D'):].lstrip('/'); here = os.path.join(root, name); self.asked.append(name + ('/' if os.path.isdir(here) else ''))
+            if name in self.said:
+                return self.said[name]
+            if os.path.isdir(here):
+                below = [p for d, _s, fs in os.walk(here) for f in fs if not os.path.islink(p := os.path.join(d, f))]
+                return f'<item files_count="{len(below)}"/>\n<item size="{sum(map(os.path.getsize, below))} bytes"/>\n'
+            return self.FILE.format('2026/12/31 17:03:55', 3).replace('2026/11/29 07:13:41', '2026/12/31 17:03:55')
+        return self.S.in_turns(sources or [['/backup/D', root + '/']], count, mark, done, ask, lambda path: self.lists.get(path.decode()[len('/backup/D'):].lstrip('/')),
+                               until, refused, clock)
+
+    WHEN = 1798736635
+
+    def drive(self, root):
+        import os
+        self.names = [f'a/{i:02}' for i in range(30)] + [f'b/sub/{i:02}' for i in range(30)] + ['b/é [1].mp4', 'c/x', 'd', 'e/f/g/x', 'e/f/g/y']
+        for name in self.names:
+            path = Path(root) / name; path.parent.mkdir(exist_ok=True, parents=True); path.write_bytes(b'x' * 3); os.utime(path, (self.WHEN + .9, self.WHEN + .9))
+        (Path(root) / 'link').symlink_to('d'); (Path(root) / 'empty').mkdir()
+        self.said, self.lists = {}, {}
+
+    def test_a_scope_is_compared_folder_by_folder(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmp:
+            self.drive(tmp)
+            whole = self.turn(tmp); self.assertEqual((whole['done'], whole['of'], whole['lacks'], self.asked), (65, [65, 195], None, ['/']))
+            # Files of an earlier run: the count of the whole says more, one of its folders as well; the rest is there.
+            more = '<item files_count="70"/>\n<item size="900 bytes"/>\n'
+            self.said.update({'': more, 'b': more}); got = self.turn(tmp)
+            self.assertEqual((got['done'], got['lacks'], got['mark']), (65, None, whole['mark']))
+            self.assertEqual(sorted(self.asked), ['/', 'a/', 'b/', 'b/sub/', 'b/é [1].mp4', 'c/x', 'd', 'e/f/g/x', 'e/f/g/y'])      # few files: no look at the folder
+            # The list is behind: what a folder's own list shows is not asked for by path.
+            self.said['a'] = '<item files_count="28"/>\n<item size="84 bytes"/>\n'; self.lists['a'] = {b'%02d' % i: (3, self.WHEN, False) for i in range(28)}
+            self.assertEqual(self.turn(tmp)['done'], 65); self.assertEqual(sorted(n for n in self.asked if n.startswith('a/')), ['a/', 'a/28', 'a/29'])
+            self.lists['a'][b'03'] = (3, 5, False); self.assertEqual(self.turn(tmp)['done'], 65); self.assertIn('a/03', self.asked)       # a stale row
+            self.lists['a'][b'03'] = (3, self.WHEN, True); got = self.turn(tmp); self.assertEqual((got['done'], got['lacks']), (4, '/backup/D/a/03'))      # in the bin there
+            self.lists = {'c': {b'x': (3, self.WHEN, True)}}; self.assertEqual(self.turn(tmp)['lacks'], '/backup/D/c/x')             # also in a folder of one file
+            self.lists.clear(); good = self.FILE.format('2026/12/31 17:03:55', 3).replace('2026/11/29 07:13:41', '2026/12/31 17:03:55')
+            for wrong in (self.NONE, good.replace('mod_time="2026/12/31 17:03:55', 'mod_time="2026/12/31 17:03:56'), good.replace('"3 bytes"', '"0 bytes"')):
+                self.said['a/05'] = wrong; got = self.turn(tmp); self.assertEqual((got['done'], got['lacks']), (6, '/backup/D/a/05'))
+            self.said['a/05'] = ''; got = self.turn(tmp); self.assertEqual((got['done'], got['lacks']), (6, None))                     # no answer is not "lacks"
+
+    def test_a_comparison_goes_on_where_it_stopped_as_long_as_nothing_changed(self):
         import os, tempfile
         with tempfile.TemporaryDirectory() as tmp:
-            when = 1795936421.3; sizes = {'a/é.txt': 5, 'b [1].mp4': 7, 'c': 0}
-            for name, size in sizes.items():
-                path = Path(tmp) / name; path.parent.mkdir(exist_ok=True); path.write_bytes(b'x' * size); os.utime(path, (when, when))
-            (Path(tmp) / 'link').symlink_to('c')
-            there = {f'/backup/D/{name}'.encode(): [self.FILE.format('2026/12/31 17:03:55', size)] * 9 for name, size in sizes.items()}
-            ask = lambda path: there[path].pop(0)
-            self.assertEqual(self.S.whole('/backup/D', tmp + '/', 3, None, ask), [3, 12])
-            video = '/backup/D/b [1].mp4'.encode()
-            there[video] = [''] + there[video]                                                    # one question without an answer
-            self.assertEqual(self.S.whole('/backup/D', tmp, 3, 12, ask), [3, 12])
-            for wrong in ('', self.NONE, self.FILE.format('2026/12/31 17:03:55', 0), self.FILE.format('2026/12/31 17:03:55', 7).replace(':41', ':42')):
-                there[video] = [wrong] * 9
-                self.assertIsNone(self.S.whole('/backup/D', tmp, 3, 12, ask))
-            self.assertIsNone(self.S.whole('/backup/D', tmp + '/gone', 3, 12, ask))
-            for count, size in ((2, 12), (4, None), (3, 11)):                                     # no longer what the run had: no question at all
-                self.assertIsNone(self.S.whole('/backup/D', tmp, count, size, None))
+            self.drive(tmp); self.said.update({name: '' for name in ('', 'a', 'b', 'b/sub')}); whole = self.turn(tmp); files = [n for n in self.asked if not n.endswith('/')]
+            self.assertEqual((whole['done'], sorted(files)), (65, sorted(self.names)))                # nothing listed at all: each by its path
+            part = self.turn(tmp, clock=lambda: 999 if len(self.asked) > 20 else 0); first = [n for n in self.asked if not n.endswith('/')]
+            self.assertTrue(0 < part['done'] == len(first) < 65, part); self.assertIsNone(part['lacks'])
+            self.assertEqual(self.turn(tmp, mark=part['mark'], done=part['done'])['done'], 65)
+            self.assertEqual(sorted(first + [n for n in self.asked if not n.endswith('/')]), sorted(self.names))                       # nothing twice, nothing left out
+            self.assertEqual(self.turn(tmp, mark=whole['mark'], done=65)['done'], 65); self.assertEqual(self.asked, [])
+            self.turn(tmp, mark='another', done=64); self.assertEqual(len([n for n in self.asked if not n.endswith('/')]), 65)         # other files: from the start
+            for changed in ({'count': 64}, {'sources': [['/backup/D', tmp + '/gone']]}):                             # not what the run had: no question
+                self.assertIsNone(self.turn(tmp, **changed)); self.assertEqual(self.asked, [])
+            self.assertEqual(self.turn(tmp, count=64, refused=['/backup/D/c/x'])['done'], 64); self.assertNotIn('c/x', self.asked)
+            two = [['/backup/D/a', tmp + '/a'], ['/backup/D/b', tmp + '/b/']]
+            self.assertEqual(self.turn(tmp, sources=[['/backup/D/', tmp]])['done'], 65)
+            self.assertEqual(self.turn(tmp, count=61, sources=two)['done'], 61); self.assertNotIn('/', self.asked)
+            os.utime(Path(tmp) / 'd', (5, 5)); self.assertNotEqual(self.turn(tmp, mark=whole['mark'], done=65)['mark'], whole['mark'])
+            self.said.clear(); time = [0]
+            def clock(step):
+                time[0] += step; return time[0]
+            self.assertEqual(self.turn(tmp, clock=lambda: clock(5), until=10)['done'], 65)           # the time was over when its drive was read: it has some minutes of its own
+            self.said.update({name: '' for name in ('', 'a', 'b')}); os.utime(Path(tmp) / 'd', (self.WHEN, self.WHEN))
+            self.assertEqual(self.turn(tmp, clock=lambda: 9999 if self.asked else 0)['done'], 1)     # a slow server: at least one step
+            self.assertEqual(self.turn(tmp, clock=lambda: clock(30)), {'slow': True}); self.assertEqual(self.asked, [])
 
-    def test_a_small_receipt_the_list_keeps_waiting_is_asked_for_file_by_file(self):
+    def test_a_receipt_the_list_keeps_waiting_is_compared_with_the_drive(self):
         def scope(at, files=10, masks=(), **more):
             r = self.scope(at, 0, files, asked=True, bytes=100, **more)
             r['start'] = {'source_paths': {f'D/{at}': {'path': f'/srv/{at}', 'masks': list(masks)}}}
             return r
         ledger = {'server': {'seen': 2500}, 'receipts': {
-            'small': scope(2000), 'grown': scope(2001), 'masked': scope(2002, masks=['x']), 'large': scope(2003, M.BY_NAME + 1), 'next': scope(2004, M.BY_NAME - 25),
-            'refused': scope(2005), 'unseen': scope(2600), 'short': scope(2007), 'no size': scope(2008)}}
+            'more': scope(2001, 11), 'first': scope(2000), 'masked': scope(2003, masks=['x']), 'huge': scope(2002, M.IN_TURNS + 1), 'huge too': scope(2004, M.IN_TURNS + 2),
+            'unseen': scope(2600), 'no size': scope(2008), 'early': scope(2005, 12, listed=15)}}
         del ledger['receipts']['no size']['bytes']
-        ledger['receipts']['refused']['success']['accepted_failures'] = [{'path': '/backup/D/2005/long', 'reason': 'too long'}]
-        answer = dict(self.said(9), whole={'/backup/D/2000': [10, 100], '/backup/D/2001': None, '/backup/D/2007': [10, 99]})
-        with mock.patch.object(M, 'ask_server', return_value=answer) as asked, mock.patch.object(M, 'SIZES_FROM', 2008):
-            out = M.shown_by_server(cfg(), ledger, 90000, [], [])
-            self.assertEqual(asked.call_args[0][6], {f'/backup/D/{n}': [f'/srv/{n}', 10, 100] for n in (2000, 2001, 2007)})   # no room for 'next'
-            self.assertEqual((sorted(out['receipts']), ledger['receipts']['small']['listed']), (['small'], 10))
-            M.shown_by_server(cfg(), ledger, 90000 + 2 * M.ASK_AGAIN_S, [], [])
-            self.assertEqual(sorted(asked.call_args[0][6]), ['/backup/D/2004', '/backup/D/2600'])     # the others rest; 'unseen' was seen just now
-            asked.return_value = {'fault': 'timeout'}
-            M.shown_by_server(cfg(), ledger, 90000 + M.BY_NAME_AGAIN_S, [], [])
-            self.assertEqual(sorted(asked.call_args[0][6]), ['/backup/D/2001', '/backup/D/2007'])
-            self.assertEqual(len(ledger['receipts']), 9)
+        first, notes, now = ledger['receipts']['first'], [], [90000]
+        def question(after=M.ASK_AGAIN_S, **turns):
+            now[0] += after; notes.clear()
+            with mock.patch.object(M, 'ask_server', return_value=dict(self.said(9), turns={k.replace('_', ' '): v for k, v in turns.items()})) as asked, mock.patch.object(M, 'SIZES_FROM', 2008):
+                done = sorted(M.shown_by_server(cfg(), ledger, now[0], notes, [])['receipts'])
+            self.assertEqual(len(asked.call_args_list[0][0]), 6)                                       # the question that all wait for is asked first, without them
+            return done, asked.call_args[0][6] if asked.call_count > 1 else {}
+        none, asked = question(first={'mark': 'm', 'done': 7, 'of': [10, 100], 'lacks': None})
+        self.assertEqual((none, list(asked)), ([], ['first', 'unseen', 'more', 'early', 'huge']))     # the smallest first, one huge one; counted with too many files: again
+        self.assertEqual(asked['first'], [[['/backup/D/2000', '/srv/2000']], 10, 0, 0])
+        self.assertIn('compared with the drive 7 so far', notes[0])
+        none, asked = question(first={'mark': 'm', 'done': 9, 'of': [10, 100], 'lacks': None}, more=None, huge={'mark': 'h', 'done': 500, 'of': [M.IN_TURNS + 1, 9], 'lacks': None}, early={'mark': 'e', 'done': 3, 'of': [12, 100], 'lacks': '/backup/D/2005/x'})
+        self.assertEqual((none, list(asked), asked['first'][2:]), ([], ['first', 'unseen', 'more', 'early', 'huge'], ['m', 7]))      # there was no time for the huge one
+        done, asked = question(first={'mark': 'm', 'done': 10, 'of': [10, 103], 'lacks': None})                # the index had a file with 0 bytes
+        self.assertEqual((done, list(asked), first['listed']), (['first'], ['first', 'unseen', 'huge too'], 10))    # the others rest
+        self.assertEqual(notes[1], '1 of these changed on the drive since the run, request again: D/2001')
+        self.assertEqual(list(question(M.TURNS_AGAIN_S, unseen={'slow': True})[1]), ['unseen', 'more', 'early', 'huge too'])
+        self.assertEqual(list(question()[1]), ['more', 'early', 'huge too'])                           # a slow drive: it rests too, and keeps how far it was
+        self.assertEqual(ledger['server']['said'], {})
 
     def test_what_the_index_says_of_a_folder(self):
         import sqlite3
@@ -1406,11 +1487,11 @@ class ServerShows(unittest.TestCase):
         for done, want in (((0, good, ''), {'listed': {}}), ((1, '', 'Traceback\nValueError: 0 answers for this device'), {'fault': 'ValueError: 0 answers for this device'}),
                            ((0, 'x', ''), {'fault': 'x'}), ((0, '{"windows": [{}], "listed": {}}', ''), {'fault': '{"windows": [{}], "listed": {}}'}), ((255, '', ''), {'fault': 'ended with 255'})):
             with mock.patch.object(M, 'run', return_value=done) as ran:
-                found = ASK_SERVER(cfg(), 100, [200, 300], ['/backup/a b'], ['/backup/a b/c'], {'/backup/a b': '/srv/a b'}, {'/backup/c': ['/srv/c', 5, 50]})
+                found = ASK_SERVER(cfg(), 100, [200, 300], ['/backup/a b'], ['/backup/a b/c'], {'/backup/a b': '/srv/a b'}, {'scope': [[['/backup/c', '/srv/c']], 5, 0, 0]})
             self.assertEqual({k: found.get(k) for k in want}, want)
             self.assertEqual(ran.call_args[0][1][-2], M.NAME)
             self.assertEqual(__import__('json').loads(ran.call_args[0][1][-1]), {'since': 100, 'untils': [200, 300], 'folders': ['/backup/a b'], 'refused': ['/backup/a b/c'],
-                                                                                 'places': {'/backup/a b': '/srv/a b'}, 'each': {'/backup/c': ['/srv/c', 5, 50]}})
+                                                                                 'places': {'/backup/a b': '/srv/a b'}, 'turns': {'scope': [[['/backup/c', '/srv/c']], 5, 0, 0]}})
 
     @staticmethod
     def scope(at, backed_up=5, present=5, **more):
@@ -1418,7 +1499,9 @@ class ServerShows(unittest.TestCase):
 
     def shown(self, ledger, answer=None, now=5000):
         asked, notes, problems = [], [], []
-        def ask(_cfg, since, untils, folders, refused, _places, _each):
+        def ask(_cfg, since, untils, folders, refused, _places, turns={}):
+            if turns:
+                return {'fault': 'not now'}
             asked.append((since, untils, folders) + ((refused,) if refused else ())); return answer
         with mock.patch.object(M, 'ask_server', ask):
             out = M.shown_by_server({}, ledger, now, notes, problems)
@@ -1445,7 +1528,8 @@ class ServerShows(unittest.TestCase):
         self.assertEqual(self.shown(ledger, now=99000)[1:], ([], [], []))                                                 # nothing left to ask
         self.assertNotIn('bytes', ledger['receipts']['new'])                                                              # the index had gone on to another scope
         ledger['receipts']['new'] = self.scope(98000)                                                                     # a new run of the scope is asked for anew
-        self.assertEqual(self.shown(ledger, self.said(9, _98000=99), now=99000)[0]['receipts'], ['new', 'old'])              # older files may be there too
+        self.assertEqual(self.shown(ledger, self.said(9, _98000=99), now=99000)[0]['receipts'], ['old'])              # with files of an earlier run the count says nothing
+        self.assertEqual(self.shown(ledger, self.said(0, sent=0, _98000=10), now=199000)[0]['receipts'], ['new', 'old'])
 
     def test_a_receipt_needs_the_bytes_too(self):
         """3 Dec 2026: 513,033 files, all SUCCESS, and of a video the server had the name alone."""
@@ -1532,7 +1616,8 @@ class ServerShows(unittest.TestCase):
             result, ledger = run_cycle(WholePass.RUN, 1000)
         self.assertEqual((list(ledger['receipts']), result['scope_receipts'], result['cycle']['receipts'], result['held']), (['home'], [], {}, {}))
         self.assertIn('does not have what was sent', ' '.join(result['notes']))
-        result, _ledger = run_cycle(WholePass.RUN, 1000)
+        with mock.patch.object(M, 'shown_by_server', shows_all):
+            result, _ledger = run_cycle(WholePass.RUN, 1000)
         self.assertEqual((len(result['scope_receipts']), result['held']), (1, {'A': 100002}))
 
 

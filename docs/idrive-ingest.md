@@ -292,18 +292,22 @@ asks the server, read-only and with the client's own login:
   receipt and every pass needs this. The answer is right within seconds of an upload. When the server lacks one, it is a problem a
   day after it first said so, and `proof.py` refuses everything. When it cannot be asked (the VM is off outside its
   window), that is a note. Inside its window a VM that is off because nothing is due is started for the question.
-- how many files and bytes it lists in each folder of a receipt: at least as many files as the run says it holds,
-  and as many bytes as the client's index has for them. A SUCCESS line in the log proves nothing: on 2 Dec 2026 it
+- how many files and bytes it lists in each folder of a receipt: just as many files as the run says it holds, and just
+  as many bytes as the client's index has for them. A SUCCESS line in the log proves nothing: on 2 Dec 2026 it
   stood for a video of 448 MB of which the server had the name and 0 bytes, in a run of 513,033 files. One question
-  of two seconds, exact for a folder of any size. This list can be hours behind: on 1 Jan 2027 it lacked 790,000
-  files, while files asked for by path came back identical. The receipt waits, with a note, since originals may be
-  deleted on it. The index knows a run's files until the next one starts, so it is asked at once after a run. A
+  of two seconds, exact for a folder of any size. This list can be days behind: on 1 Jan 2027 it lacked 790,000
+  files, while files asked for by path came back identical. It also keeps what was deleted here since an earlier run,
+  so more files than the run had prove nothing either: until 2 Jan 2027 they did, and five receipts had counted that
+  way. The index knows a run's files until the next one starts, so it is asked at once after a run. A
   receipt whose size was not noted then does not count, and the note says to request the scope again. Files that
   IDrive refuses and `accept_failed` names are left out of both sides.
-- instead of that list, for a folder of up to 1,000 files without masks: each file on the drive now, by its path. All
-  must be there with the same size and time, and the folder must still have the run's files and bytes. On 2 Jan 2027
-  the list was 25 hours behind. A folder that fails this is asked for this way again after six hours, and the list
-  counts as before.
+- instead of that list, for a scope without masks: what is on the drive now, folder by folder. A folder of which the server
+  lists just the files and bytes on the drive is done; any other is opened. Its own files must be in its list with the
+  same size and time, or there when asked for by path, and its subfolders are compared in the same way. The scope must
+  still have as many files as the run; when it does not, a note says to request it again. Its bytes are compared with the
+  drive and not with the run's: the client's index has some files with 0 bytes. This takes ten minutes of each
+  question, the smallest scope first, and the next one goes on where the last stopped (`turns` in the receipt), as long as
+  no name, size or time changed. A scope that fails, or that has more than 40,000 files, is compared again after six hours.
 
 Until then the scope stays in `cycle.json`, where the queue sees that it is done, and out of `status.json`: no
 receipt, no pass, nothing `held`. The server is asked again every 20 minutes. Read `status.json`, never
